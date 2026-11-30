@@ -131,9 +131,7 @@ export class ProviderRegistry {
     })();
   }
 
-  /**
-   * 注册一个 Provider
-   */
+  /** 注册一个 Provider */
   register(entry: {
     id: string;
     type: string;
@@ -159,13 +157,11 @@ export class ProviderRegistry {
     this.providers.set(entry.id, newEntry);
     // 增量更新索引
     this.updateModelIndex(entry.id, newEntry);
-    if (!options?.skipPersist) this.persist();  // env 注册阶段跳过，restore 后再统一存
+    if (!options?.skipPersist) this.persist();  // env 注册阶段不写盘，等 restore() 合并后再统一存
     console.log(`[ProviderRegistry] 注册: ${entry.id} (${entry.name}), ${entry.models.length} 个模型`);
   }
 
-  /**
-   * 移除一个 Provider
-   */
+  /** 移除一个 Provider */
   unregister(id: string): boolean {
     const ok = this.providers.delete(id);
     if (ok) {
@@ -175,9 +171,7 @@ export class ProviderRegistry {
     return ok;
   }
 
-  /**
-   * 启用/禁用 Provider
-   */
+  /** 启用/禁用 Provider */
   setEnabled(id: string, enabled: boolean): void {
     const entry = this.providers.get(id);
     if (entry) {
@@ -191,23 +185,17 @@ export class ProviderRegistry {
     }
   }
 
-  /**
-   * 获取一个 Provider
-   */
+  /** 获取一个 Provider */
   get(id: string): ProviderEntry | undefined {
     return this.providers.get(id);
   }
 
-  /**
-   * 列出所有 Provider
-   */
+  /** 列出所有 Provider */
   list(): ProviderEntry[] {
     return Array.from(this.providers.values());
   }
 
-  /**
-   * 列出所有可用模型（跨 Provider）
-   */
+  /** 列出所有可用模型（跨 Provider） */
   listModels(): { id: string; provider: string; providerName: string; isLocal: boolean }[] {
     const result: { id: string; provider: string; providerName: string; isLocal: boolean }[] = [];
     for (const [, entry] of this.providers) {
@@ -219,8 +207,7 @@ export class ProviderRegistry {
     return result;
   }
 
-  /**
-   * 查找模型对应的客户端
+  /** 查找模型对应的客户端
    * 优先精确匹配 → 模糊匹配 → fallback
    */
   getClient(model: string): { client: OpenAI; resolvedModel: string; providerId: string } | null {
@@ -252,9 +239,7 @@ export class ProviderRegistry {
     return null;
   }
 
-  /**
-   * 添加模型到已有 Provider
-   */
+  /** 添加模型到已有 Provider */
   addModel(providerId: string, model: string): void {
     const entry = this.providers.get(providerId);
     if (entry && entry.models && !entry.models.includes(model)) {
@@ -265,9 +250,7 @@ export class ProviderRegistry {
     }
   }
 
-  /**
-   * 从 Provider 中移除指定模型
-   */
+  /** 从 Provider 中移除指定模型 */
   removeModel(providerId: string, model: string): boolean {
     const entry = this.providers.get(providerId);
     if (!entry || !entry.models) return false;
@@ -281,9 +264,7 @@ export class ProviderRegistry {
     return true;
   }
 
-  /**
-   * 批量注册常用 Provider（从环境变量读取）
-   */
+  /** 批量注册常用 Provider（从环境变量读取） */
   registerFromEnv(): void {
     const sp = { skipPersist: true }; // env 注册阶段不写盘，等 restore() 合并后再统一 persist
     // ── NVIDIA NIM ──
@@ -324,6 +305,8 @@ export class ProviderRegistry {
     }
 
     // ── Anthropic ──
+    // ⚠️ Anthropic 原生 API 非 OpenAI 兼容，需单独适配器
+    // 这里仅注册占位，实际调用需通过 custom-providers.ts 的适配层
     if (process.env.ANTHROPIC_API_KEY) {
       this.register({
         id: 'anthropic',
@@ -358,8 +341,8 @@ export class ProviderRegistry {
         type: 'deepseek',
         name: 'DeepSeek',
         apiKey: process.env.DEEPSEEK_API_KEY,
-        baseUrl: 'https://api.deepseek.com/v1',
-        models: ['deepseek-chat', 'deepseek-reasoner', 'deepseek-v4-flash', 'deepseek-v4-pro'],
+        baseUrl: 'https://api.deepseek.com',  // FIX: 去掉 /v1，官方兼容端点不需要 /v1
+        models: ['deepseek-chat', 'deepseek-reasoner'],  // 官方仅有这两个模型
         isLocal: false,
         enabled: true,
       }, sp);
@@ -408,9 +391,7 @@ export class ProviderRegistry {
     }, sp);
   }
 
-  /**
-   * 获取默认模型
-   */
+  /** 获取默认模型 */
   getDefaultModel(): string {
     if (process.env.DEFAULT_MODEL) return process.env.DEFAULT_MODEL;
     // 优先 nvidia → ollama → 其他

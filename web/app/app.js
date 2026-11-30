@@ -46,6 +46,7 @@
       'dev.offline': '离线',
       'dev.open': '接管',
       'dev.opening': '正在接管…',
+      'dev.chat': '进入聊天',
       'dev.add': '连接其它引擎',
       'dev.addTitle': '连接其它引擎',
       'dev.addHint': '填电脑上灵犀的地址，例如 http://192.168.1.10:3456',
@@ -98,6 +99,7 @@
       'dev.offline': '離線',
       'dev.open': '接管',
       'dev.opening': '正在接管…',
+      'dev.chat': '進入聊天',
       'dev.add': '連接其它引擎',
       'dev.addTitle': '連接其它引擎',
       'dev.addHint': '填電腦上靈犀的位址，例如 http://192.168.1.10:3456',
@@ -150,6 +152,7 @@
       'dev.offline': 'Offline',
       'dev.open': 'Take over',
       'dev.opening': 'Connecting…',
+      'dev.chat': 'Open Chat',
       'dev.add': 'Connect another engine',
       'dev.addTitle': 'Connect another engine',
       'dev.addHint': 'Enter the LingXi address on your computer, e.g. http://192.168.1.10:3456',
@@ -439,15 +442,31 @@
           '</div>' +
           (!d.online ? '<div class="dev-hint">' + t('dev.offlineHint') + '</div>' : '') +
         '</div>' +
-        '<button class="dev-open">' + (d.online ? t('dev.open') : t('dev.offline')) + '</button>';
+        '<div class="dev-actions">' +
+          (d.online && (d.isThisDevice || d.instanceId === 'self')
+            ? '<button class="dev-chat" data-act="chat">' + t('dev.chat') + '</button>'
+            : '<button class="dev-open">' + (d.online ? t('dev.open') : t('dev.offline')) + '</button>') +
+        '</div>';
 
       el.querySelector('.dev-name .trunc').textContent = name;
       el.querySelector('.meta-text').textContent = (d.online ? t('dev.online') : timeAgo(d.lastSeen)) +
         (d.platform ? ' · ' + d.platform : '');
 
-      var btn = el.querySelector('.dev-open');
-      btn.disabled = !d.online;
-      btn.addEventListener('click', function () { openDevice(d, el); });
+      // 当前设备：显示"进入聊天"按钮
+      if (d.online && (d.isThisDevice || d.instanceId === 'self')) {
+        var chatBtn = el.querySelector('.dev-chat');
+        if (chatBtn) {
+          chatBtn.addEventListener('click', function () {
+            location.href = '/m/';
+          });
+        }
+      } else {
+        var openBtn = el.querySelector('.dev-open');
+        if (openBtn) {
+          openBtn.disabled = !d.online;
+          openBtn.addEventListener('click', function () { openDevice(d, el); });
+        }
+      }
 
       box.appendChild(el);
     });
@@ -465,7 +484,7 @@
       return;
     }
 
-    api('/api/app/ticket', { method: 'POST', body: { instanceId: d.instanceId } })
+    api('/api/app/ticket', { method: 'POST', body: { instanceId: d.instanceId, preferRelay: true } })
       .then(function (r) {
         if (!r || !r.connectUrl) throw new Error('no_ticket');
         location.href = r.connectUrl;

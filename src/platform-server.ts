@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 灵犀引擎 - 云平台服务器 (platform-server) v2
  * 开源（MIT）。可选自部署的 Mesh 平台服务器：跨引擎用户账号 / 社交 rendezvous（雇佣市场已下线）
  *
@@ -727,6 +727,30 @@ app.get('/api/instances/list', (req, res) => {
   stmt.free();
   res.json({ ok: true, instances: list });
 });
+// P3: 按数字 ID 跨实例查找用户（供引擎 Mesh 好友/群组兜底路由）
+app.get('/api/instances/find-user', (req, res) => {
+  const auth = req.headers.authorization?.replace('Bearer ', '');
+  if (auth !== MESH_TOKEN) return res.status(403).json({ error: '鉴权失败' });
+  const nid = parseInt(String(req.query.numericId || ''), 10);
+  if (!Number.isFinite(nid)) return res.status(400).json({ ok: false, error: 'numericId 必填' });
+  cleanExpiredInstances();
+  try {
+    const stmt = sqlDb.prepare(`SELECT iu.instance_id, iu.user_id, iu.numeric_id, iu.display_name, i.lan_ip, i.port
+      FROM instance_users iu JOIN instances i ON i.id = iu.instance_id
+      WHERE iu.numeric_id = $n AND i.online = 1 LIMIT 1`);
+    stmt.bind({ $n: nid });
+    let found: any = null;
+    if (stmt.step()) {
+      const r = stmt.getAsObject();
+      found = { instanceId: r.instance_id, userId: r.user_id, numericId: r.numeric_id, displayName: r.display_name, lanIp: r.lan_ip, port: r.port };
+    }
+    stmt.free();
+    res.json({ ok: true, found });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 
 // 心跳超时清理
 function cleanExpiredInstances() {

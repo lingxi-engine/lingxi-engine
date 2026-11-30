@@ -34,7 +34,7 @@ let p2pKeyProvider: (() => string) | null = null;
 let p2pBootstrapped = false;
 
 export interface PeerMessage {
-  type: 'peer.message' | 'peer.task' | 'peer.response' | 'peer.broadcast' | 'peer.key' | 'peer.signal';
+  type: 'peer.message' | 'peer.task' | 'peer.response' | 'peer.broadcast' | 'peer.key' | 'peer.signal' | 'peer.lanrpc' | 'peer.lanrpc.response';
   fromInstance: string;
   toInstance?: string;
   chatId?: string;
@@ -46,6 +46,10 @@ export interface PeerMessage {
   taskId?: string;      // for task
   publicKey?: string;   // for peer.key (E2EE X25519 public key exchange)
   signal?: P2PSignal;   // for peer.signal (WebRTC offer/answer/candidate)
+  rpcId?: string;      // P3: LAN-RPC correlation id
+  path?: string;       // P3: LAN-RPC target path
+  body?: any;          // P3: LAN-RPC request body
+  result?: any;        // P3: LAN-RPC response result
   timestamp: number;
 }
 
@@ -241,6 +245,40 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
         if (onPeerKey) onPeerKey(msg.fromInstance, msg.publicKey);
       }
     }
+    else if (msg.type === 'peer.lanrpc') {
+      // P3: 远端 LAN peer 调用 → 本地分发器 → 回传响应
+      const rpcId = String((msg as any).rpcId || '');
+      const rpcPath = String((msg as any).path || '');
+      const from = String(msg.fromInstance || '');
+      (async () => {
+        let result: any;
+        try {
+          if (!onLanRpc) result = { error: '本引擎未启用 LAN-RPC' };
+          else result = await onLanRpc(rpcPath, (msg as any).body || {}, from);
+        } catch (e: any) {
+          result = { error: e.message || String(e) };
+        }
+        sendPeerMessage({
+          type: 'peer.lanrpc.response',
+          fromInstance: instanceId,
+          toInstance: from,
+          rpcId,
+          result,
+          timestamp: Date.now(),
+        } as PeerMessage);
+      })();
+    }
+    else if (msg.type === 'peer.lanrpc.response') {
+      const rpcId = String((msg as any).rpcId || '');
+      const pending = pendingLanRpc.get(rpcId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        pendingLanRpc.delete(rpcId);
+        const res = (msg as any).result;
+        if (res && res.error) pending.reject(new Error(String(res.error)));
+        else pending.resolve(res);
+      }
+    }
     else if (msg.type === 'peer.message') {
       console.log(`[Mesh] 收到 peer 消息: ${msg.fromInstance} -> ${msg.toInstance}`, msg.content?.slice(0, 50));
       if (onPeerMessage) onPeerMessage(msg as PeerMessage);
@@ -276,6 +314,66 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
  * peer.message / peer.task / peer.response 且与对端已有 DataChannel 时优先直走 P2P，
  * 否则回退到平台 relay（业务无感知）。
  */
+// ════════════════════════════════════════════════
+// P3: LAN-RPC over Mesh — 跨公网引擎互调 /api/lan/peer/* （请求/响应关联）
+// ════════════════════════════════════════════════
+
+type LanRpcHandler = (path: string, body: any, fromMeshInstance: string) => Promise<any> | any;
+let onLanRpc: LanRpcHandler | null = null;
+const pendingLanRpc = new Map<string, { resolve: (v: any) => void; reject: (e: any) => void; timer: NodeJS.Timeout }>();
+
+/** 注册 LAN-RPC 分发器（index.ts 接线到 lanSocial 各 handle* 方法） */
+export function setLanRpcHandler(handler: LanRpcHandler): void {
+  onLanRpc = handler;
+}
+
+/** 经 Mesh relay 向远端引擎发起 LAN peer 调用；直连 HTTP 不可达时的兜底通道 */
+export function sendLanRpc(toMeshInstance: string, path: string, body: any, timeoutMs = 25000): Promise<any> {
+  return new Promise((resolve, reject) => {
+    if (!wsSocket || wsSocket.readyState !== WebSocket.OPEN) {
+      reject(new Error('Mesh 未连接，无法跨公网调用'));
+      return;
+    }
+    const rpcId = 'rpc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    const timer = setTimeout(() => {
+      pendingLanRpc.delete(rpcId);
+      reject(new Error(`Mesh RPC 超时 (${timeoutMs}ms): ${path}`));
+    }, timeoutMs);
+    pendingLanRpc.set(rpcId, { resolve, reject, timer });
+    const ok = sendPeerMessage({
+      type: 'peer.lanrpc',
+      fromInstance: instanceId,
+      toInstance: toMeshInstance,
+      rpcId,
+      path,
+      body,
+      timestamp: Date.now(),
+    } as PeerMessage);
+    if (!ok) {
+      clearTimeout(timer);
+      pendingLanRpc.delete(rpcId);
+      reject(new Error('Mesh RPC 发送失败'));
+    }
+  });
+}
+
+/** P3: 经平台目录按数字 ID 查找跨公网用户（instance_users 心跳注册表） */
+export async function findMeshUserByNumericId(numericId: number): Promise<{ instanceId: string; userId: string; numericId: number; displayName: string; lanIp?: string; port?: number } | null> {
+  if (!meshPlatformUrl || !meshToken) return null;
+  try {
+    const r = await fetch(meshPlatformUrl.replace(/\/$/, '') + '/api/instances/find-user?numericId=' + encodeURIComponent(String(numericId)), {
+      headers: { 'Authorization': 'Bearer ' + meshToken },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) return null;
+    const d = await r.json() as any;
+    if (d && d.ok && d.found && d.found.instanceId !== instanceId) return d.found;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function sendPeerMessage(msg: PeerMessage): boolean {
   // P2P 直连优先（仅点对点业务消息；peer.key/peer.signal 必须走 relay）
   if (

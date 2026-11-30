@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 局域网发现层 (LAN Discovery)
  *
  * 通过 UDP 广播在同一局域网内自动发现其他灵犀引擎实例。
@@ -85,6 +85,8 @@ export interface LanPeer {
   version: string;
   users: LanUser[];
   lastSeen: number;
+  /** P3: mesh relay route key (peer mesh instanceId) */
+  meshRoute?: string;
 }
 
 export interface LanDiscoveryConfig {
@@ -296,11 +298,40 @@ export function getLanPeers(): LanPeer[] {
 }
 
 /** 按 instanceId 查找邻居 */
+/** P3: Mesh 虚拟邻居注册表 — 跨公网引擎经平台 relay 互通时，把远端实例映射为虚拟 LanPeer。
+ *  key = 对端 LAN instanceId（社交层身份键），meshRoute = 对端 Mesh instanceId（relay 路由键）。 */
+const meshPeers = new Map<string, LanPeer>();
+
+/** 注册/更新一个 Mesh 虚拟邻居（幂等）。lanIp/port 可为空（纯 relay 路由）。 */
+export function registerMeshPeer(info: { lanInstanceId: string; meshInstanceId: string; lanIp?: string; port?: number; users?: LanUser[] }): void {
+  if (!info.lanInstanceId || !info.meshInstanceId) return;
+  if (info.lanInstanceId === selfInstanceId) return;
+  const prev = meshPeers.get(info.lanInstanceId);
+  meshPeers.set(info.lanInstanceId, {
+    instanceId: info.lanInstanceId,
+    lanIp: info.lanIp || prev?.lanIp || 'mesh',
+    port: info.port || prev?.port || 0,
+    version: prev?.version || 'mesh',
+    users: info.users || prev?.users || [],
+    lastSeen: Date.now(),
+    meshRoute: info.meshInstanceId,
+  });
+}
+
+/** 查询 Mesh 虚拟邻居 */
+export function getMeshPeer(instanceId: string): LanPeer | undefined {
+  return meshPeers.get(instanceId);
+}
+
+/** 按 instanceId 查找邻居（LAN 优先，Mesh 虚拟邻居兜底） */
 export function getLanPeer(instanceId: string): LanPeer | undefined {
   const p = peers.get(instanceId);
   if (p && Date.now() - p.lastSeen <= PEER_STALE_MS) return p;
+  const mp = meshPeers.get(instanceId);
+  if (mp) return mp;
   return undefined;
 }
+
 
 /** 按用户数字 ID 在所有邻居中查找其所在实例 */
 export function findPeerByNumericId(numericId: number): { peer: LanPeer; user: LanUser } | undefined {

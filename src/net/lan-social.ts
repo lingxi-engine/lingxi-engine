@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 局域网社交中枢 (LAN Social Hub)
  *
  * 把「发现层 + 传输层 + 本地 DB + 消息编排」粘合成完整的局域网社交能力：
@@ -32,10 +32,11 @@ import {
   makePrivateChatId,
 } from '../storage/db.js';
 import {
-  getLanPeers, getLanPeer, findPeerByNumericId, getLanInstanceId,
+  getLanPeers, getLanPeer, findPeerByNumericId, getLanInstanceId, registerMeshPeer,
   type LanPeer, type LanUser,
 } from './lan-discovery.js';
 import { sendToPeer } from './lan-transport.js';
+import { findMeshUserByNumericId } from '../core/instance-mesh.js';
 import { xlanAlias, parseXlanAlias, makeCrossEnginePrivateChatId } from './lan-identity.js';
 import { encryptForPeer, decryptFromPeer, getPeerPublicKey, setPeerPublicKey, getIdentityPublicKeyB64, isE2EE } from '../security/e2ee.js';
 
@@ -172,17 +173,25 @@ export class LanSocialHub {
     }
 
     // 目标用户不在本机（或本机命中是自己——数字 ID 与邻居冲突），尝试通过 LAN 发现找到对方
-    const found = targetRemoteInstance
+    let found = targetRemoteInstance
       ? (() => { const p = getLanPeer(toInstanceId!); return p ? { peer: p, user: p.users.find((u) => u.numericId === toNumericId) || p.users[0] } : undefined; })()
       : findPeerByNumericId(toNumericId);
     if (!found) {
+      // P3: LAN 未发现 → 经 Mesh 平台目录跨公网查找（配置 MESH_PLATFORM_URL 后自动兜底）
+      const meshUser = await findMeshUserByNumericId(toNumericId);
+      if (meshUser) {
+        registerMeshPeer({ lanInstanceId: meshUser.instanceId, meshInstanceId: meshUser.instanceId, lanIp: meshUser.lanIp, port: meshUser.port, users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }] });
+        const mp = getLanPeer(meshUser.instanceId);
+        if (mp) found = { peer: mp, user: { id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName } as LanUser };
+      }
+    }
+    if (!found) {
       if (localTarget) {
         // 无同号在线邻居且本机持有该数字 ID → 实际是在添加自己
-        throw new Error(`不能添加自己为好友（数字 ID ${toNumericId} 与本机用户「${localTarget.displayName}」相同）。若对方在另一台引擎上，请确认对方在线且处于同一网段后重试`);
+        throw new Error(`不能添加自己为好友（数字 ID ${toNumericId} 与本机用户「${localTarget.displayName}」相同）。若对方在另一台引擎上，请确认对方在线且处于同一网段（或已配置 Mesh 跨公网中继）后重试`);
       }
-      throw new Error(`未找到数字 ID 为 ${toNumericId} 的在线邻居`);
+      throw new Error(`未找到数字 ID 为 ${toNumericId} 的在线邻居（LAN 与 Mesh 均未发现）`);
     }
-
     const fromInfo = {
       userId: fromUser.id, numericId: fromUser.numericId,
       displayName: fromUser.displayName, agentId: fromUser.agentId,
@@ -460,7 +469,7 @@ export class LanSocialHub {
       const localU = this.localUsers().find((u) => u.numericId === nid);
       if (localU) { addMember(localU as any, getLanInstanceId(), true); continue; }
       // 再找邻居
-      const found = findPeerByNumericId(nid);
+      const found = await this.resolvePeerByNumericId(nid);
       if (!found) throw new Error(`未找到数字 ID 为 ${nid} 的在线邻居`);
       addMember(found.user as any, found.peer.instanceId, false);
       upsertLanRemoteIdentity({ userId: found.user.id, instanceId: found.peer.instanceId, numericId: found.user.numericId, displayName: found.user.displayName, agentId: found.user.agentId });
@@ -652,6 +661,9 @@ export class LanSocialHub {
     if (!getChatById(aChat)) createChat(aChat, 'group');
     setChatMode(aChat, chatMode);
     for (const m of members) {
+      // P3: Mesh 场景下成员 instanceId 可能是对端视角的 Mesh ID；本机用户一律归一到本实例并补齐 agentId
+      const localMatch = this.localUsers().find((u) => u.id === m.userId);
+      if (localMatch) { m.instanceId = getLanInstanceId(); if (!m.agentId) m.agentId = localMatch.agentId; }
       // 2026-11-11 FIX：db.addLanGroupMember 是位置参数签名（groupId,userId,numericId,displayName,instanceId,role,agentId），
       // 老代码按对象传参 → 第一个参数变成对象、其余全 undefined，成员永远加不进去。
       addLanGroupMember(groupId, m.userId, m.numericId, m.displayName, m.instanceId, 'member', m.agentId);
@@ -666,6 +678,89 @@ export class LanSocialHub {
 
   private safeAddParticipant(id: string, chatId: string, userId?: string, agentId?: string, role = 'member') {
     try { addParticipant(id, chatId, userId, agentId, role); } catch (_e) { /* 重复忽略 */ }
+  }
+
+  /** P1: 邀请好友/用户加入已有群组（本地落库 + 邻居引擎同步，幂等） */
+  /** P3: LAN 优先、Mesh 兜底的邻居解析（建群/拉群共用） */
+  private async resolvePeerByNumericId(nid: number): Promise<{ peer: LanPeer; user: LanUser } | undefined> {
+    const lan = findPeerByNumericId(nid);
+    if (lan) return lan;
+    const meshUser = await findMeshUserByNumericId(nid);
+    if (!meshUser) return undefined;
+    registerMeshPeer({ lanInstanceId: meshUser.instanceId, meshInstanceId: meshUser.instanceId, lanIp: meshUser.lanIp, port: meshUser.port, users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }] });
+    const mp = getLanPeer(meshUser.instanceId);
+    if (!mp) return undefined;
+    return { peer: mp, user: { id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName } as LanUser };
+  }
+
+  async inviteToGroup(groupId: string, byUserId: string, memberNumericIds: number[]): Promise<any> {
+    const g = getLanGroup(groupId);
+    if (!g) throw new Error('群组不存在');
+    if (!Array.isArray(memberNumericIds) || !memberNumericIds.length) throw new Error('memberNumericIds 必填');
+    const existing = getLanGroupMembers(groupId) as any[];
+    const existingNids = new Set(existing.map((m) => Number(m.numeric_id)));
+    const added: AgentRosterEntry[] = [];
+    const invitedPeers: LanPeer[] = [];
+    for (const raw of memberNumericIds) {
+      const nid = Number(raw);
+      if (!nid || existingNids.has(nid)) continue;
+      // 先找本机
+      const localU = this.localUsers().find((u) => u.numericId === nid);
+      if (localU) {
+        added.push({ userId: localU.id, numericId: localU.numericId, displayName: localU.displayName, agentId: localU.agentId, instanceId: getLanInstanceId(), isLocal: true });
+      } else {
+        // 再找邻居
+        const found = await this.resolvePeerByNumericId(nid);
+        if (!found) throw new Error(`未找到数字 ID 为 ${nid} 的在线邻居`);
+        added.push({ userId: found.user.id, numericId: found.user.numericId, displayName: found.user.displayName, agentId: found.user.agentId, instanceId: found.peer.instanceId, isLocal: false });
+        upsertLanRemoteIdentity({ userId: found.user.id, instanceId: found.peer.instanceId, numericId: found.user.numericId, displayName: found.user.displayName, agentId: found.user.agentId });
+        if (!invitedPeers.some((p) => p.instanceId === found.peer.instanceId)) invitedPeers.push(found.peer);
+      }
+      existingNids.add(nid);
+    }
+    if (!added.length) return { ok: true, added: 0, note: '所选用户均已在群中' };
+    // 本地落库：成员 + 两个聊天参与者（materializeGroupLocally 幂等）
+    this.materializeGroupLocally(groupId, g.name, g.owner_instance, g.chat_mode, added);
+    // 同步给所有远程成员引擎（含新邀请者）；失败入离线队列重发
+    const allMembers = (getLanGroupMembers(groupId) as any[]).map((m) => ({ instanceId: m.instance_id, userId: m.user_id, numericId: m.numeric_id, displayName: m.display_name, agentId: m.agent_id }));
+    const payload = {
+      groupId,
+      group: { id: groupId, name: g.name, ownerInstance: g.owner_instance, chatMode: g.chat_mode },
+      members: allMembers,
+      addedMembers: added.map((m) => ({ instanceId: m.instanceId, userId: m.userId, numericId: m.numericId, displayName: m.displayName, agentId: m.agentId })),
+      byUserId,
+    };
+    const targets = new Map<string, LanPeer>();
+    for (const p of invitedPeers) targets.set(p.instanceId, p);
+    for (const p of this.groupRemotePeers(groupId)) targets.set(p.instanceId, p);
+    for (const peer of targets.values()) {
+      try {
+        await sendToPeer(peer, '/api/lan/peer/group-member-added', payload);
+      } catch (e: any) {
+        console.error(`[LAN] 群成员同步 ${peer.instanceId} 失败:`, e.message);
+        this.enqueueForPeer(peer.instanceId, '/api/lan/peer/group-member-added', payload);
+      }
+    }
+    this.broadcast({ type: 'lan.group.member.added', chatId: LAN_SOCIAL_CHANNEL, groupId, added: added.map((m) => m.displayName), timestamp: Date.now() });
+    return { ok: true, added: added.length, groupId };
+  }
+
+  /** P1: 接收创建者引擎的群成员新增同步（幂等；本地无群则按完整名单建群） */
+  handleGroupMemberAdded(body: any): any {
+    const { groupId, group, members, addedMembers } = body || {};
+    if (!groupId || !group) return { error: '缺少群组信息' };
+    for (const m of (members || [])) {
+      if (m.instanceId !== getLanInstanceId()) {
+        upsertLanRemoteIdentity({ userId: m.userId, instanceId: m.instanceId, numericId: m.numericId, displayName: m.displayName, agentId: m.agentId });
+      }
+    }
+    const isNew = !getLanGroup(groupId);
+    const toAdd = isNew ? (members || []) : (Array.isArray(addedMembers) ? addedMembers : []);
+    if (toAdd.length) {
+      this.materializeGroupLocally(groupId, group.name, group.ownerInstance || getLanInstanceId(), group.chatMode || 'free', toAdd);
+    }
+    this.broadcast({ type: 'lan.group.member.added', chatId: LAN_SOCIAL_CHANNEL, groupId, timestamp: Date.now() });
+    return { ok: true };
   }
 
   listGroups() {
@@ -1152,20 +1247,30 @@ export class LanSocialHub {
     }
     // v5-P0-B 修复: 来源 IP 校验 fail-closed — 无来源 IP 或无法匹配群成员引擎 IP 时一律拒绝
     const reqIp = String((body as any)._requestIp || '').replace(/^::ffff:/, ''); // P0-1: from body
-    if (!reqIp) {
-      console.warn('[LAN][Security] Agent invoke rejected: 缺少来源IP');
-      return { error: '请求来源缺失，拒绝执行' };
-    }
-    const memberIps = new Set<string>();
-    for (const m of invokeMembers) {
-      if (m.instanceId !== getLanInstanceId()) {
-        const peer = getLanPeer(m.instanceId);
-        if (peer?.lanIp) memberIps.add(String(peer.lanIp).replace(/^::ffff:/, ''));
+    // P3: Mesh relay 来源校验 — _meshFromInstance 由本地分发器从已鉴权 relay 消息注入（远端 body 不可伪造）
+    const meshFrom = String((body as any)._meshFromInstance || '');
+    const meshOk = !!meshFrom && invokeMembers.some((m: any) => {
+      if (m.instanceId === getLanInstanceId()) return false;
+      const p = getLanPeer(m.instanceId) as any;
+      return !!p && p.meshRoute === meshFrom;
+    });
+    if (!meshOk) {
+      // v5-P0-B 修复: 来源 IP 校验 fail-closed — 无来源 IP 或无法匹配群成员引擎 IP 时一律拒绝
+      if (!reqIp) {
+        console.warn('[LAN][Security] Agent invoke rejected: 缺少来源IP');
+        return { error: '请求来源缺失，拒绝执行' };
       }
-    }
-    if (memberIps.size === 0 || !memberIps.has(reqIp)) {
-      console.warn('[LAN][Security] Agent invoke rejected:', reqIp, 'expected:', [...memberIps]);
-      return { error: '请求来源不在群组成员中' };
+      const memberIps = new Set<string>();
+      for (const m of invokeMembers) {
+        if (m.instanceId !== getLanInstanceId()) {
+          const peer = getLanPeer(m.instanceId);
+          if (peer?.lanIp && peer.lanIp !== 'mesh') memberIps.add(String(peer.lanIp).replace(/^::ffff:/, ''));
+        }
+      }
+      if (memberIps.size === 0 || !memberIps.has(reqIp)) {
+        console.warn('[LAN][Security] Agent invoke rejected:', reqIp, 'expected:', [...memberIps]);
+        return { error: '请求来源不在群组成员中' };
+      }
     }
     const entry: AgentRosterEntry = {
       userId: agent.userId || agent.user_id, displayName: agent.displayName || agent.display_name, agentId: agent.id,
@@ -1180,6 +1285,24 @@ export class LanSocialHub {
   // ════════════════════════════════════════════
 
   /** 群成员对应的远程邻居实例（去重，排除自己） */
+  /**
+   * P3 安全门禁：Mesh relay 调用方准入校验。
+   * relay 消息由平台以 MESH_TOKEN 鉴权实例身份，但不校验业务成员关系，
+   * 因此对群组类操作必须确认「调用方实例确实是该群的远程成员」，否则任意
+   * 持有 MESH_TOKEN 的对端都能改写本机群配置、注入群消息。
+   * 未知群（如建群同步首次到达）放行，由各 handler 自行幂等建群。
+   */
+  isMeshPeerAllowed(rpcPath: string, groupId: string | undefined, fromMeshInstance: string): boolean {
+    if (!groupId) return false;
+    const members = getLanGroupMembers(groupId);
+    if (!members.length) return true;
+    return members.some((m: any) => {
+      if (m.instanceId === getLanInstanceId()) return false;
+      const p = getLanPeer(m.instanceId) as any;
+      return !!p && p.meshRoute === fromMeshInstance;
+    });
+  }
+
   private groupRemotePeers(groupId: string): LanPeer[] {
     const members = getLanGroupMembers(groupId);
     const peers: LanPeer[] = [];

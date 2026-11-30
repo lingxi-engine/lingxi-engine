@@ -12,6 +12,7 @@
 import type { LanPeer } from './lan-discovery.js';
 import { getLanInstanceId } from './lan-discovery.js';
 import { createHmac } from 'crypto';
+import { isMeshConnected, sendLanRpc } from '../core/instance-mesh.js';
 
 /** 协议标识头 */
 const PROTO_HEADER = 'x-lingxi-lan-proto';
@@ -88,6 +89,10 @@ export async function sendToPeer<T = any>(
   body: any,
   opts: LanSendOptions = {}
 ): Promise<T> {
+  // P3: 纯 Mesh 虚拟邻居（无真实 LAN 地址）→ 直接走 relay RPC
+  if ((peer as any).meshRoute && (!peer.lanIp || peer.lanIp === 'mesh' || !peer.port)) {
+    return await sendLanRpc((peer as any).meshRoute, path, body, opts.timeoutMs ?? 25000) as T;
+  }
   const url = `http://${peer.lanIp}:${peer.port}${path}`;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -123,6 +128,15 @@ export async function sendToPeer<T = any>(
       if (attempt < retries) {
         await sleep(Math.min(500 * Math.pow(2, attempt), 4000));
         continue;
+      }
+            // P3: 直连不可达 → 若 Mesh 在线，经平台 relay 兜底（跨公网引擎互通）
+      if (isMeshConnected()) {
+        const meshRoute = (peer as any).meshRoute || peer.instanceId;
+        try {
+          return await sendLanRpc(meshRoute, path, body, opts.timeoutMs ?? 25000) as T;
+        } catch (rpcErr: any) {
+          throw new Error(`邻居 ${peer.lanIp} 直连与 Mesh 兜底均失败: ${rpcErr.message}`);
+        }
       }
       throw new Error(`邻居 ${peer.lanIp} 不可达（已重试 ${retries} 次）: ${(netErr as any)?.message || netErr}`);
     }

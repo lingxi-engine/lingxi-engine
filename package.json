@@ -29,7 +29,8 @@
     "verify:deploy": "node scripts/verify-deploy.cjs",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "check-encoding": "node scripts/check-html-encoding.mjs"
   },
   "bin": {
     "lingxi": "./src/cli/chat.ts"

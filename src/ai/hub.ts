@@ -54,7 +54,7 @@ const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY || "";
 const NVIDIA_BASE_URL = process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1";
 const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || "http://localhost:11434/v1";
 const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || "";
-const DEEPSEEK_BASE_URL = process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1";
+const DEEPSEEK_BASE_URL = process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com";
 
 // 英伟达 NIM 推荐模型（支持 function calling + 中文）
 // 英伟达 NIM 推荐模型（2026-09-13 全量实测 HTTP 200 复核）
@@ -409,7 +409,7 @@ export class AIHub {
     }
     // 按 type 补默认 baseUrl，避免空地址 fallback 到 OpenAI
     const DEFAULT_URLS: Record<string, string> = {
-      deepseek: 'https://api.deepseek.com/v1',
+      deepseek: 'https://api.deepseek.com',
       openai: 'https://api.openai.com/v1',
       anthropic: 'https://api.anthropic.com/v1',
       google: 'https://generativelanguage.googleapis.com/v1beta/openai',

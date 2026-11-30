@@ -821,10 +821,17 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
               </select>
               <span id="lanGroupMembers" style="font-size:10px;color:var(--text3)"></span>
             </div>
+            <!-- P2: 群聊天视图切换（双栏 / 成员聊天 / 智能体交互） -->
+            <div style="display:flex;gap:4px;padding:4px 12px;background:var(--bg2);border-bottom:1px solid var(--border)">
+              <button class="btn-sm" id="lanGTabSplit" onclick="lanSwitchGroupTab('split')" style="background:var(--accent);color:#fff">▥ 双栏</button>
+              <button class="btn-sm" id="lanGTabHuman" onclick="lanSwitchGroupTab('human')" style="background:var(--bg3);color:var(--text2)">💬 成员聊天</button>
+              <button class="btn-sm" id="lanGTabAgent" onclick="lanSwitchGroupTab('agent')" style="background:var(--bg3);color:var(--text2)">🤖 智能体交互</button>
+            </div>
+
             <!-- 两个聊天框上下排列 -->
             <div style="flex:1;display:flex;flex-direction:column;overflow:hidden">
               <!-- 成员聊天 -->
-              <div style="flex:1;display:flex;flex-direction:column;min-height:0;border-bottom:2px solid var(--border)">
+              <div id="lanHumanPane" style="flex:1;display:flex;flex-direction:column;min-height:0;border-bottom:2px solid var(--border)">
                 <div style="padding:4px 12px;background:var(--bg2);font-size:12px;color:var(--accent);border-bottom:1px solid var(--border)" data-i18n="social.memberChat">💬 成员聊天</div>
                 <div class="messages" id="lanHumanMessages" style="flex:1"><div class="empty" data-i18n="social.noMsg">暂无消息</div></div>
                 <div class="input-area">
@@ -833,7 +840,7 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
                 </div>
               </div>
               <!-- 智能体交互 -->
-              <div style="flex:1;display:flex;flex-direction:column;min-height:0">
+              <div id="lanAgentPane" style="flex:1;display:flex;flex-direction:column;min-height:0">
                 <div style="padding:4px 12px;background:var(--bg2);font-size:12px;color:var(--accent);border-bottom:1px solid var(--border)"><span data-i18n="social.agentChat">🤖 智能体交互</span> <span style="color:var(--text3);font-size:10px" data-i18n="social.agentHint">（发话题，各方灵犀引擎按当前模式回复）</span></div>
                 <div class="messages" id="lanAgentMessages" style="flex:1"><div class="empty" data-i18n="social.noMsg">暂无消息</div></div>
                 <div class="input-area">
@@ -1298,3 +1305,4 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 
 </body>
 </html>
+

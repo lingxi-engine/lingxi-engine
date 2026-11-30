@@ -7,8 +7,15 @@
 //   手机只是同一账号的投影与遥控器：同一套记忆、同一批智能体、同一个工作区、
 //   同一批正在运行的长任务、同一批工具能力。
 //   - 必须用【同一个账号】登录；
-//   - 可指向官方云引擎，也可指向你自己电脑上跑的引擎；
+//   - 可指向你自己部署的云端引擎，也可指向你自己电脑上跑的引擎；
 //   - 换地址 = 换引擎，不是换 App。
+//
+// v1.5.0 起（自部署模型）：
+//   - 移除「官方连接 Hub」入口：不再默认连接任何官方共享云端。
+//     各自部署各自的灵犀（本地电脑 / 自己的云服务器），各自登录各自的实例；
+//   - 改为「我的云端」入口：填入你自己的云端灵犀地址，登录与电脑相同的账号后，
+//     「我的灵犀」自动列出名下所有在线引擎，人在外面也能一键接管家里电脑；
+//   - 官网只提供下载与部署指南，不提供共享算力。
 //
 // 依赖：零第三方依赖。全部用系统自带 WebKit。
 
@@ -38,17 +45,20 @@ enum L10n {
             "zh": [
                 "appName": "灵犀",
                 "connecting": "正在连接引擎…",
-                "connected": "已连接 · 算力运行在引擎端（你的电脑或云端）",
+                "connected": "已连接 · 算力运行在引擎端（你的电脑/服务器）",
                 "offline": "未连接",
                 "cannotConnect": "无法连接到灵犀引擎",
                 "retry": "重 试",
                 "changeEndpoint": "更换引擎地址",
                 "chooseEngine": "选择要操控的引擎",
                 "chooseMsg": "登录账号后，云端和你电脑上的灵犀都会出现在「我的灵犀」里。\n电脑需要保持引擎运行并登录同一账号，才会显示为在线。\n\n这里也可以直接填一台自建引擎的地址。",
-                "endpointHint": "例如 http://192.168.1.10:3456",
+                "endpointHint": "例如 http://192.168.1.10:3456 或 https://你的域名",
                 "connect": "连接",
                 "cancel": "取消",
-                "restoreCloud": "恢复官方云端",
+                "myCloud": "我的云端",
+                "myCloudTitle": "我的云端灵犀",
+                "myCloudMsg": "填入你自己部署的云端灵犀地址。登录与电脑相同的账号后，手机就能在外面远程接管家里电脑。\n\n还没有云端服务器？官网下载页有一键部署指南（Docker / 安装脚本），部署在你自己的服务器上，数据完全归你。",
+                "myCloudHint": "例如 https://lingxi.你的域名.com",
                 "language": "语言 / Language",
                 "langChanged": "语言已切换",
                 "exitTitle": "退出灵犀？",
@@ -66,22 +76,44 @@ enum L10n {
                 "atsBlocked": "系统禁止了不安全的 http 连接",
                 "hintSameNetwork": "· 手机和引擎要在同一网络，或引擎已开放公网地址",
                 "hintEngineRunning": "· 确认引擎已启动并在监听端口",
-                "hintChangeEndpoint": "· 顶栏点一下可以更换引擎地址"
+                "hintChangeEndpoint": "· 顶栏点一下可以更换引擎地址",
+                "statusScanning": "正在自动搜索局域网内的灵犀…",
+                "foundTitle": "发现灵犀引擎",
+                "foundMsg": "选择要连接的设备：\n\n· 💻 局域网引擎：直连，速度最快\n· 🌐 我的云端：你自己部署的云端灵犀，登录与电脑相同的账号，自动列出你名下所有在线引擎，人在外面也能一键接管",
+                "noneFoundTitle": "未发现局域网引擎",
+                "noneFoundMsg": "没有扫描到同一 Wi-Fi 下的灵犀引擎。\n\n· 确认电脑上已启动灵犀引擎\n· 或选「我的云端」：填入你自己的云端地址，登录账号远程控制，无需同一 Wi-Fi\n· 也可以手动输入地址（公网 / Tailscale 等）",
+                "optionHub": "🌐 我的云端 · 远程控制（自己的服务器）",
+                "optionManual": "✏️ 手动输入地址",
+                "setupNeeded": "第一次使用灵犀手机版\n\n灵犀是「遥控器」：算力在你自己的电脑/服务器上，手机只负责操控。\n\n正在自动搜索同一 Wi-Fi 下的灵犀引擎…\n搜到后点一下即可连接。\n\n也可以点下方「更换引擎地址」：\n· 选「我的云端」填入你自己的云端地址，登录账号远程控制\n· 或手动输入引擎地址",
+                "engineSwitched": "已切换引擎",
+                "endpointEmpty": "地址不能为空",
+                "err410": "这个地址的服务已下线\n\n地址：%1$s\n\n(HTTP 410)\n\n· 点顶栏「更换引擎地址」\n· 局域网引擎会自动扫描；也可填入你自己的云端地址",
+                "errConnect": "连不上这台引擎\n\n地址：%1$s\n\n(%2$d) %3$s\n\n· 局域网直连：手机和电脑要在同一 Wi-Fi，且电脑上的灵犀已启动\n· 人在外面：请改用「我的云端」（你自己的服务器）登录账号接管\n· 点顶栏可以更换引擎地址",
+                "err404": "这台引擎上没有手机版页面\n\n地址：%1$s\n\n(HTTP 404)\n\n· 可能不是灵犀引擎，或版本太老\n· 请升级到最新版再试",
+                "errHttp": "引擎返回了错误\n\n地址：%1$s\n\n(HTTP %2$d)\n\n· 引擎可能正在重启，稍后重试\n· 点顶栏可以更换引擎地址",
+                "fileChooser": "选择要交给引擎的文件",
+                "noFilePicker": "这台手机没有可用的文件选择器",
+                "cantOpenPicker": "无法打开文件选择器",
+                "downloadOnPc": "这个文件需要到电脑上下载",
+                "noApp": "没有能打开该链接的应用",
             ],
             "zh-TW": [
                 "appName": "靈犀",
                 "connecting": "正在連線引擎…",
-                "connected": "已連線 · 算力運行在引擎端（你的電腦或雲端）",
+                "connected": "已連線 · 算力運行在引擎端（你的電腦/伺服器）",
                 "offline": "未連線",
                 "cannotConnect": "無法連線到靈犀引擎",
                 "retry": "重 試",
                 "changeEndpoint": "更換引擎位址",
                 "chooseEngine": "選擇要操控的引擎",
                 "chooseMsg": "登入帳號後，雲端和你電腦上的靈犀都會出現在「我的靈犀」裡。\n電腦需要保持引擎運行並登入同一個帳號，才會顯示為在線。\n\n這裡也可以直接填一台自建引擎的位址。",
-                "endpointHint": "例如 http://192.168.1.10:3456",
+                "endpointHint": "例如 http://192.168.1.10:3456 或 https://你的域名",
                 "connect": "連線",
                 "cancel": "取消",
-                "restoreCloud": "恢復官方雲端",
+                "myCloud": "我的雲端",
+                "myCloudTitle": "我的雲端靈犀",
+                "myCloudMsg": "填入你自己部署的雲端靈犀位址。登入與電腦相同的帳號後，手機就能在外面遠程接管家裡電腦。\n\n還沒有雲端伺服器？官網下載頁有一鍵部署指南（Docker / 安裝腳本），部署在你自己的伺服器上，資料完全歸你。",
+                "myCloudHint": "例如 https://lingxi.你的域名.com",
                 "language": "語言 / Language",
                 "langChanged": "語言已切換",
                 "exitTitle": "退出靈犀？",
@@ -99,7 +131,26 @@ enum L10n {
                 "atsBlocked": "系統禁止了不安全的 http 連線",
                 "hintSameNetwork": "· 手機和引擎要在同一網路，或引擎已開放公網位址",
                 "hintEngineRunning": "· 確認引擎已啟動並在監聽連接埠",
-                "hintChangeEndpoint": "· 頂欄點一下可以更換引擎位址"
+                "hintChangeEndpoint": "· 頂欄點一下可以更換引擎位址",
+                "statusScanning": "正在自動搜尋區域網路內的靈犀…",
+                "foundTitle": "發現靈犀引擎",
+                "foundMsg": "選擇要連線的設備：\n\n· 💻 區域網路引擎：直連，速度最快\n· 🌐 我的雲端：你自己部署的雲端靈犀，登入與電腦相同的帳號，自動列出你名下所有在線引擎，人在外面也能一鍵接管",
+                "noneFoundTitle": "未發現區域網路引擎",
+                "noneFoundMsg": "沒有掃描到同一 Wi-Fi 下的靈犀引擎。\n\n· 確認電腦上已啟動靈犀引擎\n· 或選「我的雲端」：填入你自己的雲端位址，登入帳號遠程控制，無需同一 Wi-Fi\n· 也可以手動輸入位址（公網 / Tailscale 等）",
+                "optionHub": "🌐 我的雲端 · 遠程控制（自己的伺服器）",
+                "optionManual": "✏️ 手動輸入位址",
+                "setupNeeded": "第一次使用靈犀手機版\n\n靈犀是「遙控器」：算力在你自己的電腦/伺服器上，手機只負責操控。\n\n正在自動搜尋同一 Wi-Fi 下的靈犀引擎…\n搜到後點一下即可連線。\n\n也可以點下方「更換引擎位址」：\n· 選「我的雲端」填入你自己的雲端位址，登入帳號遠程控制\n· 或手動輸入引擎位址",
+                "engineSwitched": "已切換引擎",
+                "endpointEmpty": "位址不能為空",
+                "err410": "這個位址的服務已下線\n\n位址：%1$s\n\n(HTTP 410)\n\n· 點頂欄「更換引擎位址」\n· 區域網路引擎會自動掃描；也可填入你自己的雲端位址",
+                "errConnect": "連不上這台引擎\n\n位址：%1$s\n\n(%2$d) %3$s\n\n· 區域網路直連：手機和電腦要在同一 Wi-Fi，且電腦上的靈犀已啟動\n· 人在外面：請改用「我的雲端」（你自己的伺服器）登入帳號接管\n· 點頂欄可以更換引擎位址",
+                "err404": "這台引擎上沒有手機版頁面\n\n位址：%1$s\n\n(HTTP 404)\n\n· 可能不是靈犀引擎，或版本太舊\n· 請升級到最新版再試",
+                "errHttp": "引擎回傳了錯誤\n\n位址：%1$s\n\n(HTTP %2$d)\n\n· 引擎可能正在重啟，稍後重試\n· 點頂欄可以更換引擎位址",
+                "fileChooser": "選擇要交給引擎的檔案",
+                "noFilePicker": "這台手機沒有可用的檔案選擇器",
+                "cantOpenPicker": "無法打開檔案選擇器",
+                "downloadOnPc": "這個檔案需要到電腦上下載",
+                "noApp": "沒有能打開該連結的應用程式",
             ],
             "en": [
                 "appName": "LingXi",
@@ -110,11 +161,14 @@ enum L10n {
                 "retry": "Retry",
                 "changeEndpoint": "Change engine address",
                 "chooseEngine": "Choose the engine to control",
-                "chooseMsg": "Sign in once and both your cloud and computer LingXi show up under “My LingXi”.\nYour computer must keep the engine running and be signed in with the same account to appear online.\n\nYou can also enter a self-hosted engine address here.",
-                "endpointHint": "e.g. http://192.168.1.10:3456",
+                "chooseMsg": "Sign in once and both your cloud and computer LingXi show up under “My LingXi”.\\nYour computer must keep the engine running and be signed in with the same account to appear online.\\n\\nYou can also enter a self-hosted engine address here.",
+                "endpointHint": "e.g. http://192.168.1.10:3456 or https://your.domain.com",
                 "connect": "Connect",
                 "cancel": "Cancel",
-                "restoreCloud": "Back to official cloud",
+                "myCloud": "My Cloud",
+                "myCloudTitle": "My Cloud LingXi",
+                "myCloudMsg": "Enter your self-hosted cloud LingXi address. Sign in with the same account as your computer to remotely take over your home machine from anywhere.\\n\\nDon't have a cloud server yet? The official download page has one-click deployment guides (Docker / install script) to deploy on your own server — your data, your control.",
+                "myCloudHint": "e.g. https://lingxi.yourdomain.com",
                 "language": "Language / 语言",
                 "langChanged": "Language changed",
                 "exitTitle": "Leave LingXi?",
@@ -132,7 +186,26 @@ enum L10n {
                 "atsBlocked": "iOS blocked an insecure http connection",
                 "hintSameNetwork": "· Phone and engine must share a network, or the engine must be public",
                 "hintEngineRunning": "· Make sure the engine is running and listening",
-                "hintChangeEndpoint": "· Tap the top bar to change the engine address"
+                "hintChangeEndpoint": "· Tap the top bar to change the engine address",
+                "statusScanning": "Scanning for LingXi engines on LAN…",
+                "foundTitle": "Found LingXi Engines",
+                "foundMsg": "Choose an engine to connect:\\n\\n· 💻 LAN Engine: direct, fastest\\n· 🌐 My Cloud: your self-hosted cloud LingXi, sign in with same account to list all your online engines and remote control from anywhere",
+                "noneFoundTitle": "No LAN Engines Found",
+                "noneFoundMsg": "No LingXi engine found on this Wi-Fi.\\n\\n· Make sure the engine is running on your computer\\n· Or choose “My Cloud”: enter your cloud address, sign in to remote control without same Wi-Fi\\n· Or enter address manually (public / Tailscale)",
+                "optionHub": "🌐 My Cloud · Remote (your server)",
+                "optionManual": "✏️ Enter address manually",
+                "setupNeeded": "First time using LingXi Mobile\\n\\nLingXi is a “remote control”: compute runs on your computer/server, phone only controls.\\n\\nAuto-scanning for LingXi engines on this Wi-Fi…\\nTap to connect when found.\\n\\nOr tap “Change Engine Address” below:\\n· Choose “My Cloud” to enter your cloud address\\n· Or enter engine address manually",
+                "engineSwitched": "Engine switched",
+                "endpointEmpty": "Address cannot be empty",
+                "err410": "This engine service is gone\\n\\nAddress: %1$s\\n\\n(HTTP 410)\\n\\n· Tap top bar to change engine address\\n· LAN engines auto-scan; or enter your cloud address",
+                "errConnect": "Cannot reach this engine\\n\\nAddress: %1$s\\n\\n(%2$d) %3$s\\n\\n· LAN: phone & computer on same Wi-Fi, engine running\\n· Away from home: use “My Cloud” (your server) to sign in\\n· Tap top bar to change engine address",
+                "err404": "This engine has no mobile page\\n\\nAddress: %1$s\\n\\n(HTTP 404)\\n\\n· Might not be a LingXi engine, or version too old\\n· Upgrade to latest and try again",
+                "errHttp": "Engine returned an error\\n\\nAddress: %1$s\\n\\n(HTTP %2$d)\\n\\n· Engine might be restarting, retry later\\n· Tap top bar to change engine address",
+                "fileChooser": "Select files for the engine",
+                "noFilePicker": "No file picker available on this phone",
+                "cantOpenPicker": "Cannot open file picker",
+                "downloadOnPc": "Download this file on your computer",
+                "noApp": "No app can open this link",
             ]
         ]
         return d[lang]?[key] ?? d["zh"]?[key] ?? key
@@ -157,28 +230,38 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 // MARK: - 引擎地址存储
 
 enum EngineStore {
-    private static let key = "lingxi.endpoint"
-    /// 默认官方云引擎。自部署用户可在「更换引擎地址」里改成自己的。
-    static let defaultEndpoint = "https://lingxi-engine.com"
+    private static let endpointKey = "lingxi.endpoint"
+    private static let myCloudKey = "lingxi.myCloud"
 
+    /// v1.5.0: 无默认官方云端。留空 = 纯本地模式，首次启动自动扫描局域网。
     static var endpoint: String {
         get {
-            let raw = UserDefaults.standard.string(forKey: key) ?? ""
-            return normalize(raw.isEmpty ? defaultEndpoint : raw)
+            let raw = UserDefaults.standard.string(forKey: endpointKey) ?? ""
+            return normalize(raw)
         }
-        set { UserDefaults.standard.set(normalize(newValue), forKey: key) }
+        set { UserDefaults.standard.set(normalize(newValue), forKey: endpointKey) }
+    }
+
+    /// v1.5.0: 「我的云端」地址 —— 用户自己部署的云端灵犀
+    static var myCloudEndpoint: String {
+        get { UserDefaults.standard.string(forKey: myCloudKey) ?? "" }
+        set { UserDefaults.standard.set(normalize(newValue), forKey: myCloudKey) }
     }
 
     /// 手机 App 入口：先登录账号，再在「我的灵犀」里选择云端 / 电脑引擎。
     static var appURL: URL? {
-        guard let base = URL(string: endpoint) else { return nil }
+        guard let base = URL(string: endpoint), !endpoint.isEmpty else { return nil }
         var s = base.absoluteString
         if s.hasSuffix("/") { s.removeLast() }
         return URL(string: s + "/app/?lang=" + L10n.lang)
     }
 
-    /// 兼容旧调用
-    static var mobileURL: URL? { appURL }
+    static var myCloudAppURL: URL? {
+        guard let base = URL(string: myCloudEndpoint), !myCloudEndpoint.isEmpty else { return nil }
+        var s = base.absoluteString
+        if s.hasSuffix("/") { s.removeLast() }
+        return URL(string: s + "/app/?lang=" + L10n.lang)
+    }
 
     static func normalize(_ raw: String) -> String {
         var v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -230,6 +313,13 @@ enum EngineStore {
     }
 }
 
+// MARK: - 局域网发现结果
+
+private struct DiscoveredEngine {
+    let endpoint: String
+    let label: String
+}
+
 // MARK: - 主界面：遥控台
 
 final class EngineViewController: UIViewController {
@@ -247,6 +337,7 @@ final class EngineViewController: UIViewController {
 
     private var loadObserver: NSKeyValueObservation?
     private var failed = false
+    private var discovering = false
 
     /// WebView 发起的文件选择回调；非 nil 时说明有一次待处理的选择在飞。
     private var openPanelCompletion: (([URL]?) -> Void)?
@@ -318,7 +409,7 @@ final class EngineViewController: UIViewController {
             langBtn.heightAnchor.constraint(equalToConstant: 40)
         ])
 
-        // 点标题区域可换引擎（按钮自己处理点击，避免手势把按钮吃掉）
+        // 点标题区域可换引擎（按钮自己处理点击，事件不会穿透，故单独绑）
         titleLabel.isUserInteractionEnabled = true
         titleLabel.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(promptEndpoint)))
 
@@ -425,12 +516,13 @@ final class EngineViewController: UIViewController {
         errorView.addArrangedSubview(settingsBtn)
     }
 
-    // MARK: 加载
+    // MARK: 加载 / 重载
 
     private func loadEngine() {
-        endpointLabel.text = EngineStore.shorten(EngineStore.endpoint)
-        guard let url = EngineStore.mobileURL else {
-            showError("引擎地址无效\n\n\(EngineStore.endpoint)")
+        endpointLabel.text = EngineStore.endpoint.isEmpty ? L10n.t("endpointUnset") : EngineStore.shorten(EngineStore.endpoint)
+        guard let url = EngineStore.appURL else {
+            showSetupGuide()
+            startDiscovery()
             return
         }
         failed = false
@@ -445,7 +537,7 @@ final class EngineViewController: UIViewController {
         loadEngine()
     }
 
-    // MARK: 错误
+    // MARK: 错误 / 引导
 
     private func showError(_ msg: String) {
         failed = true
@@ -454,7 +546,14 @@ final class EngineViewController: UIViewController {
         statusBar.text = L10n.t("offline")
     }
 
-    // MARK: 换引擎
+    private func showSetupGuide() {
+        failed = true
+        errorLabel.text = L10n.t("setupNeeded")
+        errorView.isHidden = false
+        statusBar.text = L10n.t("statusScanning")
+    }
+
+    // MARK: 换引擎 / 我的云端
 
     @objc private func promptEndpoint() {
         let alert = UIAlertController(
@@ -470,10 +569,8 @@ final class EngineViewController: UIViewController {
             tf.autocorrectionType = .no
         }
         alert.addAction(UIAlertAction(title: L10n.t("cancel"), style: .cancel))
-        alert.addAction(UIAlertAction(title: L10n.t("restoreCloud"), style: .default) { [weak self] _ in
-            UserDefaults.standard.removeObject(forKey: "lingxi.endpoint")
-            self?.clearWebsiteData()
-            self?.loadEngine()
+        alert.addAction(UIAlertAction(title: L10n.t("myCloud"), style: .default) { [weak self] _ in
+            self?.promptMyCloud()
         })
         alert.addAction(UIAlertAction(title: L10n.t("connect"), style: .default) { [weak self] _ in
             let before = EngineStore.endpoint
@@ -483,6 +580,37 @@ final class EngineViewController: UIViewController {
                 // 换引擎 = 换一套会话，清干净免得串号
                 if typed != before { self?.clearWebsiteData() }
             }
+            self?.loadEngine()
+        })
+        present(alert, animated: true)
+    }
+
+    /// v1.5.0: 「我的云端」—— 填入自己部署的云端灵犀地址，保存后记住。
+    private func promptMyCloud() {
+        let alert = UIAlertController(
+            title: L10n.t("myCloudTitle"),
+            message: L10n.t("myCloudMsg"),
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.text = EngineStore.myCloudEndpoint
+            tf.placeholder = L10n.t("myCloudHint")
+            tf.keyboardType = .URL
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
+        }
+        alert.addAction(UIAlertAction(title: L10n.t("cancel"), style: .cancel))
+        alert.addAction(UIAlertAction(title: L10n.t("connect"), style: .default) { [weak self] _ in
+            let v = EngineStore.normalize(alert.textFields?.first?.text ?? "")
+            if v.isEmpty {
+                let toast = UIAlertController(title: nil, message: L10n.t("endpointEmpty"), preferredStyle: .alert)
+                toast.addAction(UIAlertAction(title: "好", style: .default))
+                self?.present(toast, animated: true)
+                return
+            }
+            EngineStore.myCloudEndpoint = v
+            EngineStore.endpoint = v
+            self?.clearWebsiteData()
             self?.loadEngine()
         })
         present(alert, animated: true)
@@ -523,10 +651,245 @@ final class EngineViewController: UIViewController {
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         web.configuration.websiteDataStore
             .removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
-                // URL 删完才 reset，否则 localStorage 还会残留
                 self?.web.configuration.websiteDataStore.httpCookieStore
                     .deleteAllCookies { }
             }
+    }
+
+    // MARK: 局域网自动发现（v1.5.0 新增，与 Android 端对齐）
+
+    /// 开始自动发现：UDP 3457 灯塔监听 + 本网段 3456 端口 TCP 探测
+    private func startDiscovery() {
+        if discovering { return }
+        discovering = true
+        statusBar.text = L10n.t("statusScanning")
+
+        var found = [DiscoveredEngine]()
+        let foundLock = NSLock()
+
+        // ① UDP 灯塔监听（4.2 秒）
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.listenBeacons(found: &found, lock: foundLock, windowMs: 4200)
+
+            // ② TCP 扫描本网段 /24
+            self?.scanSubnet(found: &found, lock: foundLock)
+
+            // 等待 UDP 结束
+            Thread.sleep(forTimeInterval: 0.5)
+
+            DispatchQueue.main.async { [weak self] in
+                self?.discovering = false
+                // 扫描期间用户可能已手动设置了地址
+                if !EngineStore.endpoint.isEmpty { return }
+                let merged = self?.dedupe(found) ?? []
+                self?.showDiscoveredDialog(merged)
+            }
+        }
+    }
+
+    /// UDP 3457 灯塔监听：解析 lingxi-beacon JSON
+    private func listenBeacons(found: inout [DiscoveredEngine], lock: NSLock, windowMs: Int) {
+        var socket: Darwin.socket_t?
+        let port: UInt16 = 3457
+
+        // 创建 UDP socket
+        socket = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard socket != nil, socket! >= 0 else { return }
+        defer { if let s = socket { Darwin.close(s) } }
+
+        var reuse: Int32 = 1
+        Darwin.setsockopt(socket!, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+        addr.sin_len = __uint8_t(MemoryLayout<sockaddr_in>.size)
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(socket!, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if bindResult != 0 { return }
+
+        // 设置接收超时
+        var timeout = timeval(tv_sec: 0, tv_usec: 400_000)
+        Darwin.setsockopt(socket!, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        let deadline = Date().timeIntervalSince1970 * 1000 + Double(windowMs)
+        let myIps = localIpv4s()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+
+        while Date().timeIntervalSince1970 * 1000 < deadline {
+            var fromAddr = sockaddr_in()
+            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let received = withUnsafeMutablePointer(to: &fromAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
+                    Darwin.recvfrom(socket!, &buffer, buffer.count, 0, ptr, &fromLen)
+                }
+            }
+            guard received > 0 else { continue }
+
+            let data = Data(buffer.prefix(received))
+            guard let jsonStr = String(data: data, encoding: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  json["type"] as? String == "lingxi-beacon",
+                  json["proto"] as? Int == 1 else { continue }
+
+            let port = json["port"] as? Int ?? 3456
+            let version = json["version"] as? String ?? ""
+            var who = ""
+            if let users = json["users"] as? [[String: Any]], let first = users.first {
+                who = first["displayName"] as? String ?? ""
+            }
+
+            // 选 IP：优先同网段，其次 lanIp，最后包来源
+            var ip = pickBeaconIp(json, myIps: myIps, srcAddr: String(cString: inet_ntoa(fromAddr.sin_addr)))
+            if ip.isEmpty { continue }
+
+            let label = (who.isEmpty ? "灵犀引擎" : who) + (version.isEmpty ? "" : " · v\(version)")
+            let endpoint = "http://\(ip):\(port)"
+
+            lock.lock()
+            if !found.contains(where: { $0.endpoint == endpoint }) {
+                found.append(DiscoveredEngine(endpoint: endpoint, label: label))
+            }
+            lock.unlock()
+        }
+    }
+
+    private func pickBeaconIp(_ json: [String: Any], myIps: [String], srcAddr: String) -> String {
+        if let ips = json["lanIps"] as? [String] {
+            for ip in ips {
+                guard !ip.isEmpty, !ip.hasPrefix("127.") else { continue }
+                let pre = subnetPrefix(ip)
+                for my in myIps where subnetPrefix(my) == pre { return ip }
+            }
+        }
+        if let lanIp = json["lanIp"] as? String, !lanIp.isEmpty, !lanIp.hasPrefix("127."), lanIp != "0.0.0.0" {
+            return lanIp
+        }
+        return srcAddr
+    }
+
+    private func subnetPrefix(_ ip: String) -> String {
+        guard let i = ip.lastIndex(of: ".") else { return ip }
+        return String(ip[..<i])
+    }
+
+    /// 本网段 /24 快速 TCP 扫描：3456 端口连通后再用 /api/health 确认
+    private func scanSubnet(found: inout [DiscoveredEngine], lock: NSLock) {
+        let myIps = localIpv4s()
+        guard !myIps.isEmpty else { return }
+
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+
+        for my in myIps {
+            let pre = subnetPrefix(my)
+            for h in 1...254 {
+                let ip = "\(pre).\(h)"
+                if ip == my { continue }
+                group.enter()
+                queue.async {
+                    defer { group.leave() }
+                    if let version = self.healthCheck(ip) {
+                        let endpoint = "http://\(ip):3456"
+                        let label = "灵犀引擎" + (version.isEmpty ? "" : " · v\(version)")
+                        lock.lock()
+                        if !found.contains(where: { $0.endpoint == endpoint }) {
+                            found.append(DiscoveredEngine(endpoint: endpoint, label: label))
+                        }
+                        lock.unlock()
+                    }
+                }
+            }
+        }
+        group.wait(timeout: .now() + 6)
+    }
+
+    /// GET /api/health：200 且 JSON 含 ok 字段才认定是灵犀引擎
+    private func healthCheck(_ ip: String) -> String? {
+        guard let url = URL(string: "http://\(ip):3456/api/health") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 1.5
+        request.httpMethod = "GET"
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var result: String? = nil
+
+        URLSession.shared.dataTask(with: request) { data, response, _ in
+            defer { semaphore.signal() }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  json["ok"] != nil else { return }
+            result = json["version"] as? String ?? ""
+        }.resume()
+
+        _ = semaphore.wait(timeout: .now() + 2)
+        return result
+    }
+
+    private func localIpv4s() -> [String] {
+        var out = [String]()
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return out }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr = first
+        while ptr.pointee.ifa_next != nil {
+            defer { ptr = ptr.pointee.ifa_next }
+            let flags = Int32(ptr.pointee.ifa_flags)
+            if (flags & (IFF_UP | IFF_LOOPBACK)) != (IFF_UP) { continue }
+            guard let addr = ptr.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST)
+            let ip = String(cString: hostname)
+            if !out.contains(ip) { out.append(ip) }
+        }
+        return out
+    }
+
+    private func dedupe(_ in: [DiscoveredEngine]) -> [DiscoveredEngine] {
+        var seen = Set<String>()
+        return `in`.filter { seen.insert($0.endpoint).inserted }
+    }
+
+    /// 扫描结果选择框：发现的引擎 + 我的云端 + 手动输入
+    private func showDiscoveredDialog(_ engines: [DiscoveredEngine]) {
+        var items = [String]()
+        for e in engines { items.append("💻 \(e.label)\n\(e.endpoint)") }
+        items.append(L10n.t("optionHub"))
+        items.append(L10n.t("optionManual"))
+
+        let title = engines.isEmpty ? L10n.t("noneFoundTitle") : L10n.t("foundTitle")
+        let msg = engines.isEmpty ? L10n.t("noneFoundMsg") : L10n.t("foundMsg")
+
+        let alert = UIAlertController(title: title, message: msg, preferredStyle: .alert)
+        for (idx, item) in items.enumerated() {
+            alert.addAction(UIAlertAction(title: item, style: .default) { [weak self] _ in
+                if idx < engines.count {
+                    self?.connectTo(engines[idx].endpoint)
+                } else if idx == engines.count {
+                    self?.promptMyCloud()
+                } else {
+                    self?.promptEndpoint()
+                }
+            })
+        }
+        alert.addAction(UIAlertAction(title: L10n.t("cancel"), style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func connectTo(_ endpoint: String) {
+        let before = EngineStore.endpoint
+        EngineStore.endpoint = endpoint
+        if endpoint != before { clearWebsiteData() }
+        failed = false
+        errorView.isHidden = true
+        loadEngine()
     }
 
     // MARK: 布局
@@ -633,7 +996,7 @@ extension EngineViewController: WKNavigationDelegate {
                 head = "连不上这台引擎"
             }
         }
-        let url = EngineStore.mobileURL?.absoluteString ?? EngineStore.endpoint
+        let url = EngineStore.appURL?.absoluteString ?? EngineStore.endpoint
         return "\(head)\n\n地址：\(url)\n\n\(detail)"
     }
 }
@@ -648,7 +1011,6 @@ extension EngineViewController: WKUIDelegate {
                  runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping ([URL]?) -> Void) {
-        // 引擎可能只接受图片/文档，按它要的类型给筛选器
         var types: [UTType] = [.data]
         if parameters.acceptsImages { types.append(.image) }
         if parameters.acceptsMedia {
@@ -659,7 +1021,6 @@ extension EngineViewController: WKUIDelegate {
         picker.delegate = self
         picker.modalPresentationStyle = .formSheet
 
-        // 已有一次选择在进行中，先把它取消掉，避免回调泄漏
         if let prev = openPanelCompletion { prev(nil) }
         openPanelCompletion = completionHandler
         present(picker, animated: true)
@@ -718,7 +1079,6 @@ extension EngineViewController: WKUIDelegate {
 extension EngineViewController: UIDocumentPickerDelegate {
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        // asCopy: true 时文件已拷进沙盒，引擎端可以直接读
         let completion = openPanelCompletion
         openPanelCompletion = nil
         completion?(urls)
