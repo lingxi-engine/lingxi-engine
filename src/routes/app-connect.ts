@@ -1224,7 +1224,12 @@ export class AppConnectService {
         }
         const t = self.issueTicket(req.user, instanceId);
         // 有中继通道 → 走 Hub 中继（公网可达）；否则直连 endpoint（局域网场景）
+        // preferRelay: 调用方（远程设备面板）显式要求优先中继；无中继通道时仍回落直连
+        const preferRelay = req.body?.preferRelay === true;
         const viaRelay = self.relayChannels.has(instanceId);
+        if (preferRelay && !viaRelay) {
+          console.warn('[app-connect] preferRelay 已请求但该实例无中继通道，回落直连:', instanceId);
+        }
         const hubBase = self.publicEndpoint();
         let connectUrl: string;
         let relayKey = '';

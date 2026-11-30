@@ -5209,9 +5209,12 @@ function lanRenderSearch(results) {
   if (!results.length) { list.innerHTML = '<div class="empty">' + t('social.noUserMatch') + '</div>'; return; }
   let html = '<div style="font-size:11px;color:var(--text3);margin-bottom:6px">' + t('social.searchResults') + '</div>';
   for (const r of results) {
+    const isMe = String(r.numericId) === String(lanMyId());
     html += '<div style="display:flex;align-items:center;justify-content:space-between;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:6px;font-size:12px">' +
       '<span>' + (r.local ? '🏠' : '🌐') + ' ' + esc(r.displayName) + ' <span style="color:var(--text3)">#' + r.numericId + '</span></span>' +
-      (String(r.numericId) === String(lanMyId()) ? '<span style="color:var(--text3);font-size:10px">' + t('social.localMachine') + '</span>' : '<button class="btn-sm" onclick="lanAddFriend(' + r.numericId + ')">' + t('social.addFriend') + '</button>') +
+      (isMe ? '<span style="color:var(--text3);font-size:10px">' + t('social.localMachine') + '</span>' :
+        '<span style="display:flex;gap:4px"><button class="btn-sm" onclick="lanAddFriend(' + r.numericId + ')">' + t('social.addFriend') + '</button>' +
+        '<button class="btn-sm" onclick="lanInviteToGroup(' + r.numericId + ')" title="邀请加入已有群组">拉入群</button></span>') +
       '</div>';
   }
   list.innerHTML = html;
@@ -5236,7 +5239,9 @@ function lanRenderFriends(incoming, friends) {
   } else {
     for (const f of friends) {
       html += '<div style="display:flex;align-items:center;justify-content:space-between;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:6px;font-size:12px">' +
-        '<span>👤 ' + esc(f.displayName) + (f.numericId ? ' <span style="color:var(--text3)">#' + f.numericId + '</span>' : '') + ' ' + (f.online ? '🟢' : '⚪') + '</span></div>';
+        '<span>👤 ' + esc(f.displayName) + (f.numericId ? ' <span style="color:var(--text3)">#' + f.numericId + '</span>' : '') + ' ' + (f.online ? '🟢' : '⚪') + '</span>' +
+        (f.numericId ? '<button class="btn-sm" onclick="lanInviteToGroup(' + f.numericId + ')" title="邀请加入已有群组">拉入群</button>' : '') +
+        '</div>';
     }
   }
   list.innerHTML = html;
@@ -5253,6 +5258,58 @@ function lanRenderGroups(groups) {
       '<div style="font-size:11px;color:var(--text3);margin-top:2px">' + t('social.memberMode', {n: g.memberCount || 0, mode: esc(g.chatMode || 'free')}) + '</div></div>';
   }
   list.innerHTML = html;
+}
+
+// ── P1: 拉好友入群（选择目标群组弹窗） ──
+var _lanInviteNid = null;
+async function lanInviteToGroup(numericId) {
+  if (!authToken) { toast(t('social.loginToAdd')); return; }
+  try {
+    const d = await api('/api/lan/groups', 'GET');
+    const groups = (d && d.groups) || [];
+    if (!groups.length) { toast('还没有群组，请先创建群组'); lanShowCreateGroup(); return; }
+    showLanGroupPicker(numericId, groups);
+  } catch (e) { toast('⚠️ ' + e.message); }
+}
+function showLanGroupPicker(numericId, groups) {
+  _lanInviteNid = Number(numericId);
+  var old = document.getElementById('lanGroupPickerWrap');
+  if (old) old.remove();
+  var wrap = document.createElement('div');
+  wrap.id = 'lanGroupPickerWrap';
+  wrap.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9999;display:flex;align-items:center;justify-content:center';
+  wrap.innerHTML = '<div style="background:#1e1f26;border:1px solid #333;border-radius:10px;width:420px;max-width:92vw;max-height:80vh;display:flex;flex-direction:column">' +
+    '<div style="padding:12px 16px;border-bottom:1px solid #333;font-size:14px;font-weight:600">👥 邀请 #' + numericId + ' 加入群组（可多选）</div>' +
+    '<div style="flex:1;overflow-y:auto;padding:6px 0;min-height:100px">' +
+    groups.map(function(g) {
+      return '<label style="display:flex;align-items:center;gap:8px;padding:8px 16px;border-bottom:1px solid #222;cursor:pointer">' +
+        '<input type="checkbox" class="lanGroupPickerCb" value="' + g.id + '">' +
+        '<span style="font-size:13px;flex:1">👥 ' + esc(g.name) + ' <span style="color:#888;font-size:11px">(' + (g.memberCount || 0) + '人 · ' + esc(g.chatMode || 'free') + ')</span></span></label>';
+    }).join('') +
+    '</div>' +
+    '<div style="padding:10px 16px;border-top:1px solid #333;display:flex;gap:8px;justify-content:flex-end">' +
+    '<button class="btn-sm btn-accept" onclick="lanGroupPickerConfirm()">✓ 确认邀请</button>' +
+    '<button class="btn-sm" onclick="hideLanGroupPicker()">' + t('common.cancel') + '</button>' +
+    '</div></div>';
+  wrap.addEventListener('click', function(e) { if (e.target === wrap) hideLanGroupPicker(); });
+  document.body.appendChild(wrap);
+}
+function hideLanGroupPicker() { var w = document.getElementById('lanGroupPickerWrap'); if (w) w.remove(); _lanInviteNid = null; }
+async function lanGroupPickerConfirm() {
+  var gids = [];
+  document.querySelectorAll('.lanGroupPickerCb:checked').forEach(function(cb) { gids.push(cb.value); });
+  if (!gids.length) { toast('请至少选择一个群组'); return; }
+  var okCount = 0, lastErr = '';
+  for (var i = 0; i < gids.length; i++) {
+    try {
+      var r = await api('/api/lan/group-invite-member', 'POST', { groupId: gids[i], memberNumericIds: [_lanInviteNid], userId: lanMyId() });
+      if (r && r.ok) okCount++; else lastErr = (r && r.error) || '邀请失败';
+    } catch (e) { lastErr = e.message; }
+  }
+  hideLanGroupPicker();
+  if (okCount) toast('✅ 已邀请加入 ' + okCount + ' 个群组' + (lastErr ? '（部分失败: ' + lastErr + '）' : ''));
+  else toast('⚠️ ' + (lastErr || '邀请失败'));
+  if (lanTab === 'groups') lanRefresh();
 }
 
 async function lanAddFriend(numericId) {
@@ -5385,6 +5442,7 @@ async function lanOpenGroup(groupId) {
     // 载入两个聊天历史
     lanLoadHistory(d.group.humanChatId, document.getElementById('lanHumanMessages'));
     lanLoadHistory(d.group.agentChatId, document.getElementById('lanAgentMessages'));
+    lanRestoreGroupTab();
   } catch (e) { toast('⚠' + e.message); }
 }
 
@@ -5411,6 +5469,27 @@ async function lanLoadHistory(chatId, container) {
     }
     container.scrollTop = container.scrollHeight;
   } catch (e) { container.innerHTML = '<div class="empty">' + t('err.loadFail') + '</div>'; }
+}
+
+// ── P2: 群聊天视图切换（双栏 / 成员聊天 / 智能体交互） ──
+let lanGroupTab = 'split';
+function lanSwitchGroupTab(mode) {
+  if (['split', 'human', 'agent'].indexOf(mode) < 0) mode = 'split';
+  lanGroupTab = mode;
+  const hp = document.getElementById('lanHumanPane');
+  const ap = document.getElementById('lanAgentPane');
+  if (hp) hp.style.display = (mode === 'agent') ? 'none' : 'flex';
+  if (ap) ap.style.display = (mode === 'human') ? 'none' : 'flex';
+  ['split', 'human', 'agent'].forEach(function(k) {
+    const b = document.getElementById('lanGTab' + k.charAt(0).toUpperCase() + k.slice(1));
+    if (b) { b.style.background = k === mode ? 'var(--accent)' : 'var(--bg3)'; b.style.color = k === mode ? '#fff' : 'var(--text2)'; }
+  });
+  try { localStorage.setItem('lingxi-lan-gtab', mode); } catch (e) {}
+}
+function lanRestoreGroupTab() {
+  let saved = 'split';
+  try { saved = localStorage.getItem('lingxi-lan-gtab') || 'split'; } catch (e) {}
+  lanSwitchGroupTab(saved);
 }
 
 async function lanSetGroupMode(mode) {
@@ -5568,6 +5647,9 @@ function handleLanMessage(msg) {
   } else if (type === 'lan.group.invited') {
     toast(t('social.groupInvited', {name: msg.name || ''}));
     if (lanTab === 'groups') lanRefresh();
+  } else if (type === 'lan.group.member.added') {
+    if (lanTab === 'groups') lanRefresh();
+    if (lanCurrentGroup && msg.groupId === lanCurrentGroup.id) { lanOpenGroup(lanCurrentGroup.id); }
   } else if (type === 'lan.group.created') {
     if (lanTab === 'groups') lanRefresh();
   } else if (type === 'error') {

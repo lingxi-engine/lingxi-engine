@@ -93,8 +93,8 @@ import { MessageRouter } from './src/core/router.js';
 import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
-import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getMeshInfo, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, type PeerMessage } from './src/core/instance-mesh.js';
-import { startLanDiscovery, stopLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, getLanIp, type LanUser } from './src/net/lan-discovery.js';
+import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getMeshInfo, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, type PeerMessage } from './src/core/instance-mesh.js';
+import { startLanDiscovery, stopLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, getLanIp, registerMeshPeer, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
 import { LanSocialHub, LAN_SOCIAL_CHANNEL } from './src/net/lan-social.js';
 import { ToolRegistry } from './src/tools/registry.js';
@@ -105,6 +105,7 @@ import { UsageTracker } from './src/core/usage-tracker.js';
 import { MCPManager } from './src/mcp/adapter.js';
 import { ProviderRegistry } from './src/ai/provider-registry.js';
 import { BrowserManager } from './src/tools/browser.js';
+import { TaskOrchestrator } from './src/tools/task-orchestrator.js';
 import { PluginManager } from './src/plugins/plugin-manager.js';
 import { CronScheduler, createCronJob, validateSchedule, type JobPayload } from './src/core/cron-scheduler.js';
 import { WebhookScheduler, registerWebhookRoutes } from './src/core/webhook-scheduler.js';
@@ -460,6 +461,15 @@ async function main() {
     }
     console.log('[Browser] ', browserToolDefs.length, '个工具已注册');
   }
+  // P4: Task Orchestrator (unconditional registration)
+  const taskOrchestrator = new TaskOrchestrator();
+  taskOrchestrator.setToolRegistry(toolRegistry);
+  const taskToolDefs = TaskOrchestrator.getToolDefinitions();
+  const taskHandlers = taskOrchestrator.getHandlers();
+  for (const toolDef of taskToolDefs) {
+    try { toolRegistry.registerTool(toolDef, taskHandlers[toolDef.name]); } catch { /* dup */ }
+  }
+  console.log('[TaskOrchestrator]', taskToolDefs.length, 'tools registered');
 
   // ── P2-4: 插件管理器 ──
   const pluginManager = new PluginManager([
@@ -768,7 +778,7 @@ if (HUB_ONLY) {
   console.log('[Hub] HUB_ONLY=1 纯连接 Hub 模式：仅 /api/auth/* 与 /api/app/* 可用，其余 API 404');
 }
 
-  // v2 安全修复：阻止备份/敏感文件被 download  // v2 安全修复：阻止备份/敏感文件被 download（必须放在 express.static 前面）
+  // v2 安全修复：阻止备份/敏感文件被 download（必须放在 express.static 前面）
   app.use((req: any, res: any, next: any) => {
     if (/\.bak\.|\.bak-|^\/\.(env|git)|\.sql$|\.db$|\.log$/i.test(req.path)) {
       return res.status(403).send('Forbidden');
@@ -990,8 +1000,6 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   // ════════════════════════════════════════════════
 
   // ── V7: 注册（邮箱 + 密码 + 数字 ID） ──
-  // v2.0.44: 公开注册开关（src/auth/registration-gate.ts）：自建实例默认开放，
-  // 私有实例设 REGISTRATION_OPEN=false 关闭 —— 各自部署各自的灵犀。
   app.post('/api/auth/register', authRateLimit, async (req, res) => {
     if (!registrationOpen()) return registrationClosedReply(res);
     try {
@@ -1580,12 +1588,6 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
     try {
       const { id, chatId, userId, agentId, role } = req.body;
       if (!id || !chatId) return res.status(400).json({ error: 'id 和 chatId 必填' });
-      // v2.0.44: 参与者必须指向真实用户或 AI —— 堵住 user_id='undefined' 垃圾行
-      const uidStr = String(userId ?? '').trim();
-      const aidStr = String(agentId ?? '').trim();
-      const uidOk = !!uidStr && uidStr !== 'undefined' && uidStr !== 'null';
-      const aidOk = !!aidStr && aidStr !== 'undefined' && aidStr !== 'null';
-      if (!uidOk && !aidOk) return res.status(400).json({ error: 'userId 或 agentId 必填' });
       // P1-4 修复: 身份伪造防护 — userId 必须为 JWT 持有者
       // ⭐ v2.1.2 修复 F5 会话消失：admin-auto（本地免登录）模式下 sub='admin' 是虚拟身份，
       //    与前端的 clientId（u-xxx）永远不匹配 → participant 写入被 403 拒绝 → 会话列表空白。
@@ -1632,7 +1634,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
           });
         }
       }
-      db.addParticipant(id, chatId, uidOk ? uidStr : undefined, aidOk ? aidStr : undefined, finalRole);
+      db.addParticipant(id, chatId, userId, agentId, finalRole);
       res.json({ ok: true });
     } catch (err: any) {
       if (err.message?.includes('UNIQUE')) return res.json({ ok: true, exists: true });
@@ -1907,13 +1909,25 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
-  // Serve static uploads（禁止执行脚本，仅允许安全类型）
-  app.use('/uploads', (req: any, res: any, next: any) => {
-    // 阻止 HTML/JS 等可执行内容被浏览器渲染
-    res.setHeader('X-Content-Type-Options', 'nosniff');
+  // // Serve static uploads（禁止执行脚本，仅允许安全类型）
+// 文本类文件（.md/.txt/.json 等）inline 打开，其余强制下载
+const INLINE_EXTS = new Set([
+  'md', 'markdown', 'txt', 'json', 'js', 'ts', 'jsx', 'tsx',
+  'html', 'htm', 'css', 'xml', 'yaml', 'yml', 'csv', 'log',
+  'py', 'java', 'cpp', 'c', 'h', 'cs', 'go', 'rs', 'rb', 'php',
+  'sh', 'bat', 'ps1', 'sql', 'ini', 'cfg', 'conf', 'toml',
+  'vue', 'svelte', 'dart', 'kt', 'swift', 'scala', 'clj', 'ex', 'exs'
+]);
+app.use('/uploads', (req: any, res: any, next: any) => {
+  // 防止 HTML/JS 等可执行内容被浏览器执行导致 XSS
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  // 判断扩展名：文本类 inline，其余 attachment
+  const ext = (req.path.split('.').pop() || '').toLowerCase();
+  if (!INLINE_EXTS.has(ext)) {
     res.setHeader('Content-Disposition', 'attachment');
-    next();
-  }, express.static(uploadsDir, { index: false }));
+  }
+  next();
+}, express.static(uploadsDir, { index: false }));
 
   // ── 头像静态文件服务 ──
   const avatarsDir = join(dataDir, 'avatars');
@@ -2428,72 +2442,30 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
       res.flushHeaders?.();
-      const send = (event: string, data: unknown) => { res.write(`event: ${event}\n`); res.write(`data: ${JSON.stringify(data)}\n\n`); };
-
-      // Build messages with token-aware truncation per model
-      const MAX_HISTORY_TOKENS = 8000; // conservative default, models have 8k-32k windows
-      const buildMessages = (modelId: string, sys: string, extra: Array<{role?: string; content: string; name?: string; tool_call_id?: string}> = []) => {
+      const send = (event: string, data: any) => { res.write(`event: ${event}\n`); res.write(`data: ${JSON.stringify(data)}\n\n`); };
+      const buildMessages = (_m: string, sys: string, extra: any[] = []) => {
         const msgs: any[] = [{ role: 'system', content: sys }];
-        let tokenEstimate = 0;
-        const estimateTokens = (text: string) => Math.ceil(text.length / 3.5);
-        tokenEstimate += estimateTokens(sys);
-        
-        const hist = (history || []).slice().reverse();
-        const kept: Array<{role?: string; content: string; name?: string; tool_call_id?: string}> = [];
-        for (const h of hist) {
-          const t = estimateTokens(h.content || '');
-          if (tokenEstimate + t > MAX_HISTORY_TOKENS) break;
-          kept.unshift({ role: h.role || 'user', content: h.content, name: h.name, tool_call_id: h.tool_call_id });
-          tokenEstimate += t;
-        }
-        for (const m of kept) msgs.push({ role: m.role || 'user', content: m.content, name: m.name, tool_call_id: m.tool_call_id });
-        
-        for (const h of extra) {
-          const t = estimateTokens(h.content || '');
-          if (tokenEstimate + t > MAX_HISTORY_TOKENS) break;
-          msgs.push({ role: h.role || 'user', content: h.content, name: h.name, tool_call_id: h.tool_call_id });
-          tokenEstimate += t;
-        }
-        
+        for (const h of (history || []).slice(-10)) msgs.push({ role: h.role || 'user', content: h.content });
+        for (const h of extra) msgs.push({ role: h.role || 'user', content: h.content });
         msgs.push({ role: 'user', content: message });
         return msgs;
       };
-
-      const callModel = async (modelId: string, sys: string, extra: Array<{role?: string; content: string; name?: string; tool_call_id?: string}> = []): Promise<string> => {
+      const callModel = async (modelId: string, sys: string, extra: any[] = []): Promise<string> => {
         const cr = aiHub.getClient(modelId);
-        if (!cr) {
-          if (process.env.LINGXI_STRICT_MODEL === 'true') {
-            throw new Error(`严格模式下找不到模型: ${modelId} (已禁用静默降级)`);
-          }
-          console.warn('[MultiAI] 模型未命中，尝试默认模型:', modelId, '->', aiHub.getDefaultModel());
-          const fallback = aiHub.getClient(aiHub.getDefaultModel());
-          if (!fallback) throw new Error('找不到模型且无默认模型可用: ' + modelId);
-          return callModel(aiHub.getDefaultModel(), sys, extra);
-        }
-        
+        if (!cr) throw new Error('找不到模型: ' + modelId);
         const msgs = buildMessages(modelId, sys, extra);
         let full = '';
-        
-        const tools = toolRegistry 
-          ? toolRegistry.listToolsForSkills(['general-assistant']).map((t) => ({
-              type: 'function' as const,
-              function: { name: t.name, description: t.description, parameters: { type: 'object', properties: t.parameters?.properties || {}, required: t.parameters?.required || [] } }
-            }))
-          : undefined;
-        
+        // 获取通用助手的工具列表
+        const tools = toolRegistry ? toolRegistry.listToolsForSkills(['general-assistant']).map((t: any) => ({
+          type: 'function',
+          function: { name: t.name, description: t.description, parameters: { type: 'object', properties: t.parameters.properties || {}, required: t.parameters.required || [] } }
+        })) : undefined;
         try {
-          const stream = await cr.client.chat.completions.create({ 
-            model: cr.resolvedModel, 
-            messages: msgs as any, 
-            stream: true, 
-            temperature: 0.7, 
-            tools: tools as any 
-          });
-          
-          for await (const chunk of stream) {
+          const stream = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs, stream: true, temperature: 0.7, tools: tools as any });
+          for await (const chunk of stream as any) {
             const d = chunk.choices?.[0]?.delta?.content;
             if (d) { full += d; send('chunk', { model: modelId, text: d }); }
-            
+            // 处理工具调用
             const toolCalls = chunk.choices?.[0]?.delta?.tool_calls;
             if (toolCalls && toolRegistry) {
               for (const tc of toolCalls) {
@@ -2502,17 +2474,17 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
                     const args = JSON.parse(tc.function.arguments || '{}');
                     const result = await toolRegistry.execute({ id: tc.id || 'multi-ai-tool', name: tc.function.name, arguments: args });
                     send('tool', { model: modelId, tool: tc.function.name, result: JSON.stringify(result).slice(0, 200) });
-                    msgs.push({ role: 'assistant', content: '', tool_calls: [tc] });
+                    msgs.push({ role: 'assistant', tool_calls: [tc] });
                     msgs.push({ role: 'tool', tool_call_id: tc.id || 'multi-ai-tool', content: JSON.stringify(result).slice(0, 4000) });
-                  } catch(e: unknown) { send('tool', { model: modelId, tool: tc.function.name, error: (e as Error).message }); }
+                  } catch(e: any) { send('tool', { model: modelId, tool: tc.function.name, error: e.message }); }
                 }
               }
             }
           }
-        } catch (e: unknown) {
-          const resp = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs as any, temperature: 0.7, tools: tools as any });
+        } catch (e: any) {
+          const resp = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs, temperature: 0.7, tools: tools as any });
           full = resp.choices?.[0]?.message?.content || '';
-          
+          // 非流式也处理工具调用
           const respToolCalls = resp.choices?.[0]?.message?.tool_calls;
           if (respToolCalls && toolRegistry) {
             for (const tc of respToolCalls) {
@@ -2520,100 +2492,69 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
                 const args = JSON.parse(tc.function.arguments || '{}');
                 const result = await toolRegistry.execute({ id: tc.id || 'multi-ai-tool', name: tc.function.name, arguments: args });
                 send('tool', { model: modelId, tool: tc.function.name, result: JSON.stringify(result).slice(0, 200) });
-                msgs.push({ role: 'assistant', content: '', tool_calls: [tc] });
+                msgs.push({ role: 'assistant', tool_calls: [tc] });
                 msgs.push({ role: 'tool', tool_call_id: tc.id || 'multi-ai-tool', content: JSON.stringify(result).slice(0, 4000) });
-              } catch(e2: unknown) { send('tool', { model: modelId, tool: tc.function.name, error: (e2 as Error).message }); }
+              } catch(e2: any) { send('tool', { model: modelId, tool: tc.function.name, error: e2.message }); }
             }
+            // 如果有工具调用，再请求一次让模型基于工具结果回复
             if (respToolCalls.length > 0) {
-              const resp2 = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs as any, temperature: 0.7 });
+              const resp2 = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs, temperature: 0.7 });
               full = resp2.choices?.[0]?.message?.content || full;
               send('chunk', { model: modelId, text: full });
             }
           }
           if (!full) { full = resp.choices?.[0]?.message?.content || ''; send('chunk', { model: modelId, text: full }); }
         }
-        
         send('done', { model: modelId, full });
         return full;
       };
-      
       const mt = mode || 'free';
-      
       if (mt === 'free' || mt === 'brainstorm') {
         const p = mt === 'brainstorm' ? '你是一个创意顾问。请针对用户的问题提出你的独特想法和建议，要具体、有创意。' : '你是一个有用的AI助手。请回答用户的问题。';
-        await Promise.all(models.map(async (m: string) => {
-          try {
-            await callModel(m, p);
-          } catch (e: unknown) {
-            send('error', { model: m, error: (e as Error).message });
-          }
-        }));
+        await Promise.all(models.map(m => callModel(m, p).catch(e => { send('error', { model: m, error: e.message }); return ''; })));
       } else if (mt === 'debate') {
-        const replies: string[] = [];
+        const replies: any[] = [];
         for (let i = 0; i < models.length; i++) {
           const pos = i === 0 ? '正方（支持）' : i === 1 ? '反方（反对）' : `第${i+1}方观点`;
-          const dh = replies.map((r, j) => ({ role: 'assistant' as const, content: `[${models[j]} 的发言]: ${r}` }));
+          const dh = replies.map((r, j) => ({ role: 'assistant', content: `[${models[j]} 的发言]: ${r}` }));
           send('start', { model: models[i], position: pos });
-          try {
-            replies.push(await callModel(models[i], `你正在参加一场辩论。你的立场是${pos}。请针对用户的议题发表你的观点和论据${dh.length > 0 ? '以下是其他参与者的发言，请回应他们的观点：' : ''}`, dh));
-          } catch (e: unknown) {
-            send('error', { model: models[i], error: (e as Error).message });
-            replies.push('');
-          }
+          replies.push(await callModel(models[i], `你正在参加一场辩论。你的立场是${pos}。请针对用户的议题发表你的观点和论据。${dh.length > 0 ? '以下是其他参与者的发言，请回应他们的观点：' : ''}`, dh).catch(e => { send('error', { model: models[i], error: e.message }); return ''; }));
         }
       } else if (mt === 'roundtable') {
-        const replies: string[] = [];
+        const replies: any[] = [];
         for (let i = 0; i < models.length; i++) {
-          const rh = replies.map((r, j) => ({ role: 'assistant' as const, content: `[${models[j]} 的发言]: ${r}` }));
+          const rh = replies.map((r, j) => ({ role: 'assistant', content: `[${models[j]} 的发言]: ${r}` }));
           send('start', { model: models[i], round: i + 1 });
-          try {
-            replies.push(await callModel(models[i], `你正在参加一个圆桌讨论。请就用户提出的话题分享你的专业见解${rh.length > 0 ? '请参考其他参与者的发言并补充你的观点：' : ''}`, rh));
-          } catch (e: unknown) {
-            send('error', { model: models[i], error: (e as Error).message });
-            replies.push('');
-          }
+          replies.push(await callModel(models[i], `你正在参加一个圆桌讨论。请就用户提出的话题分享你的专业见解。${rh.length > 0 ? '请参考其他参与者的发言并补充你的观点：' : ''}`, rh).catch(e => { send('error', { model: models[i], error: e.message }); return ''; }));
         }
       } else if (mt === 'chain') {
         let acc = '';
         for (let i = 0; i < models.length; i++) {
-          const ch = i > 0 ? [{ role: 'assistant' as const, content: `[上一个模型(${models[i-1]})的分析]: ${acc}` }] : [];
+          const ch = i > 0 ? [{ role: 'assistant', content: `[上一个模型(${models[i-1]})的分析]: ${acc}` }] : [];
           send('start', { model: models[i], step: i + 1 });
-          try {
-            acc = await callModel(models[i], i === 0 ? '你是一个分析专家。请分析用户的问题并给出你的初步判断。' : '你是一个续写专家。上一个模型已经给出了分析，请在此基础上深入分析并给出你的结论。', ch);
-          } catch (e: unknown) {
-            send('error', { model: models[i], error: (e as Error).message });
-            acc = '';
-          }
+          acc = await callModel(models[i], i === 0 ? '你是一个分析专家。请分析用户的问题并给出你的初步判断。' : '你是一个续写专家。上一个模型已经给出了分析，请在此基础上深入分析并给出你的结论。', ch).catch(e => { send('error', { model: models[i], error: e.message }); return ''; });
         }
       } else if (mt === 'vote') {
-        const props: Array<{model: string; content: string}> = [];
+        const props: any[] = [];
         for (let i = 0; i < models.length; i++) {
           send('start', { model: models[i], phase: 'proposal' });
-          try {
-            props.push({ model: models[i], content: await callModel(models[i], '你是一个决策顾问。请针对用户的问题给出你的方案和建议。') });
-          } catch (e: unknown) {
-            send('error', { model: models[i], error: (e as Error).message });
-            props.push({ model: models[i], content: '' });
-          }
+          props.push({ model: models[i], content: await callModel(models[i], '你是一个决策顾问。请针对用户的问题给出你的方案和建议。').catch(e => { send('error', { model: models[i], error: e.message }); return ''; }) });
         }
         for (let i = 0; i < models.length; i++) {
           const pt = props.map(p => `[${p.model}的方案]: ${p.content.slice(0, 500)}...`).join('\n\n');
           send('start', { model: models[i], phase: 'vote' });
-          try {
-            await callModel(models[i], `你是一个评委。以下是多个方案，请评价并投票选出最佳方案，说明理由。\n\n${pt}`);
-          } catch (e: unknown) {
-            send('error', { model: models[i], error: (e as Error).message });
-          }
+          await callModel(models[i], `你是一个评委。以下是多个方案，请评价并投票选出最佳方案，说明理由。\n\n${pt}`).catch(e => { send('error', { model: models[i], error: e.message }); });
         }
       } else { return res.status(400).json({ error: '不支持的模式: ' + mt }); }
       send('complete', { mode: mt, models });
       res.end();
-    } catch (err: unknown) {
+    } catch (err: any) {
       console.error('[MultiAI] error:', err);
-      if (!res.headersSent) res.status(500).json({ error: (err as Error).message });
-      else { res.write(`event: error\ndata: ${JSON.stringify({ error: (err as Error).message })}\n\n`); res.end(); }
+      if (!res.headersSent) res.status(500).json({ error: err.message });
+      else { res.write(`event: error\ndata: ${JSON.stringify({ error: err.message })}\n\n`); res.end(); }
     }
   });
+
   app.post('/api/providers', requireAuth, (req, res) => {
     try {
       // 补全 id 和 baseUrl（前端可能没传）
@@ -2955,7 +2896,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   // ── 灵犀 MVP 闭环（任务/报价/合同/交付/争议/结算/通知/审计/智能体预算）──
   // ── 好友/会话路由（含 PATCH /api/chats/:id/name 会话重命名）──
   // v2.0.25: 此前该模块仅被测试引用，主入口从未注册 → 生产环境改名端点 404
-  registerFriendsChatsRoutes(app, { db, requireAuth, broadcast } as any);
+  registerFriendsChatsRoutes(app, { db, requireAuth, broadcast, getLanSocial: () => lanSocial } as any);
 
   // AI 浣跨敤鏉冩巿鏉冿紙鍔犲ソ鍙嬮粯璁ゆ棤鎺堟潈锛岄渶涓讳汉鍚屾剰锛汧EATURE_AGENT_GRANTS=off 鍙洖婊氾級
   ensureAgentGrantsSchema();
@@ -4160,6 +4101,67 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   }
 
   const lanSocial = new LanSocialHub({ router, manager, broadcast, getLocalUsers: getLocalLanUsers });
+  // P3: LAN-RPC over Mesh 分发器 — 跨公网好友/群组同步（relay 已用 MESH_TOKEN 鉴权实例身份）
+  setLanRpcHandler(async (rpcPath: string, rpcBody: any, fromMeshInstance: string) => {
+    // 剥离可伪造字段，注入可信来源
+    const body = { ...(rpcBody || {}) };
+    delete body._requestIp;
+    delete body._meshFromInstance;
+    body._meshFromInstance = fromMeshInstance;
+    // 注册对端 LAN↔Mesh 身份映射，供回执/群同步路由
+    const fromLanId = body?.from?.instanceId || body?.group?.ownerInstance || '';
+    if (fromLanId && fromMeshInstance) {
+      registerMeshPeer({ lanInstanceId: fromLanId, meshInstanceId: fromMeshInstance });
+    }
+    // P3 安全门禁：relay 只鉴权了实例身份，不鉴权业务关系。
+    // 群组类 RPC 必须由该群的远程成员实例发起，否则拒绝（防跨公网越权改群/注消息）。
+    const gatedPaths = new Set([
+      '/api/lan/peer/group-message',
+      '/api/lan/peer/group-mode',
+      '/api/lan/peer/group-member-added',
+      '/api/lan/peer/group-invite-accepted',
+      '/api/lan/peer/agent-invoke',
+      '/api/lan/peer/group-deleted',
+      '/api/lan/peer/group-member-left',
+    ]);
+    if (gatedPaths.has(rpcPath)) {
+      const gid = String(body?.groupId || '');
+      if (!lanSocial.isMeshPeerAllowed(rpcPath, gid, fromMeshInstance)) {
+        console.warn('[LAN-RPC][Security] 拒绝非群成员实例的 relay 调用:', rpcPath, 'groupId=', gid, 'from=', fromMeshInstance);
+        return { error: '调用方不是该群成员实例，已拒绝' };
+      }
+    }
+    switch (rpcPath) {
+      case '/api/lan/peer/friend-request': return lanSocial.handleIncomingFriendRequest(body);
+      case '/api/lan/peer/friend-accept': return lanSocial.handleFriendAccept(body);
+      case '/api/lan/peer/group-invite': return lanSocial.handleGroupInvite(body);
+      case '/api/lan/peer/group-message': return lanSocial.handleGroupMessage(body);
+      case '/api/lan/peer/group-mode': return lanSocial.handleGroupMode(body);
+      case '/api/lan/peer/group-member-added': return lanSocial.handleGroupMemberAdded(body);
+      case '/api/lan/peer/group-invite-accepted': return lanSocial.handleGroupInviteAccepted(body);
+      case '/api/lan/peer/agent-invoke': return await lanSocial.handleAgentInvoke(body);
+      case '/api/lan/peer/friend-remove': {
+        const { userId, friendId } = body || {};
+        if (!userId || !friendId) return { error: 'userId/friendId 必填' };
+        const fn = (lanSocial as any).removeFriend;
+        return fn ? await fn.call(lanSocial, userId, friendId) : { error: 'removeFriend 不可用' };
+      }
+      case '/api/lan/peer/group-deleted': {
+        const { groupId } = body || {};
+        if (!groupId) return { error: 'groupId 必填' };
+        const fn = (lanSocial as any).deleteGroup;
+        return fn ? await fn.call(lanSocial, '', groupId) : { error: 'deleteGroup 不可用' };
+      }
+      case '/api/lan/peer/group-member-left': {
+        const { groupId, userId } = body || {};
+        if (!groupId || !userId) return { error: 'groupId/userId 必填' };
+        const fn = (lanSocial as any).leaveGroup;
+        return fn ? await fn.call(lanSocial, userId, groupId) : { error: 'leaveGroup 不可用' };
+      }
+      default: return { error: '未知 LAN-RPC 路径: ' + rpcPath };
+    }
+  });
+
 
   // 启动 UDP 发现（可用 LAN_DISCOVERY=off 关闭）
   if ((process.env.LAN_DISCOVERY || 'on').toLowerCase() !== 'off') {
@@ -4334,6 +4336,24 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
       const r = await lanSocial.createGroup(ownerUserId, name, Array.isArray(memberNumericIds) ? memberNumericIds.map(Number) : [], chatMode || 'free');
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
+  });
+
+  // P1: 邀请好友加入已有群组
+  app.post('/api/lan/group-invite-member', requireAuth, async (req, res) => {
+    try {
+      const { groupId, memberNumericIds } = req.body || {};
+      const byUserId = lanUserId(req, req.body?.userId);
+      if (!byUserId || !groupId) return res.status(401).json({ error: '未登录或身份无效' });
+      const r = await lanSocial.inviteToGroup(groupId, byUserId, Array.isArray(memberNumericIds) ? memberNumericIds.map(Number) : []);
+      res.json(r);
+    } catch (err: any) { res.status(400).json({ error: err.message }); }
+  });
+
+  // P1: 邻居引擎群成员新增同步回调
+  app.post('/api/lan/peer/group-member-added', (req, res) => {
+    if (verifyLanRequest(req, res) === null) return;
+    const r = lanSocial.handleGroupMemberAdded(req.body);
+    if (r && r.error) res.status(400).json(r); else res.json(r);
   });
 
   app.get('/api/lan/groups', requireAuth, (_req, res) => {
