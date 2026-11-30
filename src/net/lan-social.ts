@@ -36,7 +36,7 @@ import {
   type LanPeer, type LanUser,
 } from './lan-discovery.js';
 import { sendToPeer } from './lan-transport.js';
-import { findMeshUserByNumericId } from '../core/instance-mesh.js';
+import { findMeshUserByNumericId, getInstanceId } from '../core/instance-mesh.js';
 import { xlanAlias, parseXlanAlias, makeCrossEnginePrivateChatId } from './lan-identity.js';
 import { encryptForPeer, decryptFromPeer, getPeerPublicKey, setPeerPublicKey, getIdentityPublicKeyB64, isE2EE } from '../security/e2ee.js';
 
@@ -180,7 +180,20 @@ export class LanSocialHub {
       // P3: LAN 未发现 → 经 Mesh 平台目录跨公网查找（配置 MESH_PLATFORM_URL 后自动兜底）
       const meshUser = await findMeshUserByNumericId(toNumericId);
       if (meshUser) {
-        registerMeshPeer({ lanInstanceId: meshUser.instanceId, meshInstanceId: meshUser.instanceId, lanIp: meshUser.lanIp, port: meshUser.port, users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }] });
+        // 2026-11-30 修复：目录里的 lanIp/port 是**对端自己上报的内网地址**，
+        // 跨公网/跨网络时本机根本连不上。旧代码把它原样塞进 registerMeshPeer，
+        // 于是 sendToPeer 的「纯 Mesh 路由」判定 `(!lanIp || lanIp==='mesh' || !port)` 不成立
+        // → 先尝试 HTTP 直连对端内网 IP（必然失败），再兜底 relay，
+        // 且部分路径直连失败后直接把错误抛给用户（表现为「邻居 x.x.x.x 直连与 Mesh 兜底均失败」）。
+        // 经 Mesh 目录发现的对端一律标记为纯 relay 路由（lanIp='mesh', port=0），
+        // 是否同网段由 LAN 发现（findPeerByNumericId）负责，不走这里。
+        registerMeshPeer({
+          lanInstanceId: meshUser.instanceId,
+          meshInstanceId: meshUser.instanceId,
+          lanIp: 'mesh',
+          port: 0,
+          users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }],
+        });
         const mp = getLanPeer(meshUser.instanceId);
         if (mp) found = { peer: mp, user: { id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName } as LanUser };
       }
@@ -195,7 +208,10 @@ export class LanSocialHub {
     const fromInfo = {
       userId: fromUser.id, numericId: fromUser.numericId,
       displayName: fromUser.displayName, agentId: fromUser.agentId,
-      instanceId: getLanInstanceId(),
+      // 2026-11-30 修复：LAN_DISCOVERY=off（纯公网/Mesh 部署，服务器常见配置）时
+      // getLanInstanceId() 返回空串，导致跨实例好友申请在对端被判「缺少来源用户信息」直接 400。
+      // Mesh 实例 ID 始终存在（startInstanceMesh 生成），用它兜底。
+      instanceId: getLanInstanceId() || getInstanceId(),
     };
 
     // S7: 占位行用目标真实别名 xlan:<instance>:<userId>，不再用 remote-{numericId}——
@@ -296,7 +312,12 @@ export class LanSocialHub {
     const toUser = this.localUsers().find((u) => u.id === toUserId);
     const toInfo = {
       userId: toUserId, numericId: toUser?.numericId, displayName: toUser?.displayName || '用户',
-      agentId: toUser?.agentId, instanceId: getLanInstanceId(),
+      agentId: toUser?.agentId,
+      // 2026-11-30 修复：与 friend-request 同源问题——LAN_DISCOVERY=off 时
+      // getLanInstanceId() 返回空串，导致对端 isRemoteAccept=false，把跨实例好友
+      // 误当本地用户落库（instanceId:'' / numericId 错成对方本机值 / 私聊 ID 退化）。
+      // Mesh 实例 ID 始终存在，用它兜底。
+      instanceId: getLanInstanceId() || getInstanceId(),
     };
     // S7: to 必须是 camelCase 信息对象（对端解构 to.userId）；
     // 此前直接传 snake_case 数据库行 → 对端 to.userId 恒 undefined，回执处理必失败。

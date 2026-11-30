@@ -110,6 +110,16 @@ let pruneTimer: NodeJS.Timeout | null = null;
 let selfInstanceId = '';
 let config: LanDiscoveryConfig | null = null;
 
+/**
+ * 2026-11-30: Mesh 实例 ID 取值器（由 instance-mesh 启动后注入）。
+ * 用注入而非 import，避免 lan-discovery ↔ instance-mesh 的模块循环依赖，
+ * 也避免 ESM（tsx/vitest 跑 .ts）下 require 不存在导致兜底静默失效。
+ */
+let meshInstanceIdProvider: (() => string) | null = null;
+export function setMeshInstanceIdProvider(fn: () => string): void {
+  meshInstanceIdProvider = fn;
+}
+
 /** 邻居表：instanceId -> LanPeer */
 const peers = new Map<string, LanPeer>();
 
@@ -355,7 +365,21 @@ export function getLanSelfInfo() {
   };
 }
 
-/** 获取本实例稳定 ID */
+/** 获取本实例稳定 ID
+ *
+ * 2026-11-30 修复：LAN_DISCOVERY=off（纯公网/Mesh 部署，服务器常见配置）时
+ * startLanDiscovery 从未被调用 → selfInstanceId 恒为空串。
+ * 该值被好友申请/接受回执/跨引擎私聊 ID/群组归属等大量路径使用，
+ * 空串会导致对端判「缺少来源信息」、把跨实例好友误当本地用户、
+ * 私聊 ID 退化等一连串问题。这里统一兜底，避免每个调用点各补一遍。
+ */
 export function getLanInstanceId(): string {
+  if (selfInstanceId) return selfInstanceId;
+  // 2026-11-30: 用静态导出的函数间接取值，避免 ESM 下 require 不存在
+  // （tsx/vitest 跑 .ts 时 require 会抛 ReferenceError，被 catch 吞掉→兜底失效）
+  try {
+    const meshId = meshInstanceIdProvider ? meshInstanceIdProvider() : '';
+    if (meshId) return (selfInstanceId = meshId);
+  } catch (_e) { /* Mesh 未初始化时忽略 */ }
   return selfInstanceId;
 }

@@ -127,9 +127,11 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
           return res.status(403).json({ error: '无法验证好友请求归属' });
         }
       }
-      const result = db.respondFriendRequest(requestId, action) as { ok: boolean; status: string; error?: string };
-      if (result.error) return res.status(400).json(result);
-      res.json({ ...result, ok: true });
+      const result = db.respondFriendRequest(requestId, action) as { ok: boolean; status: string };
+      // 修复：respondFriendRequest 返回 {ok,status}，无 error 字段；原 result.error 判定永不触发，
+      // 失败会被 ok:true 强制覆盖伪装成成功。改为检查 !result.ok，成功时原样返回。
+      if (!result.ok) return res.status(400).json(result);
+      res.json(result);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -306,7 +308,21 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
     try {
       const chatId = req.params.id as string;
       const content = req.body?.content;
-      const fromUserId = req.body?.fromUserId || req.user?.numeric_id || (req.user as any)?.id;
+      // 2026-11-30 修复：本地免登录模式下 req.user = {sub:'admin', numeric_id:0}，
+      // numeric_id=0 是 falsy、req.user.id 不存在 → fromUserId 恒为 undefined，
+      // 消息落库后 sender_id 变成字符串 'undefined'，对端无法识别发送者。
+      // 这里在缺值时从会话参与者里推导真实的本机用户（非 xlan 别名的那一个）。
+      let fromUserId = req.body?.fromUserId || (req.user?.numeric_id || undefined) || (req.user as any)?.id;
+      if (!fromUserId) {
+        try {
+          const p0 = db.getChatParticipants(chatId);
+          const me = p0.find((p: any) => {
+            const pid = String((p as any).userId ?? (p as any).user_id ?? '');
+            return pid && pid !== 'null' && pid !== 'undefined' && !(p as any).agent_id && !isXlanAlias(pid);
+          });
+          if (me) fromUserId = String((me as any).userId ?? (me as any).user_id);
+        } catch { /* 会话不存在时留给后续 400 */ }
+      }
       // P0-2 修复: 身份伪造防护 — 校验 fromUserId 是否为 JWT 持有者
       if (req.body?.fromUserId) {
         const jwtUser = (req as any).user;
@@ -334,11 +350,18 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
         }
       }
       // F5(内联同步)：只在真实用户参与者里找好友，排除 agent 行与自己，避免选中 agent 或自身
+      // 2026-11-30 修复：跨引擎会话（chat-xlan-*）里参与者是 [本机用户, xlan:对方实例:对方用户]。
+      // 本地免登录模式下 req.user.sub 恒为 'admin'，与真实本机用户（如 user-10000）对不上，
+      // 导致 parts.find 先命中「本机用户自己」→ friendUserId=user-10000 → 被当成唯一好友
+      // → 走 localFriend 分支回 local:true，消息永远出不了本机（跨网私聊静默失败）。
+      // 现在：xlan 别名参与者优先（它就是真正的跨实例对方），其余情况保持原逻辑。
       const fromIdsSf = [String(fromUserId), jwtNumericId4, jwtUserId4].filter(Boolean);
-      const friendParticipant = parts.find((p: any) => {
+      const isUsablePart = (p: any) => {
         const pid = String((p as any).userId ?? (p as any).user_id ?? '');
         return pid && pid !== 'null' && pid !== 'undefined' && !fromIdsSf.includes(pid) && !(p as any).agent_id;
-      });
+      };
+      const xlanParts = parts.filter((p: any) => isUsablePart(p) && isXlanAlias(String((p as any).userId ?? (p as any).user_id ?? '')));
+      const friendParticipant = xlanParts[0] || parts.find(isUsablePart);
       if (!friendParticipant) return res.status(400).json({ error: '无法确定好友' });
 
       const friendUserId = String((friendParticipant as any).userId ?? (friendParticipant as any).user_id);

@@ -142,6 +142,13 @@ jobs:
         # index.ts route blocks into src/routes/* and app.js panels into
         # web/js/modules/*; lower these caps with each extraction.
         run: |
+          # 2026-09-26: removed 206 lines of dead/duplicate inline routes from index.ts
+          # (identical twins of mounted friends-chats routes + blocks registered after
+          # the misc router mount, unreachable by Express first-match). 5209 -> 5003.
+          # 2026-11-30: removed 10 more inline shadow routes (269 lines) registered
+          # BEFORE the friends-chats router mount, so Express first-match served the
+          # stale inline copies in production while tests hit the router. 5003 -> 4734;
+          # cap lowered 5003 -> 4734 per the ratchet-down rule.
           set -euo pipefail
           FAIL=0
           check() {
@@ -155,7 +162,7 @@ jobs:
               fi
             fi
           }
-          check index.ts 5088
+          check index.ts 4734
           check web/js/app.js 5906
           check src/storage/db.ts 2300
           [ "$FAIL" = "0" ] && echo "line ratchet: all monoliths within caps"

@@ -1,7 +1,7 @@
 {
     "version":  "2.0.45",
-    "commit":  "46e2819",
-    "buildTime":  "2026-11-30T00:45:53.0927996Z",
+    "commit":  "f63c328",
+    "buildTime":  "2026-11-30T13:49:34.4287350Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
                        "自部署模型：各自部署各自的灵犀，各自登录各自的实例；引擎默认不连任何官方共享云",

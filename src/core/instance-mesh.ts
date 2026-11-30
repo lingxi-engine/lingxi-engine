@@ -14,7 +14,11 @@
 
 import WebSocket from 'ws';
 import { hostname, networkInterfaces } from 'os';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { join } from 'path';
 import { P2PManager, type P2PSignal } from '../net/p2p-link.js';
+import { setMeshInstanceIdProvider } from '../net/lan-discovery.js';
+import { getDataDir } from '../storage/db.js';
 
 let wsSocket: WebSocket | null = null;
 let instanceId: string = '';
@@ -54,10 +58,31 @@ export interface PeerMessage {
 }
 
 function generateInstanceId(): string {
-  // 格式: lingxi-{hostname前8字符}-{随机4位}
-  const h = hostname().replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase();
-  const r = Math.random().toString(36).slice(2, 6);
-  return `lingxi-${h}-${r}`;
+  // 2026-11-30 修复：原实现每次启动随机生成 4 位后缀 → 实例 ID 不稳定。
+  // 后果极严重：好友/群组/远端身份表里存的是 xlan:<实例ID>:<用户> 别名，
+  // 引擎一重启实例 ID 就变，所有已有的跨实例好友关系和 Mesh peer 映射全部失效
+  // （表现为「好友不在线或未注册到 Mesh」、私聊发不出去，且会不断堆积僵尸别名）。
+  // 现在优先从 data 目录持久化读取，只在首次生成后落盘。
+  try {
+    const dir = getDataDir();
+    const file = join(dir, 'mesh-identity.json');
+    if (existsSync(file)) {
+      const d = JSON.parse(readFileSync(file, 'utf8'));
+      if (d && typeof d.instanceId === 'string' && d.instanceId) return d.instanceId;
+    }
+    const h = hostname().replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase();
+    const r = Math.random().toString(36).slice(2, 6);
+    const id = `lingxi-${h}-${r}`;
+    try {
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      writeFileSync(file, JSON.stringify({ instanceId: id, createdAt: Date.now() }, null, 2));
+    } catch (_e) { /* 落盘失败则退化为进程内随机，不阻塞启动 */ }
+    return id;
+  } catch (_e) {
+    const h = hostname().replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase();
+    const r = Math.random().toString(36).slice(2, 6);
+    return `lingxi-${h}-${r}`;
+  }
 }
 
 function getLanIp(): string {
@@ -96,9 +121,12 @@ async function sendHeartbeat(
         port,
         agents,
         version: meshVersion,
-        // P2-2 修复：心跳只发送用户数量摘要，不发送完整用户列表
+        // 2026-11-30 修复：P2-2 曾把 users 改成空数组「只发 userCount」，
+        // 但平台端 /api/instances/find-user 与 /api/users/find 都只查 instance_users 表，
+        // 该表唯一写入源就是本心跳的 users 字段 → 发空 = 跨实例好友/群聊永远「未找到在线邻居」。
+        // 用户量很小（每人一条），完整发送不会造成压力。
         userCount: (users || []).length,
-        users: [],  // 完整用户信息在建立连接后按需交换
+        users: users || [],
       }),
     });
     const data = await res.json() as any;
@@ -445,6 +473,9 @@ export function startInstanceMesh(
   version?: string
 ) {
   instanceId = generateInstanceId();
+  // 2026-11-30: 把 Mesh 实例 ID 注入 lan-discovery，供 LAN_DISCOVERY=off 时
+  // getLanInstanceId() 兜底（否则跨实例好友/私聊/群组的实例命名空间全为空串）
+  try { setMeshInstanceIdProvider(() => instanceId); } catch (_e) {}
   meshVersion = version || '0.0.0';
   meshPlatformUrl = platformUrl;
   meshToken = token;

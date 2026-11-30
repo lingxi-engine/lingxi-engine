@@ -94,7 +94,7 @@ import { MessageRouter } from './src/core/router.js';
 import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
-import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getMeshInfo, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, type PeerMessage } from './src/core/instance-mesh.js';
+import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getMeshInfo, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, type PeerMessage } from './src/core/instance-mesh.js';
 import { startLanDiscovery, stopLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, getLanIp, registerMeshPeer, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
 import { LanSocialHub, LAN_SOCIAL_CHANNEL } from './src/net/lan-social.js';
@@ -1463,94 +1463,9 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
     }
   });
 
-  // ── 好友系统 ──
-  app.get('/api/users', requireAuth, (req, res) => {
-    try {
-      const keyword = (req.query.q as string) || '';
-      // P1-1: require query param to prevent user enumeration
-      if (!keyword || keyword.trim().length < 2) {
-        return res.status(400).json({ error: '请提供至少2个字符的搜索关键词' });
-      }
-      const users = db.searchUsers(keyword, 50);
-      res.json({ ok: true, users: users.map((u: any) => ({ id: u.id, numericId: u.numeric_id, displayName: u.display_name })) });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
 
-  // ── 按 numeric_id 精确查找用户 ──
-  app.get('/api/users/by-id', requireAuth, (req, res) => {
-    try {
-      const numericId = parseInt(req.query.numericId as string);
-      if (isNaN(numericId)) return res.status(400).json({ error: '无效的 numericId' });
-      const raw = getDB();
-      const s = raw.prepare('SELECT id, numeric_id, display_name, email, status FROM users WHERE numeric_id = ?');
-      s.bind([numericId]);
-      let user = null;
-      if (s.step()) { user = s.getAsObject(); }
-      s.free();
-      if (!user) return res.status(404).json({ error: '用户不存在' });
-      // S7 修复：不再向任意登录用户返回 email/status（防邮箱枚举）
-      res.json({ ok: true, user: { id: user.id, numericId: user.numeric_id, displayName: user.display_name } });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
 
-  app.post('/api/friends/request', requireAuth, friendRequestRateLimit(5), (req, res) => {
-    try {
-      const { fromUserId, toUserId, message } = req.body;
-      if (!fromUserId || !toUserId) return res.status(400).json({ error: 'fromUserId 和 toUserId 必填' });
-      if (fromUserId === toUserId) return res.status(400).json({ error: '不能添加自己为好友' });
-      // P0-4: verify sender is JWT holder
-      const jwtUser = (req as any).user;
-      const jwtUserId = jwtUser?.sub || jwtUser?.id || '';
-      const jwtNumericId = String(jwtUser?.numeric_id || '');
-      if (jwtUserId && jwtUserId !== fromUserId && jwtNumericId !== fromUserId) {
-        return res.status(403).json({ error: '无权替他人发送好友请求' });
-      }
-      const result = db.sendFriendRequest(fromUserId, toUserId, message || '');
-      if (result.error) return res.status(400).json(result);
-      res.json({ ok: true, ...result });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
 
-  app.post('/api/friends/respond', requireAuth, (req, res) => {
-    try {
-      const { requestId, action } = req.body;
-      if (!requestId || !action) return res.status(400).json({ error: 'requestId 和 action 必填' });
-      if (!['accept', 'reject'].includes(action)) return res.status(400).json({ error: 'action 只能是 accept 或 reject' });
-      // P0-5: verify current user is the receiver (v5-P1-A: fail-closed)
-      const jwtUser5 = (req as any).user;
-      const jwtUserId5 = jwtUser5?.sub || jwtUser5?.id || '';
-      const jwtNumericId5 = String(jwtUser5?.numeric_id || '');
-      const sid5 = String(jwtUser5?.sid || '');
-      const isBootstrap5 = sid5 === 'admin-auto' || sid5 === 'platform-admin' || sid5 === 'admin-token' || jwtUserId5 === 'admin';
-      if (jwtUserId5 && !isBootstrap5) {
-        try {
-          const raw5 = getDB();
-          const stmt5 = raw5.prepare('SELECT to_user_id FROM friendships WHERE id = ?');
-          stmt5.bind([requestId]);
-          let toId5 = '';
-          if (stmt5.step()) { const r5 = stmt5.getAsObject() as any; toId5 = r5.to_user_id; }
-          stmt5.free();
-          if (!toId5) return res.status(403).json({ error: '好友请求不存在或无权处理' });
-          if (toId5 !== jwtUserId5 && toId5 !== jwtNumericId5) {
-            return res.status(403).json({ error: '无权处理他人的好友请求' });
-          }
-        } catch(_e5) {
-          return res.status(403).json({ error: '无法验证好友请求归属' });
-        }
-      }
-      const result = db.respondFriendRequest(requestId, action);
-            if (!result.ok) return res.status(400).json(result);
-            res.json({ ...result, ok: true });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
 
   // ── F2 修复：撤回好友请求（仅发起者可撤回自己的 pending 请求）──
   app.delete('/api/friends/request/:id', requireAuth, (req, res) => {
@@ -1573,312 +1488,16 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
-  app.get('/api/friends/requests', requireAuth, (req, res) => {
-    try {
-      const userId = (req.query.userId as string) || '';
-      if (!userId) return res.status(400).json({ error: 'userId 必填' });
-      // P1-2: verify userId is JWT holder
-      const jwtUser2 = (req as any).user;
-      const jwtUserId2 = jwtUser2?.sub || jwtUser2?.id || '';
-      const jwtNumericId2 = String(jwtUser2?.numeric_id || '');
-      const sid2 = String(jwtUser2?.sid || '');
-      // v2.1.3: admin-auto/admin-token 本地免登录模式下 sub='admin' 是虚拟身份，跳过一致性检查
-      const isLocalAuto2 = (sid2 === 'admin-auto' || sid2 === 'admin-token');
-      if (jwtUserId2 && !isLocalAuto2 && jwtUserId2 !== userId && jwtNumericId2 !== userId) {
-        return res.status(403).json({ error: '无权查看他人的好友请求' });
-      }
-      res.json({ ok: true, ...db.getFriendRequests(userId) });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
-
-  app.get('/api/friends/list', requireAuth, (req, res) => {
-    try {
-      const userId = (req.query.userId as string) || '';
-      if (!userId) return res.status(400).json({ error: 'userId 必填' });
-      // P1-2: verify userId is JWT holder
-      const jwtUser3 = (req as any).user;
-      const jwtUserId3 = jwtUser3?.sub || jwtUser3?.id || '';
-      const jwtNumericId3 = String(jwtUser3?.numeric_id || '');
-      const sid3 = String(jwtUser3?.sid || '');
-      // v2.1.3: admin-auto/admin-token 本地免登录模式下 sub='admin' 是虚拟身份，跳过一致性检查
-      const isLocalAuto3 = (sid3 === 'admin-auto' || sid3 === 'admin-token');
-      if (jwtUserId3 && !isLocalAuto3 && jwtUserId3 !== userId && jwtNumericId3 !== userId) {
-        return res.status(403).json({ error: '无权查看他人的好友列表' });
-      }
-      res.json({ ok: true, friends: db.listFriends(userId) });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
-
-  // ── 删除好友 ──
-  app.delete('/api/friends/:id', requireAuth, (req, res) => {
-    try {
-      const userId = (req.query.userId as string) || '';
-      const friendId = String(req.params.id || '');
-      if (!userId || !friendId) return res.status(400).json({ error: 'userId 和 friendId 必填' });
-      // P0-1 修复: 越权防护 — 校验 userId 是否为 JWT 持有者
-      const jwtUser = (req as any).user;
-      const jwtUserId = jwtUser?.sub || jwtUser?.id || '';
-      const jwtNumericId = String(jwtUser?.numeric_id || '');
-      if (jwtUserId && jwtUserId !== userId && jwtNumericId !== userId) {
-        return res.status(403).json({ error: '无权操作他人好友关系' });
-      }
-      // 使用 DB 封装函数，自动处理 chatId 排序一致性
-      deleteFriendshipByPair(userId, friendId);
-      res.json({ ok: true, message: '好友已删除' });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
-
-  // ── 聊天 & 参与者 API ──
-  app.post('/api/chats', requireAuth, (req, res) => {
-    try {
-      const { id, type, name } = req.body;
-      if (!id) return res.status(400).json({ error: 'id 必填' });
-      const chat = db.createChat(id, type || 'private', undefined, name);
-      res.json({ ok: true, chat });
-    } catch (err: any) {
-      if (err.message?.includes('UNIQUE')) return res.json({ ok: true, exists: true });
-      res.status(500).json({ error: err.message });
-    }
-  });
-
-  app.post('/api/participants', requireAuth, (req, res) => {
-    try {
-      const { id, chatId, userId, agentId, role } = req.body;
-      if (!id || !chatId) return res.status(400).json({ error: 'id 和 chatId 必填' });
-      // P1-4 修复: 身份伪造防护 — userId 必须为 JWT 持有者
-      // ⭐ v2.1.2 修复 F5 会话消失：admin-auto（本地免登录）模式下 sub='admin' 是虚拟身份，
-      //    与前端的 clientId（u-xxx）永远不匹配 → participant 写入被 403 拒绝 → 会话列表空白。
-      //    本地免登录（sid='admin-auto'）时跳过一致性检查，允许写入。
-      const jwtUser = (req as any).user;
-      const jwtSid = String(jwtUser?.sid || '');
-      const jwtSub = String(jwtUser?.sub || '');
-      const jwtNumericId = String(jwtUser?.numeric_id || '');
-      const isLocalAuto = (jwtSid === 'admin-auto' || jwtSid === 'admin-token');
-      if (userId && !isLocalAuto) {
-        const reqUid = String(userId);
-        const isSelf = !jwtSub || reqUid === jwtSub || reqUid === jwtNumericId;
-        if (!isSelf) {
-          // v2.0.37: 好友私聊建聊需要「我把好友拉进同一聊天」。之前一律 403，
-          // 导致登录态下点好友💬时第二步加人必失败，私聊根本建不起来。
-          // 收紧后的规则：请求者必须已在该聊天里，且目标必须是请求者的好友。
-          let allowed = false;
-          try {
-            const meIds = [jwtSub, jwtNumericId].filter(Boolean).map(String);
-            const parts = (db as any).getChatParticipants(String(chatId)) as any[];
-            const meInChat = (parts || []).some((p: any) => meIds.includes(String(p.user_id)));
-            const myKey = jwtNumericId || jwtSub;
-            const friends = myKey ? ((db as any).listFriends(myKey) as any[]) : [];
-            const isFriend = (friends || []).some((f: any) => String(f.friendId || f.friend_id || f.id || '') === reqUid);
-            allowed = meInChat && isFriend;
-          } catch (_e) { allowed = false; }
-          if (!allowed) return res.status(403).json({ error: '无权以他人身份加入群聊' });
-        }
-      }
-      // 角色白名单: 只允许 member/owner
-      const allowedRoles = ['member', 'owner'];
-      const finalRole = allowedRoles.includes(role) ? role : 'member';
-      // AI usage grant check (duplicate route kept in sync with routes/friends-chats.ts)
-      if (agentId) {
-        const actorId = String(userId || jwtUser?.sub || jwtUser?.id || jwtUser?.numeric_id || '');
-        const chk = canUseAgent(String(agentId), actorId, { chatId: String(chatId) });
-        if (!chk.allowed) {
-          return res.status(403).json({
-            error: chk.reason === 'pending_approval'
-              ? '\u8be5 AI \u7684\u6388\u6743\u7533\u8bf7\u6b63\u5728\u7b49\u5f85\u4e3b\u4eba\u540c\u610f'
-              : '\u8be5 AI \u5c1a\u672a\u6388\u6743\u7ed9\u4f60\u4f7f\u7528\uff0c\u8bf7\u5148\u7533\u8bf7\u6388\u6743',
-            code: 'AGENT_NOT_GRANTED',
-            reason: chk.reason,
-          });
-        }
-      }
-      db.addParticipant(id, chatId, userId, agentId, finalRole);
-      res.json({ ok: true });
-    } catch (err: any) {
-      if (err.message?.includes('UNIQUE')) return res.json({ ok: true, exists: true });
-      res.status(500).json({ error: err.message });
-    }
-  });
 
 
 
-  // ── 跨平台好友聊天：通过 Mesh 发送消息给好友实例 ──
-  app.post('/api/chats/:id/send-friend', requireAuth, async (req, res) => {
-    try {
-      const chatId = req.params.id as string;
-      const content = req.body?.content;
-      const fromUserId = req.body?.fromUserId || req.user?.numeric_id || (req.user as any)?.id;
-      // P0-2 修复: 身份伪造防护 — 校验 fromUserId 是否为 JWT 持有者
-      if (req.body?.fromUserId) {
-        const jwtUser = (req as any).user;
-        const jwtUserId = String(jwtUser?.sub || jwtUser?.id || '');
-        const jwtNumericId = String(jwtUser?.numeric_id || '');
-        const reqFromId = String(req.body.fromUserId);
-        if (jwtUserId && jwtUserId !== reqFromId && jwtNumericId !== reqFromId) {
-          return res.status(403).json({ error: '无权以他人身份发送消息' });
-        }
-      }
-      // Fix 3: 去掉 chat-platform- 前缀限制，支持所有好友私聊
-      if (!content) return res.status(400).json({ error: 'content 必填' });
 
-      // P1-3: verify current user is chat participant
-      const jwtUser4 = (req as any).user;
-      const jwtUserId4 = String(jwtUser4?.sub || jwtUser4?.id || '');
-      const jwtNumericId4 = String(jwtUser4?.numeric_id || '');
-      const parts = db.getChatParticipants(chatId);
-      // F8 修复：去掉 parts.length>0 的 fail-open；非本地免登录一律要求是会话成员
-      const sidSf = String(jwtUser4?.sid || '');
-      const isLocalAutoSf = sidSf === 'admin-auto' || sidSf === 'admin-token' || sidSf === 'platform-admin' || jwtUserId4 === 'admin';
-      if (jwtUserId4 && !isLocalAutoSf) {
-        const isMember = parts.some((p: any) => String(p.user_id) === jwtUserId4 || String(p.user_id) === jwtNumericId4);
-        if (!isMember) {
-          return res.status(403).json({ error: '无权向此聊天发送消息' });
-        }
-      }
-      // F5 修复：只在真实用户参与者里找好友，排除 agent 行（user_id 为空）与自己，避免选中 agent → friendUserId='null'
-      const fromIdsSf = [String(fromUserId), String(jwtNumericId4), String(jwtUserId4)].filter(Boolean);
-      const friendParticipant = parts.find((p: any) => {
-        const pid = String((p as any).userId ?? (p as any).user_id ?? '');
-        return pid && pid !== 'null' && pid !== 'undefined' && !fromIdsSf.includes(pid) && !(p as any).agent_id;
-      });
-      if (!friendParticipant) return res.status(400).json({ error: '无法确定好友' });
 
-      const friendUserId = String((friendParticipant as any).userId ?? (friendParticipant as any).user_id);
-      const friendNumericId = Number(friendUserId);
 
-      // 本地用户（同一实例内好友）：直接落库 + 广播，无需走 Mesh
-      // v2.0.37: 本地用户同样带 numeric_id，原先用「有没有数字 ID」判断会把本机好友
-      // 误判成跨实例好友，未配置 Mesh 时直接 500「Mesh 未配置」。改为先查本地用户表。
-      const localFriend = db.listUsers().find((u: any) =>
-        String(u.id) === friendUserId || String(u.numeric_id) === friendUserId || String(u.numeric_id) === String(friendNumericId));
-      if (localFriend) {
-        // F6 修复：删好友后不允许继续互发——非本地免登录模式下校验双方仍是好友
-        if (!isLocalAutoSf) {
-          const myKeySf = String(jwtNumericId4 || jwtUserId4 || fromUserId);
-          const stillFriends = (db.listFriends(myKeySf) as any[]).some((f: any) => String(f.friendId) === String(localFriend.id) || String(f.friendId) === String(localFriend.numeric_id));
-          if (!stillFriends) return res.status(403).json({ error: '你们已不是好友，无法发送消息' });
-        }
-        const msgId = 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-        db.addMessage({ id: msgId, chatId, senderType: 'user', senderId: String(fromUserId), content, type: 'text', timestamp: Date.now() });
-        broadcast({ type: 'message.new', chatId, from: String(fromUserId), senderId: String(fromUserId), senderType: 'user', content, timestamp: Date.now() });
-        return res.json({ ok: true, local: true });
-      }
 
-      // 跨实例好友：走 Mesh 中继
-      const _meshUrl = process.env.MESH_PLATFORM_URL || process.env.PLATFORM_URL || '';
-      const _meshTok = process.env.MESH_TOKEN || process.env.PLATFORM_TOKEN || '';
-      if (!_meshUrl || !_meshTok) return res.status(500).json({ error: 'Mesh 未配置' });
 
-      const r = await fetch(_meshUrl.replace(/\/$/, '') + '/api/users/find?numericId=' + friendNumericId, {
-        headers: { 'Authorization': 'Bearer ' + _meshTok },
-      });
-      const d = await r.json() as any;
-      if (!d.found) return res.status(404).json({ error: '好友不在线或未注册到 Mesh' });
 
-      const ok = sendPeerMessage({
-        type: 'peer.message',
-        fromInstance: getInstanceId(),
-        toInstance: d.instanceId,
-        chatId,
-        content,
-        fromUserId: String(fromUserId),
-        toUserId: friendNumericId,
-        timestamp: Date.now(),
-      } as any);
 
-      if (!ok) return res.status(500).json({ error: 'Mesh 未连接或目标不在线' });
-
-      // 本地也落库
-      const msgId = 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-      db.addMessage({ id: msgId, chatId, senderType: 'user', senderId: String(fromUserId), content, type: 'text', timestamp: Date.now() });
-
-      // 广播给前端（发送方也能实时看到消息）
-      broadcast({ type: 'message.new', chatId, from: String(fromUserId), senderId: String(fromUserId), senderType: 'user', content, timestamp: Date.now() });
-
-      res.json({ ok: true });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
-
-  app.get('/api/chats/:id/participants', requireAuth, (req, res) => {
-    try {
-      // S3 修复：仅会话参与者可查看成员名单
-      const jwtUserGp = (req as any).user;
-      const uidGp = String(jwtUserGp?.sub || jwtUserGp?.numeric_id || '');
-      const sidGp = String(jwtUserGp?.sid || '');
-      const isLocalAutoGp = sidGp === 'admin-auto' || sidGp === 'admin-token' || sidGp === 'platform-admin' || uidGp === 'admin';
-      const isAdminGp = (jwtUserGp?.roles || []).includes('admin');
-      const participants = db.getChatParticipants(req.params.id as string);
-      if (!isLocalAutoGp && !isAdminGp && !(participants || []).some((p: any) => String(p.user_id) === uidGp || String(p.agent_id) === uidGp)) {
-        return res.status(403).json({ error: '无权查看此会话成员' });
-      }
-      res.json({ ok: true, participants });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
-
-  app.delete('/api/participants', requireAuth, (req, res) => {
-    try {
-      const { id, chatId, agentId } = req.body || {};
-      if ((!id && !agentId) || !chatId) return res.status(400).json({ error: 'id 和 chatId 必填' });
-      // S2 修复：仅会话成员可移除参与者；移除其他用户需 owner（本地免登录/管理员豁免）
-      const jwtUserRp = (req as any).user;
-      const uidRp = String(jwtUserRp?.sub || jwtUserRp?.id || '');
-      const nidRp = String(jwtUserRp?.numeric_id || '');
-      const sidRp = String(jwtUserRp?.sid || '');
-      const isLocalAutoRp = sidRp === 'admin-auto' || sidRp === 'admin-token' || sidRp === 'platform-admin' || uidRp === 'admin';
-      const isAdminRp = (jwtUserRp?.roles || []).includes('admin');
-      if (!isLocalAutoRp && !isAdminRp) {
-        const partsRp = (db.getChatParticipants(chatId) || []) as any[];
-        const meRp = partsRp.find((p: any) => String(p.user_id) === uidRp || String(p.user_id) === nidRp);
-        if (!meRp) return res.status(403).json({ error: '无权操作此会话成员' });
-        const targetRp = partsRp.find((p: any) => (id && String(p.user_id) === String(id)) || (agentId && String(p.agent_id) === String(agentId)));
-        const targetIsOtherUser = targetRp && targetRp.user_id && String(targetRp.user_id) !== uidRp && String(targetRp.user_id) !== nidRp;
-        if (targetIsOtherUser && String(meRp.role) !== 'owner') {
-          return res.status(403).json({ error: '仅群主可移除其他成员' });
-        }
-      }
-      db.removeParticipant(chatId, id || '', agentId);
-      // 如果群聊没参与者了，清理协作模式缓存
-      const remaining = db.getChatParticipants(chatId);
-      if (!remaining || remaining.length === 0) {
-        (globalThis as any).__chatModes?.delete(chatId);
-        (globalThis as any).__roundRobinIdx?.delete(chatId);
-      }
-      res.json({ ok: true });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
-
-  // ── 删除整个会话（含消息+参与者） ──
-  app.delete('/api/chats/:id', requireAuth, (req, res) => {
-    try {
-      const chatId = String(req.params.id);
-      // S1 修复：仅会话参与者（或本地免登录/管理员）可删除会话，堵破坏性越权
-      const jwtUserDel = (req as any).user;
-      const uidDel = String(jwtUserDel?.sub || jwtUserDel?.id || '');
-      const nidDel = String(jwtUserDel?.numeric_id || '');
-      const sidDel = String(jwtUserDel?.sid || '');
-      const isLocalAutoDel = sidDel === 'admin-auto' || sidDel === 'admin-token' || sidDel === 'platform-admin' || uidDel === 'admin';
-      const isAdminDel = (jwtUserDel?.roles || []).includes('admin');
-      if (!isLocalAutoDel && !isAdminDel) {
-        const partsDel = db.getChatParticipants(chatId) || [];
-        const isMemberDel = partsDel.some((p: any) => String(p.user_id) === uidDel || String(p.user_id) === nidDel);
-        if (!isMemberDel) return res.status(403).json({ error: '无权删除此会话' });
-      }
-      const d = getDB();
-      d.run('DELETE FROM messages WHERE chat_id = ?', [chatId]);
-      d.run('DELETE FROM participants WHERE chat_id = ?', [chatId]);
-      d.run('DELETE FROM chats WHERE id = ?', [chatId]);
-      d.run('DELETE FROM chat_memories WHERE chat_id = ?', [chatId]);
-      d.run('DELETE FROM entities WHERE chat_id = ?', [chatId]);
-      (globalThis as any).__chatModes?.delete(chatId);
-      (globalThis as any).__roundRobinIdx?.delete(chatId);
-      res.json({ ok: true, deleted: chatId });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
 
 
   // ── 工作流编排 API ──
@@ -2008,43 +1627,6 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   }, express.static(videosDir, { index: false }));
 
 
-  // ── 聊天成员管理 ──
-  app.get('/api/chats/:id/available-members', requireAuth, (req, res) => {
-    try {
-      const chatId = req.params.id as string;
-      // S5 修复：userId 一律以 JWT 为准（本地免登录允许 query 兜底），防枚举他人好友/AI/授权
-      const jwtUserAm = (req as any).user;
-      const uidAm = String(jwtUserAm?.sub || jwtUserAm?.id || '');
-      const nidAm = String(jwtUserAm?.numeric_id || '');
-      const sidAm = String(jwtUserAm?.sid || '');
-      const isLocalAutoAm = sidAm === 'admin-auto' || sidAm === 'admin-token' || sidAm === 'platform-admin' || uidAm === 'admin';
-      const userId = isLocalAutoAm ? ((req.query.userId as string) || nidAm || uidAm) : (nidAm || uidAm);
-      if (!userId) return res.status(400).json({ error: 'userId 必填' });
-      const friends = db.listFriends(userId);
-      const friendAgents = friends.map((f: any) => {
-        const agent = db.getAgentByUserId(f.friendId);
-        if (!agent) return null;
-        const chk = canUseAgent(String(agent.id), String(userId), { chatId });
-        return {
-          id: agent.id,
-          displayName: agent.display_name || agent.displayName,
-          type: 'agent',
-          ownerId: f.friendId,
-          ownerName: f.friendName,
-          granted: chk.allowed,
-          grantStatus: chk.allowed ? 'accepted' : (chk.reason === 'pending_approval' ? 'pending' : 'locked'),
-          grantReason: chk.reason,
-        };
-      }).filter(Boolean);
-      const myAgent = db.getAgentByUserId(userId);
-      const myAI = myAgent ? [{ id: myAgent.id, displayName: myAgent.display_name || myAgent.displayName, type: 'my-ai' }] : [];
-      const all = [...friends.map((f: any) => ({ id: f.friendId, displayName: f.friendName, type: 'friend' })), ...friendAgents, ...myAI];
-      const existing = db.getChatParticipants(chatId);
-      const existingIds = new Set(existing.map((p: any) => p.user_id || p.agent_id));
-      const available = all.filter((m: any) => !existingIds.has(m.id));
-      res.json({ ok: true, members: available });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
 
   // ── 系统 API ──
   // ── 版本号：构建时间戳（如 v2026.7.5-9.33） ──
@@ -4063,6 +3645,18 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
     if (meshPlatformUrl && meshToken) {
       const agentIds = manager.list().map((a: any) => a.id);
+      // 2026-11-30 修复：此处与 src/routes/misc.ts 都会调 startInstanceMesh，后者先执行、
+      // 此处后执行并覆盖心跳定时器。而 misc.ts 注入的 usersProvider 是模块级单例，
+      // 覆盖本身不影响 provider——但历史上两处重复初始化极易导致「被覆盖的那次没有 provider」，
+      // 使心跳 users 恒为空 → 平台 instance_users 表为空 → 跨实例好友/群聊「未找到在线邻居」。
+      // 这里同样注入，保证无论哪次生效都能带上用户目录。
+      setUsersProvider(() => {
+        try {
+          return (db.listUsers() as any[])
+            .filter((u: any) => u.numeric_id)
+            .map((u: any) => ({ numericId: u.numeric_id, displayName: u.display_name || u.username || '', email: u.email || '', userId: u.id }));
+        } catch { return []; }
+      });
       startInstanceMesh(meshPlatformUrl, meshToken, port, agentIds, pkgVersion);
       console.log(`[Mesh] 已启用，平台: ${meshPlatformUrl}`);
       // WebRTC P2P 直连层：信令走平台 relay，DataChannel 打通后 peer 消息自动直走 P2P（MESH_P2P=0 关闭，缺 node-datachannel 自动降级 relay）
@@ -4095,10 +3689,6 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       console.log('[Mesh] 未配置 MESH_PLATFORM_URL/MESH_TOKEN，实例组网未启用');
     }
 
-    // ── Mesh REST API ──
-    app.get('/api/mesh/status', requireAuth, (_req, res) => {
-      res.json({ ok: true, ...getMeshInfo(), p2p: getP2PStats() });
-    });
 
     // P2P 直连：主动向某实例打通 WebRTC DataChannel（打通后 peer 消息自动改走 P2P，平台仅作信令+兜底）
     app.post('/api/mesh/p2p-connect', requireAuth, async (req, res) => {
@@ -4108,37 +3698,8 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       res.json({ ok, connected: isP2PConnected(String(toInstance)), p2p: getP2PStats() });
     });
 
-    // 在线实例列表（代理平台 /api/instances/list）
-    app.get('/api/mesh/peers', requireAuth, async (_req, res) => {
-      try {
-        if (!meshPlatformUrl || !meshToken) return res.json({ ok: true, instances: [], count: 0, disabled: true });
-        const r = await fetch(meshPlatformUrl.replace(/\/$/, '') + '/api/instances/list', {
-          headers: { 'Authorization': 'Bearer ' + meshToken },
-        });
-        const d = await r.json() as any;
-        // 排除自己
-        const me = getInstanceId();
-        const instances = (d.instances || []).filter((i: any) => i.instanceId !== me);
-        res.json({ ok: true, instances, count: instances.length });
-      } catch (err: any) { res.status(500).json({ ok: false, error: err.message }); }
-    });
 
-    // 向某个 peer 实例发消息（会触发对方本地 AI 处理）
-    app.post('/api/mesh/send', requireAuth, (req, res) => {
-      const { toInstance, content, chatId } = req.body || {};
-      if (!toInstance || !content) return res.status(400).json({ error: '需要 toInstance 和 content' });
-      const ok = sendPeerMessage({ type: 'peer.message', fromInstance: getInstanceId(), toInstance, content, chatId, timestamp: Date.now() });
-      res.json({ ok });
-    });
 
-    // 向某个 peer 实例派发任务（对方 Agent 自主完成后回传）
-    app.post('/api/mesh/task', requireAuth, (req, res) => {
-      const { toInstance, goal, agentId } = req.body || {};
-      if (!toInstance || !goal) return res.status(400).json({ error: '需要 toInstance 和 goal' });
-      const taskId = 'task-' + Date.now().toString(36);
-      const ok = sendPeerMessage({ type: 'peer.task', fromInstance: getInstanceId(), toInstance, goal, fromAgent: agentId, taskId, timestamp: Date.now() });
-      res.json({ ok, taskId });
-    });
   }
   }  // end of [FEATURE_PLATFORM] mesh block
 
@@ -4195,7 +3756,9 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       }
     }
     switch (rpcPath) {
-      case '/api/lan/peer/friend-request': return lanSocial.handleIncomingFriendRequest(body);
+      case '/api/lan/peer/friend-request':
+        if (process.env.MESH_DEBUG_HB === '1') console.log('[LAN-RPC][debug] friend-request body=', JSON.stringify(body).slice(0, 400));
+        return lanSocial.handleIncomingFriendRequest(body);
       case '/api/lan/peer/friend-accept': return lanSocial.handleFriendAccept(body);
       case '/api/lan/peer/group-invite': return lanSocial.handleGroupInvite(body);
       case '/api/lan/peer/group-message': return lanSocial.handleGroupMessage(body);
@@ -4879,116 +4442,13 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     next();
   }
 
-  app.post('/api/federation/register', requireAuth, federationAuth, (req, res) => {
-    try {
-      const { instanceId, baseUrl, name } = req.body || {};
-      if (!instanceId || !baseUrl) return res.status(400).json({ error: 'instanceId/baseUrl 必填' });
-      // 记录远程实例
-      if (!(globalThis as any).__federationPeers) (globalThis as any).__federationPeers = new Map();
-      (globalThis as any).__federationPeers.set(instanceId, { id: instanceId, baseUrl, name: name || instanceId, lastSeen: Date.now() });
-      console.log(`[Federation] 实例已注册: ${name} (${baseUrl})`);
-      res.json({ ok: true, ourId: process.env.INSTANCE_ID || 'local', ourUrl: 'http://' + req.headers.host });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
-
-  app.get('/api/federation/peers', requireAuth, (_req, res) => {
-    const peers = (globalThis as any).__federationPeers;
-    if (!peers) return res.json({ ok: true, peers: [] });
-    res.json({ ok: true, peers: Array.from(peers.values()) });
-  });
-
-  // 接收远程实例转发的消息
-  app.post('/api/federation/message', requireAuth, federationAuth, async (req, res) => {
-    try {
-      const { chatId, content, senderId, senderName, fromInstance } = req.body || {};
-      if (!chatId || !content) return res.status(400).json({ error: 'chatId/content 必填' });
-      // 把远程消息当作用户消息处理
-      const result = await router.handleIncoming({
-        chatId, senderType: 'user', senderId: senderId || 'remote',
-        content: `[${senderName || '远程'}] ${content}`,
-      });
-      // 广播给本地客户端
-      broadcast({ type: 'message.new', chatId, from: senderId || 'remote', senderType: 'user', content: `[${senderName || '远程'}] ${content}`, timestamp: Date.now() });
-      // 触发本地 AI 回复
-      for (const resp of result.responses) {
-        const replyContent = await router.generateReply(chatId, resp.agentId, resp.triggerMessage.id);
-        if (replyContent) {
-          broadcast({ type: 'message.new', chatId, from: 'agent:' + resp.agentId, senderType: 'agent', content: replyContent, timestamp: Date.now() });
-        }
-      }
-      res.json({ ok: true, replies: result.responses.length });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
-
-  // 前端：发送消息到远程实例
-  app.post('/api/federation/send', requireAuth, federationAuth, async (req, res) => {
-    try {
-      const { targetInstance, chatId, content, senderId, senderName } = req.body || {};
-      const peers = (globalThis as any).__federationPeers;
-      if (!peers || !peers.has(targetInstance)) return res.status(404).json({ error: '目标实例未注册' });
-      const peer = peers.get(targetInstance);
-      const resp = await fetch(peer.baseUrl + '/api/federation/message', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chatId, content, senderId, senderName, fromInstance: process.env.INSTANCE_ID || 'local' }),
-        signal: AbortSignal.timeout(15000),
-      });
-      const data = await resp.json();
-      res.json(data);
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
 
 
-  // ── 群聊协作模式（持久化于 chats.chat_mode，重启不丢）──
-  app.get('/api/chats/:id/mode', requireAuth, (req, res) => {
-    // S4 修复：仅会话参与者可读协作模式
-    const jwtUserGm = (req as any).user;
-    const uidGm = String(jwtUserGm?.sub || jwtUserGm?.numeric_id || '');
-    const sidGm = String(jwtUserGm?.sid || '');
-    const isLocalAutoGm = sidGm === 'admin-auto' || sidGm === 'admin-token' || sidGm === 'platform-admin' || uidGm === 'admin';
-    const isAdminGm = (jwtUserGm?.roles || []).includes('admin');
-    const partsGm = db.getChatParticipants(req.params.id as string) || [];
-    if (!isLocalAutoGm && !isAdminGm && !partsGm.some((p: any) => String(p.user_id) === uidGm || String(p.agent_id) === uidGm)) {
-      return res.status(403).json({ error: '无权访问此会话' });
-    }
-    const mode = getChatMode(req.params.id as string);
-    res.json({ ok: true, mode, modes: [...CHAT_MODES] });
-  });
 
-  app.post('/api/chats/:id/mode', requireAuth, (req, res) => {
-    try {
-      // S4 修复：仅会话参与者可改协作模式
-      const jwtUserSm = (req as any).user;
-      const uidSm = String(jwtUserSm?.sub || jwtUserSm?.numeric_id || '');
-      const sidSm = String(jwtUserSm?.sid || '');
-      const isLocalAutoSm = sidSm === 'admin-auto' || sidSm === 'admin-token' || sidSm === 'platform-admin' || uidSm === 'admin';
-      const isAdminSm = (jwtUserSm?.roles || []).includes('admin');
-      const partsSm = db.getChatParticipants(req.params.id as string) || [];
-      if (!isLocalAutoSm && !isAdminSm && !partsSm.some((p: any) => String(p.user_id) === uidSm || String(p.agent_id) === uidSm)) {
-        return res.status(403).json({ error: '无权修改此会话模式' });
-      }
-      const { mode } = req.body || {};
-      if (!setChatMode(req.params.id as string, mode)) {
-        return res.status(400).json({ error: '无效模式，可选: ' + CHAT_MODES.join(', ') });
-      }
-      res.json({ ok: true, mode });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
 
-  // v1.4 工作区模式兼容 API
-  app.get('/api/workspace-mode', requireAuth, (req, res) => {
-    const mode = (globalThis as any).__workspaceMode || 'personal';
-    const root = (globalThis as any).__workspaceRoot || process.cwd();
-    res.json({ mode, collabMode: mode === 'collab', workspaceRoot: root });
-  });
-  app.post('/api/workspace-mode', requireAuth, (req, res) => {
-    const { mode, workspaceRoot } = req.body || {};
-    const newMode = mode === 'collab' ? 'collab' : 'personal';
-    const newRoot = workspaceRoot || process.cwd();
-    (globalThis as any).__workspaceMode = newMode;
-    (globalThis as any).__workspaceRoot = newRoot;
-    res.json({ mode: newMode, collabMode: newMode === 'collab', workspaceRoot: newRoot });
-  });
+
+
+
 
 
 
@@ -5115,24 +4575,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       res.status(500).json({ ok: false, code: 'update_failed', error: '升级失败: ' + ((err && err.message) || err) });
     }
   });
-  // 标签 API
-  app.get('/api/tags', requireAuth, (req, res) => {
-    res.json({
-      ok: true,
-      tags: ['技术', '产品', '设计', '运营', 'SRE', 'AI', '工具', '游戏', '音乐', '写作', '翻译', '法律', '教育', '金融', '医疗', '其他']
-    });
-  });
 
-  // 时间工具 API
-  app.get('/api/time', (req, res) => {
-    const now = new Date();
-    res.json({
-      iso: now.toISOString(),
-      local: now.toLocaleString('zh-CN'),
-      unix: now.getTime(),
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    });
-  });
 
   server.on('error', (err: any) => {
     if (err.code === 'EADDRINUSE') {

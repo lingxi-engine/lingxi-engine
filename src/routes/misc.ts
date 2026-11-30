@@ -226,10 +226,19 @@ export function setupMesh(ctx: ServerContext, port: number) {
     // 注入用户列表提供器（心跳时带上用户列表）
     setUsersProvider(() => {
       try {
-        return (listUsers() as any[])
+        const all = listUsers() as any[];
+        const mapped = all
           .filter((u: any) => u.numeric_id)
           .map((u: any) => ({ numericId: u.numeric_id, displayName: u.display_name || u.username || '', email: u.email || '', userId: u.id }));
-      } catch { return []; }
+        // 2026-11-30 诊断：跨实例目录依赖该返回值，为空会导致 find-user 全 null
+        if (process.env.MESH_DEBUG_HB === '1') {
+          console.log(`[Mesh][Provider] listUsers=${all.length} mapped=${mapped.length} ids=${mapped.map((m: any) => m.numericId).join(',')}`);
+        }
+        return mapped;
+      } catch (e: any) {
+        console.warn('[Mesh][Provider] 失败:', e?.message || e);
+        return [];
+      }
     });
     startInstanceMesh(meshPlatformUrl, meshToken, port, agentIds, pkgVersion);
     console.log(`[Mesh] 已启用，平台: ${meshPlatformUrl}`);

@@ -690,6 +690,10 @@ app.post('/api/instances/heartbeat', (req, res) => {
   if (auth !== MESH_TOKEN) return res.status(403).json({ error: '鉴权失败' });
   const { instanceId, hostname: hn, lanIp, port, agents, version, users } = req.body;
   if (!instanceId) return res.status(400).json({ error: '缺 instanceId' });
+  // 2026-11-30 诊断：确认引擎真的把 users 发上来了（空数组 = 上游没填）
+  if (process.env.MESH_DEBUG_HB === '1') {
+    console.log(`[Mesh][HB] ${instanceId} users=${Array.isArray(users) ? users.length : 'NOT_ARRAY'} sample=${JSON.stringify((users || []).slice(0, 2))}`);
+  }
 
   const now = Date.now();
   sqlDb.run(`INSERT INTO instances (id, hostname, lan_ip, port, version, online, last_heartbeat) VALUES ($id,$h,$ip,$p,$v,1,$now)
@@ -715,6 +719,17 @@ app.post('/api/instances/heartbeat', (req, res) => {
           $dn: u.displayName ?? u.display_name ?? '',
           $em: u.email ?? u.email ?? '' });
     }
+  }
+  // 2026-11-30 诊断：上面 DELETE+INSERT 若静默失败会让 instance_users 永远为空，
+  // 导致跨实例 find-user 全部 found:null（好友/群聊「未找到在线邻居」）。此处打印实际条数。
+  try {
+    const _c = sqlDb.exec(`SELECT COUNT(*) FROM instance_users WHERE instance_id = '${String(instanceId).replace(/'/g, "''")}'`);
+    const _n = _c.length ? _c[0].values[0][0] : 0;
+    if ((users || []).length !== _n) {
+      console.warn(`[Mesh] instance_users 写入异常: 收到 ${(users || []).length} 个用户, 表内 ${_n} 条 (实例 ${instanceId})`);
+    }
+  } catch (e: any) {
+    console.warn('[Mesh] instance_users 自检失败:', e.message);
   }
 
   // 统计在线
