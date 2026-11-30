@@ -77,7 +77,10 @@ if ($ScpExe) { W-Info "native scp: $ScpExe" } else { W-Warn "native scp not foun
 if ($SshExe) { W-Info "native ssh: $SshExe" } else { W-Warn "native ssh not found - falling back to whatever ssh resolves to" }
 
 # ---------- 0. local version ----------
-$LocalVersion = (Get-Content (Join-Path $RepoRoot 'version.txt') -Raw).Trim().TrimStart([char]0xFEFF)
+# version.txt 是多行格式（首行=版本号 + sha256/size/built 行），只取首行，
+# 否则整段文本会被当成版本号拼进 "lingxi-engine-v<...>.tar.gz" 文件名，Test-Path 直接抛
+# InvalidArgument（含非法字符）。修正于 2026-11-30。
+$LocalVersion = ((Get-Content (Join-Path $RepoRoot 'version.txt') -Raw).Trim().TrimStart([char]0xFEFF) -split "`r?`n")[0].Trim()
 $LocalCommit  = (git -C $RepoRoot rev-parse --short HEAD 2>$null)
 if (-not $LocalCommit) { $LocalCommit = 'unknown' }
 W-Info "local version: $LocalVersion (commit $LocalCommit)"
@@ -145,8 +148,11 @@ W-OK "artifact: $tarball ($sizeKB KB)"
 # ---------- 5. generate version.txt (same format as live) ----------
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $sha = (Get-FileHash -Algorithm SHA256 $tarball).Hash
-$stamp = Get-Date -Format 'yyyy-MM-dd'
-$verBody = "$LocalVersion`nbuilt: $stamp (v$LocalVersion publish; local HEAD $LocalCommit; SHA256 $sha)"
+$tarballBytes = (Get-Item $tarball).Length
+$stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+# 四行格式，与线上既有 version.txt 一致；安装脚本只读首行（head -n1），
+# 其余三行供人工/脚本核对下载包完整性。
+$verBody = "$LocalVersion`n sha256: $sha`n size: $tarballBytes`n built: $stamp"
 $verFile = Join-Path $OutDir 'version.txt'
 # v2.0.26 FIX: [System.Text.Encoding]::UTF8 emits a BOM (EF BB BF), which made the
 # remote version.txt read back as "<BOM>2.0.25". String.Trim() does NOT strip U+FEFF,
