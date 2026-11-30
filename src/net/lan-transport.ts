@@ -3,8 +3,8 @@
  *
  * 邻居之间通过 HTTP 直接互调（点对点，不经过中心平台）。
  * 复用 federation 的"直连 + 头部鉴权"模式，但面向局域网陌生人社交：
- *   - 默认使用一个众所周知的协议标识头 X-LingXi-LAN-Proto，用于识别合法灵犀流量；
- *   - 可选 LAN_SECRET 环境变量做额外密钥校验（同一局域网内想私有化的用户可设置）。
+ *   - 使用 X-LingXi-LAN-Proto 识别灵犀流量，并要求 HMAC 签名（LAN_SECRET 必填，未配则拒绝）；
+ *   - LAN_SECRET 必须与其他引擎保持一致，否则跨引擎签名校验会失败。
  *
  * 真正的信任关系由上层好友/群组握手建立，传输层只负责把请求可靠地送达邻居。
  */
@@ -12,6 +12,7 @@
 import type { LanPeer } from './lan-discovery.js';
 import { getLanInstanceId } from './lan-discovery.js';
 import { createHmac } from 'crypto';
+import { timingSafeTokenEqual } from '../security/token-compare.js';
 import { isMeshConnected, sendLanRpc } from '../core/instance-mesh.js';
 
 /** 协议标识头 */
@@ -212,7 +213,13 @@ export function verifyLanRequest(req: any, res: any): string | null {
     return null;
   }
   const secret = getLanSecret();
-  if (secret) {
+  // 安全修复(2026-11-30)：未配置 LAN_SECRET 时**拒绝**而不是放行。
+  // 旧逻辑 `if (secret) {...}` 意味着不配密钥就只校验一个协议版本头，
+  // 任何人加一行 `x-lingxi-lan-proto: 1` 即可调用 /api/lan/peer/*（伪造好友/群消息）。
+  if (!secret) {
+    res.status(403).json({ error: '本机未配置 LAN_SECRET，已拒绝邻居请求（请在 .env 设置 LAN_SECRET 并与其他引擎保持一致）' });
+    return null;
+  }
     // P1-4: HMAC signature verification instead of plaintext comparison
     const provided = req.headers[SECRET_HEADER];
     const timestamp = req.headers['x-lingxi-ts'];
@@ -238,12 +245,11 @@ export function verifyLanRequest(req: any, res: any): string | null {
     const reqPath = req.path || req.url || '';
     // ESM 修复(2026-09-14): createHmac 改用文件顶部 import
     const expectedSig = createHmac('sha256', secret).update(timestamp + ':' + nonce + ':' + reqPath + ':' + body).digest('hex');
-    if (provided !== expectedSig) {
+    if (!timingSafeTokenEqual(String(provided), expectedSig)) {
       res.status(403).json({ error: '局域网签名校验失败' });
       return null;
     }
     // 签名通过后登记 nonce
     seenNonces.set(nonce as string, Date.now());
-  }
   return (req.headers[FROM_HEADER] as string) || 'unknown';
 }

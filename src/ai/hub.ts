@@ -320,6 +320,8 @@ export class AIHub {
   // 反向索引：模型名 -> provider 条目数组（按优先级排序：非本地优先）
   private modelIndex: Map<string, { pid: string; entry: { client: OpenAI; config: AIProviderConfig }; isLocal: boolean }[]> = new Map();
   private indexBuilt = false;
+  // provider 注册顺序（越靠后越"新"，同名模型择优时后注册的胜出）
+  private providerOrder: string[] = [];
   
   // P1-7: 简单熔断器
   private circuitBreaker = new Map<string, { failures: number; lastFail: number }>();
@@ -370,14 +372,32 @@ export class AIHub {
           this.modelIndex.set(model, list);
         }
       }
-      // 每个模型的列表按：非本地优先、然后按 provider 优先级排序
+      // 每个模型的列表按：非本地优先、其次带 API Key 的优先、再次后注册的优先（用户新加的覆盖内置占位）
       for (const [model, list] of this.modelIndex) {
-        list.sort((a, b) => {
-          if (a.isLocal !== b.isLocal) return a.isLocal ? 1 : -1; // 非本地优先
-          return 0;
-        });
+        this.sortModelCandidates(list);
       }
       this.indexBuilt = true;
+    }
+
+    /**
+     * 同名模型多 provider 命中时的择优排序。
+     * 非本地优先 → 有 API Key 优先 → 注册顺序靠后优先。
+     * ⚠️ 最后一条很关键：内置 provider（如 env 注入的 deepseek）先注册，
+     * 若排序恒返回 0，用户后添加的同名 provider 永远排在末尾、永远选不中（2026-11-30 实战 401 根因）。
+     */
+    private sortModelCandidates(list: Array<{ pid: string; entry: { client: OpenAI; config: AIProviderConfig }; isLocal: boolean }>): void {
+      const rank = (x: { pid: string; entry: { config: AIProviderConfig }; isLocal: boolean }): number => {
+        const regIdx = this.providerOrder.indexOf(x.pid);
+        return regIdx < 0 ? -1 : regIdx;
+      };
+      const hasKey = (x: { entry: { config: AIProviderConfig }; isLocal: boolean }): boolean =>
+        Boolean((x.entry.config as any).apiKey);
+      list.sort((a, b) => {
+        if (a.isLocal !== b.isLocal) return a.isLocal ? 1 : -1; // 非本地优先
+        const ka = hasKey(a) ? 1 : 0, kb = hasKey(b) ? 1 : 0;
+        if (ka !== kb) return kb - ka;                          // 有 Key 优先
+        return rank(b) - rank(a);                               // 后注册优先
+      });
     }
 
     /** 外部动态添加 Provider 时增量更新索引 */
@@ -391,10 +411,7 @@ export class AIHub {
           // 移除旧的同 provider 条目（避免重复）
           const filtered = list.filter(x => x.pid !== pid);
           filtered.push({ pid, entry, isLocal });
-          filtered.sort((a, b) => {
-            if (a.isLocal !== b.isLocal) return a.isLocal ? 1 : -1;
-            return 0;
-          });
+          this.sortModelCandidates(filtered);
           this.modelIndex.set(model, filtered);
         }
       }
@@ -458,6 +475,8 @@ export class AIHub {
       maxRetries: 1, // 降低重试：挂死请求不做二次放大
     });
     this.providers.set(cfg.id, { client, config: { ...cfg, baseUrl: baseURL } });
+        // 记录注册顺序（后注册的在新同名模型中优先）
+        if (!this.providerOrder.includes(cfg.id)) this.providerOrder.push(cfg.id);
         // 增量更新模型索引
         this.updateModelIndexForProvider(cfg.id, { ...cfg, baseUrl: baseURL });
         console.log(`[AI Hub] 动态注册 Provider: ${cfg.id} (${(cfg.models || []).length} 模型, ${baseURL})`);
@@ -467,6 +486,7 @@ export class AIHub {
       removeProvider(id: string): boolean {
         const existed = this.providers.has(id);
         this.providers.delete(id);
+        this.providerOrder = this.providerOrder.filter(x => x !== id);
         // 从索引中移除
         if (existed) {
           for (const [model, list] of this.modelIndex) {

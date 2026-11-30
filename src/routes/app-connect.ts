@@ -1013,6 +1013,8 @@ export class AppConnectService {
     const gen = ++this.relayGen;
     let ws: any = null;
     let closed = false;
+    let attempt = 0;
+    let authFatal = false;
 
     const connect = () => {
       if (closed || gen !== this.relayGen) return;
@@ -1030,12 +1032,16 @@ export class AppConnectService {
         ws = new WsClient(wsUrl, { headers, handshakeTimeout: 15000 });
         this.relaySocket = ws;
       } catch (e: any) {
-        console.warn('[AppConnect] 反向中继连接失败:', e?.message || e);
-        return;
+        attempt = Math.min(attempt + 1, 10);
+        const d = Math.round(Math.min(60000, 1000 * Math.pow(2, attempt)) * (0.5 + Math.random() * 0.5));
+        console.warn('[AppConnect] relay connect error; retry in ' + d + 'ms');
+        setTimeout(connect, d);
+        return; // 必须返回：否则会继续执行下面的 ws.onopen 赋值，ws 为 null 直接抛 TypeError
       }
 
       ws.onopen = () => {
-        console.log(`[AppConnect] 反向中继已建立 → ${hub}`);
+        attempt = 0; authFatal = false;
+        console.log('[AppConnect] relay established');
       };
       ws.onmessage = async (ev: any) => {
         let msg: any;
@@ -1062,13 +1068,24 @@ export class AppConnectService {
           try { ws.send(JSON.stringify({ type: 'response', id: msg.id, ok: false, error: e?.message || 'relay_failed' })); } catch { /* ignore */ }
         }
       };
-      ws.onclose = () => {
-        // 通道断了，本机所有桥接连接一起回收，避免泄漏
+      ws.onclose = (ev: any) => {
         for (const [, c] of this.localBridges) { try { c?.close?.(); } catch { /* ignore */ } }
         this.localBridges.clear();
         if (closed || gen !== this.relayGen) return;
-        console.warn('[AppConnect] 反向中继断开，5 秒后重连');
-        setTimeout(connect, 5000);
+        const code = Number(ev?.code || 1006);
+        const fatal = (code === 4001 || code === 4003 || code === 1008);
+        let delay: number;
+        if (fatal) {
+          authFatal = true;
+          delay = 300000;
+          console.error('[AppConnect] relay auth rejected (code ' + code + '); back off 5min. Re-link account to fix.');
+        } else {
+          attempt = Math.min(attempt + 1, 10);
+          const base = Math.min(60000, 1000 * Math.pow(2, attempt));
+          delay = Math.round(base * (0.5 + Math.random() * 0.5));
+          console.warn('[AppConnect] relay closed (code ' + code + '); reconnect in ' + delay + 'ms');
+        }
+        setTimeout(connect, delay);
       };
       ws.onerror = () => { /* onclose 会接手重连 */ };
     };

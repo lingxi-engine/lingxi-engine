@@ -306,6 +306,8 @@ async function requestCompletion(
 const MAX_IDLE_ROUNDS = 4;
 const REPEAT_TOOL_LIMIT = 2;
 const SEARCH_CALL_LIMIT = 4;
+/** 上下文超预算时保留的最近消息条数（通常 = 最近几轮的 assistant/tool 对） */
+const KEEP_RECENT_ON_OVERFLOW = 8;
 
 export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
   const {
@@ -355,6 +357,34 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
     if (signal?.aborted) {
       result.aborted = true;
       break;
+    }
+
+    // ── v2.9.0 上下文预算守卫（2026-11-30 修复）──
+    // 工具循环每轮都把 assistant(tool_calls) + tool 结果 push 进 messages，
+    // 30 轮任务可累积到 90 万+ 字符，直接撞爆模型输入上限
+    // （线上出现过 `400 Range of input length should be [1, 983616]`）。
+    // 这里在每轮请求前按 token 估算做一次收敛：保留 system、首条用户消息和最近若干轮，
+    // 把中间的工具交互折叠成一条摘要说明。
+    // 阈值略低于常见上限，给 max_tokens 留出空间。
+    try {
+      const budget = parseInt(process.env.TOOL_LOOP_MAX_TOKENS || '60000', 10);
+      const est = estimateMessagesTokens(messages as any);
+      if (est > budget) {
+        const head = messages.slice(0, 2);          // system + 首条用户消息
+        const tail = messages.slice(-KEEP_RECENT_ON_OVERFLOW); // 最近若干条（含最近工具结果）
+        const dropped = messages.length - head.length - tail.length;
+        if (dropped > 0) {
+          const notice = {
+            role: 'assistant' as const,
+            content: `[上下文已压缩] 为控制在模型输入上限内，省略了中间 ${dropped} 条工具调用记录（约 ${est} tokens）。` +
+              `已保留任务开头与最近步骤；如需更早的细节请重新读取对应文件或重新调用工具。`,
+          };
+          messages.splice(0, messages.length, ...head, notice, ...tail);
+          console.warn(`[Executor] 上下文超预算(${est}>${budget})，压缩 ${dropped} 条中间消息，剩余 ${messages.length} 条`);
+        }
+      }
+    } catch (ctxErr: any) {
+      console.warn('[Executor] 上下文预算检查失败（不阻塞）:', ctxErr?.message || ctxErr);
     }
 
     // ── 构造请求 ──

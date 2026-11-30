@@ -119,7 +119,7 @@ describe('B. verifyLanRequest 跨引擎鉴权（好友请求闸）', () => {
     };
   }
 
-  it('B1 默认无密钥（修复后）：仅协议头即直通，跨引擎开箱即用', () => {
+  it('B1 未配置 LAN_SECRET：拒绝而非直通（2026-11-30 安全加固，堵伪造好友请求）', () => {
     delete process.env.LAN_SECRET;
     const req: any = {
       headers: { 'x-lingxi-lan-proto': '1', 'x-lingxi-from': 'engine-A' },
@@ -127,8 +127,11 @@ describe('B. verifyLanRequest 跨引擎鉴权（好友请求闸）', () => {
     };
     const res = fakeRes();
     const from = verifyLanRequest(req, res);
-    expect(from).toBe('engine-A');
-    expect(res.code).toBe(0); // 未写 403
+    // 旧行为「仅凭协议头即放行」等于任何人加一行 header 就能伪造好友/群消息，
+    // 现改为 fail-closed：未配 LAN_SECRET 一律 403。
+    expect(from).toBeNull();
+    expect(res.code).toBe(403);
+    expect(String(res.body.error)).toContain('LAN_SECRET');
   });
 
   it('B2 复现根因：接收方密钥B、发送方用密钥A签名 → 403 局域网签名校验失败', () => {

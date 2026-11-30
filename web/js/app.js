@@ -995,11 +995,9 @@ function handleMessage(msg) {
     case 'agent_grant.decided':
       if (msg.status === 'accepted') toast('✅ 对方已同意，你可以使用这个 AI 了');
       else toast('申请被拒绝');
-      if (typeof loadAvailableMembers === 'function') { try { loadAvailableMembers(); } catch(e) {} }
       break;
     case 'agent_grant.revoked':
       toast('⚠️ ' + (msg.by === 'owner' ? 'AI 主人撤销了授权' : '对方已放弃授权'));
-      if (typeof loadAvailableMembers === 'function') { try { loadAvailableMembers(); } catch(e) {} }
       break;
     case 'agent_grant.blocked':
       toast('🔒 ' + (msg.message || '该 AI 尚未授权给你使用'));
@@ -2207,7 +2205,7 @@ function renderSearch() {
     const uid = String(u.numericId || u.id);
     const isFriend = myFriends.some(f => String(f.friendId) === uid);
     const isPending = outgoingRequests.some(r => String(r.toUserId) === uid && r.status === 'pending');
-    const isMe = uid === String(lanMeId) || u.id === clientId;
+    const isMe = u.isSelf === true || uid === String(lanMeId) || String(u.userId || '') === String(clientId || '');
     let action;
     if (isMe) action = '<span style="color:var(--text3);font-size:11px">'+t('friends.me')+'</span>';
     else if (isFriend) action = '<span style="color:#4ade80;font-size:11px">'+t('friends.isFriend')+'</span>';
@@ -2696,149 +2694,6 @@ async function removeMember(mid, isAgent) {
     toast(t('toast.removed'));
   } catch (e) { toast(t('err.removeFail')); }
 }
-async function loadAvailableMembers() {
-  if (!currentChat || !clientId) { toast(t('toast.connectAndSelect')); return; }
-  const box = document.getElementById('availableMembers');
-  if (!box) return;
-  box.innerHTML = '<div style="padding:6px;color:#888;font-size:11px">' + t('common.loading') + '</div>';
-  try {
-    // 可添加的人（好友。
-    let members = [];
-    try {
-      const d = await api('/api/chats/' + encodeURIComponent(currentChat) + '/available-members?userId=' + encodeURIComponent(clientId));
-      members = d.members || [];
-    } catch(e) {}
-    // 可添加的 AI（全部智能体，带模型徽章。
-    let agents = [];
-    try {
-      const ad = await api('/api/agents');
-      agents = (ad.agents || []).map(a => ({ id: a.id, displayName: a.displayName, model: a.model || 'default', type: 'ai-agent' }));
-    } catch(e) {}
-    // 已存在的成员（避免重复添加）
-    let existing = {};
-    try {
-      const pd = await api('/api/chats/' + encodeURIComponent(currentChat) + '/participants');
-      (pd.participants || []).forEach(m => { if (m.agent_id) existing[m.agent_id] = true; if (m.user_id) existing['u:' + m.user_id] = true; });
-    } catch(e) {}
-    const rows = [];
-    // 授权状态（默认拒绝：别人家的 AI 没有主人同意不能加进群）
-    var grantMap = {};
-    try {
-      const sd = await grantApi('/api/agent-grants/status', 'POST', { chatId: currentChat, agentIds: agents.map(a => a.id) });
-      grantMap = (sd && sd.statuses) || {};
-    } catch (e) {}
-    agents.forEach(a => {
-      if (existing[a.id]) return;
-      const gs = grantMap[a.id] || { allowed: false, status: 'locked', reason: 'no_grant' };
-      const locked = gs.allowed === false;
-      const isShared = gs.status === 'shared';
-      const chipLocked = locked
-        ? '<span style="font-size:10px;color:#fbbf24;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.35);padding:0 6px;border-radius:8px;flex-shrink:0">' +
-          (gs.status === 'pending' ? '⏳ 等待同意' : '🔒 未授权') + '</span>'
-        : (gs.status === 'own'
-            ? '<span style="font-size:10px;color:#4ade80;background:rgba(34,197,94,0.14);padding:0 6px;border-radius:8px;flex-shrink:0">我的</span>'
-            : (isShared
-                ? '<span style="font-size:10px;color:#8ab4f8;background:rgba(138,180,248,0.14);padding:0 6px;border-radius:8px;flex-shrink:0">可直接用</span>'
-                : '<span style="font-size:10px;color:#4ade80;background:rgba(34,197,94,0.14);padding:0 6px;border-radius:8px;flex-shrink:0">✅ 已授权</span>'));
-      const applyBtn = locked && gs.status !== 'pending'
-        ? '<span onclick="event.preventDefault();event.stopPropagation();applyAgentGrant(\'' + esc(a.id) + '\',\'' + esc(a.displayName || '') + '\')" style="cursor:pointer;font-size:10.5px;color:#fff;background:linear-gradient(135deg,#6c5ce7,#4c7ef3);padding:2px 8px;border-radius:8px;flex-shrink:0">申请授权</span>'
-        : '';
-      rows.push('<label style="display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid #222;cursor:' + (locked ? 'not-allowed' : 'pointer') + ';font-size:12px' + (locked ? ';opacity:0.72' : '') + '">' +
-        '<input type="checkbox" class="availMemberCb" data-type="agent" value="' + esc(a.id) + '"' + (locked ? ' disabled' : '') + '>' +
-        '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🤖 ' + esc(a.displayName) + '</span>' +
-        chipLocked + applyBtn +
-        '<span style="font-size:10px;color:#8ab4f8;background:rgba(138,180,248,0.12);padding:0 6px;border-radius:8px;flex-shrink:0">' + esc(a.model) + '</span>' +
-        '<span onclick="event.preventDefault();event.stopPropagation();renameAgent(this)" data-id="' + esc(a.id) + '" style="cursor:pointer;font-size:11px;color:#ffb74d;flex-shrink:0;padding:0 4px" title="改名">✏️</span></label>');
-    });
-    members.forEach(m => {
-      const key = 'u:' + (m.id || m.user_id);
-      if (existing[key]) return;
-      rows.push('<label style="display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid #222;cursor:pointer;font-size:12px">' +
-        '<input type="checkbox" class="availMemberCb" data-type="user" value="' + esc(m.id || m.user_id) + '">' +
-        '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">👤 ' + esc(m.displayName || m.name || m.id || '') + '</span></label>');
-    });
-    if (!rows.length) { box.innerHTML = '<div style="padding:6px;color:#555;font-size:11px">' + t('members.noneAvailable') + '</div>'; return; }
-    box.innerHTML = rows.join('') +
-      '<div style="display:flex;align-items:center;gap:6px;padding:8px 10px">' +
-      '<button class="btn-sm" onclick="availMemberAll(true)">全选</button>' +
-      '<button class="btn-sm" onclick="availMemberAll(false)">' + t('common.clear') + '</button>' +
-      '<span id="availMemberCount" style="flex:1;font-size:11px;color:#999"></span>' +
-      '<button class="btn-sm btn-accept" onclick="batchAddMembers()">批量添加</button></div>';
-    availMemberRefreshCount();
-  } catch(e) { box.innerHTML = '<div style="padding:6px;color:#f66;font-size:11px">' + t('err.loadFail') + '</div>'; }
-}
-// ── AI 使用权授权：申请 / 审批（加好友默认无授权，需主人同意）──
-function applyAgentGrant(agentId, agentName) {
-  if (!currentChat) { toast('请先选择一个群聊'); return; }
-  var old = document.getElementById('grantApplyModal');
-  if (old) old.remove();
-  var wrap = document.createElement('div');
-  wrap.id = 'grantApplyModal';
-  wrap.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:9999;display:flex;align-items:center;justify-content:center;padding:18px';
-  wrap.innerHTML =
-    '<div style="width:100%;max-width:390px;background:var(--bg2,#171b2e);border:1px solid #343c5e;border-radius:16px;padding:18px;color:var(--text,#e8eaf6);font-family:inherit">' +
-      '<div style="font-size:15px;font-weight:700;margin-bottom:4px">申请使用「' + esc(agentName) + '」</div>' +
-      '<div style="font-size:11.5px;color:var(--text3,#8b93b0);margin-bottom:14px;line-height:1.6">对方会收到通知。同意之前，这个 AI 不会响应你的任何消息。</div>' +
-      '<div style="font-size:11.5px;color:#a9b1cf;margin-bottom:6px">授权范围</div>' +
-      '<div style="display:flex;gap:6px;margin-bottom:12px">' +
-        '<div class="gaOpt" data-scope="group" style="flex:1;padding:9px;border:1px solid #6c5ce7;background:rgba(108,92,231,.16);border-radius:9px;cursor:pointer;font-size:12px;text-align:center">本群可用</div>' +
-        '<div class="gaOpt" data-scope="friend" style="flex:1;padding:9px;border:1px solid #343c5e;background:#1c2136;border-radius:9px;cursor:pointer;font-size:12px;text-align:center">仅私聊</div>' +
-      '</div>' +
-      '<div style="font-size:11.5px;color:#a9b1cf;margin-bottom:6px">有效期</div>' +
-      '<select id="gaTtl" style="width:100%;background:#12162a;border:1px solid #343c5e;border-radius:9px;padding:9px;color:inherit;font-family:inherit;font-size:12px;margin-bottom:12px;outline:none">' +
-        '<option value="2">2 小时</option><option value="24" selected>24 小时</option><option value="168">7 天</option><option value="0">长期（可随时撤销）</option>' +
-      '</select>' +
-      '<div style="font-size:11.5px;color:#a9b1cf;margin-bottom:6px">可用能力（不选 = 全部）</div>' +
-      '<div id="gaSkills" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">' +
-        [['web_search','🔍 搜索'],['scrape_url','🌐 抓网页'],['read_file','📖 读文件'],['write_file','✍️ 写文件'],['code_execute','💻 跑代码'],['shell_exec','⌨️ 命令'],['generate_image','🎨 画图'],['delegate_task','🧩 子任务']].map(function(p){
-          return '<span class="gaSkill" data-skill="' + p[0] + '" data-on="0" style="padding:6px 9px;border:1px solid #343c5e;background:#1c2136;border-radius:8px;font-size:11.5px;cursor:pointer">' + p[1] + '</span>';
-        }).join('') +
-      '</div>' +
-      '<div style="font-size:11.5px;color:#a9b1cf;margin-bottom:6px">附言（对方能看到）</div>' +
-      '<input id="gaNote" value="借用一下你的 AI，用完就还～" style="width:100%;background:#12162a;border:1px solid #343c5e;border-radius:9px;padding:9px;color:inherit;font-family:inherit;font-size:12px;margin-bottom:16px;outline:none">' +
-      '<div style="display:flex;gap:8px;justify-content:flex-end">' +
-        '<button id="gaCancel" class="btn-sm">取消</button>' +
-        '<button id="gaSubmit" class="btn-sm btn-accept">发送申请</button>' +
-      '</div>' +
-    '</div>';
-  document.body.appendChild(wrap);
-  var scope = 'group';
-  wrap.querySelectorAll('.gaOpt').forEach(function (el) {
-    el.onclick = function () {
-      scope = el.getAttribute('data-scope');
-      wrap.querySelectorAll('.gaOpt').forEach(function (o) {
-        var on = o === el;
-        o.style.borderColor = on ? '#6c5ce7' : '#343c5e';
-        o.style.background = on ? 'rgba(108,92,231,.16)' : '#1c2136';
-      });
-    };
-  });
-  wrap.querySelectorAll('.gaSkill').forEach(function (el) {
-    el.onclick = function () {
-      var on = el.getAttribute('data-on') === '1';
-      el.setAttribute('data-on', on ? '0' : '1');
-      el.style.borderColor = on ? '#343c5e' : '#6c5ce7';
-      el.style.background = on ? '#1c2136' : 'rgba(108,92,231,.16)';
-    };
-  });
-  function close() { wrap.remove(); }
-  document.getElementById('gaCancel').onclick = close;
-  wrap.onclick = function (e) { if (e.target === wrap) close(); };
-  document.getElementById('gaSubmit').onclick = async function () {
-    var ttl = Number(document.getElementById('gaTtl').value || 0);
-    var note = document.getElementById('gaNote').value || '';
-    var body = { agentId: agentId, scope: scope, ttlHours: ttl, note: note };
-    var _sk = Array.from(wrap.querySelectorAll('.gaSkill')).filter(function (e) { return e.getAttribute('data-on') === '1'; }).map(function (e) { return e.getAttribute('data-skill'); });
-    if (_sk.length) body.skills = _sk;
-    if (scope === 'group') body.chatId = currentChat;
-    try {
-      var r = await grantApi('/api/agent-grants', 'POST', body);
-      close();
-      if (r && (r.grantId || r.status === 'pending')) { toast('申请已发出，等对方主人同意'); loadAvailableMembers(); }
-      else { toast((r && r.error) || '申请失败'); }
-    } catch (e) { close(); toast('申请失败：' + (e && e.message ? e.message : '网络错误')); }
-  };
-}
 async function decideAgentGrant(grantId, action) {
   try {
     var r = await grantApi('/api/agent-grants/' + encodeURIComponent(grantId), 'PATCH', { action: action });
@@ -2846,7 +2701,6 @@ async function decideAgentGrant(grantId, action) {
       toast(action === 'accept' ? '已同意，对方现在可以使用' : '已拒绝');
       agentGrantRequests = (agentGrantRequests || []).filter(function (g) { return g.id !== grantId; });
       loadRequests();
-      if (typeof loadAvailableMembers === 'function') { try { loadAvailableMembers(); } catch (e) {} }
     } else { toast((r && r.error) || '操作失败'); }
   } catch (e) { toast('操作失败：' + (e && e.message ? e.message : '网络错误')); }
 }
@@ -2868,7 +2722,6 @@ async function batchDecideGrants(action) {
     if (r && r.ok) {
       toast((action === 'accept' ? '已同意 ' : '已拒绝 ') + (r.done || []).length + ' 条');
       agentGrantSel = {}; loadRequests();
-      if (typeof loadAvailableMembers === 'function') { try { loadAvailableMembers(); } catch (e) {} }
     } else { toast((r && r.error) || '操作失败'); }
   } catch (e) { toast('操作失败：' + (e && e.message ? e.message : '网络错误')); }
 }
@@ -2895,46 +2748,9 @@ async function renameAgent(btn) {
       toast('✅ 已改名：' + name.trim());
       _agentInfoMap = null;
       _ensureAgentInfoMap();
-      loadAvailableMembers();
       renderMembers();
     } else { toast('改名失败'); }
   } catch(e) { toast('改名失败'); }
-}
-function availMemberAll(on) { document.querySelectorAll('.availMemberCb').forEach(cb => cb.checked = on); availMemberRefreshCount(); }
-function availMemberRefreshCount() {
-  const el = document.getElementById('availMemberCount');
-  if (el) el.textContent = '已选 ' + document.querySelectorAll('.availMemberCb:checked').length + ' 人';
-}
-async function batchAddMembers() {
-  if (!currentChat) return;
-  const picks = Array.from(document.querySelectorAll('.availMemberCb:checked'));
-  if (!picks.length) { toast('请先勾选要添加的成员'); return; }
-  let added = 0;
-  for (const cb of picks) {
-    const mid = cb.value, type = cb.getAttribute('data-type');
-    try {
-      const body = type === 'agent'
-        ? { id: 'p-' + currentChat + '-' + mid, chatId: currentChat, agentId: mid, role: 'member' }
-        : { id: 'p-' + currentChat + '-' + mid, chatId: currentChat, userId: mid };
-      await api('/api/participants', 'POST', body);
-      added++;
-    } catch(e) {}
-  }
-  toast(t('social.teamCreated', { n: added }));
-  renderMembers();
-  loadAvailableMembers();
-}
-async function addMember(mid, isAgent) {
-  if (!currentChat) return;
-  try {
-    const body = isAgent
-      ? { id: 'p-' + currentChat + '-' + mid, chatId: currentChat, agentId: mid, role: 'member' }
-      : { id: 'p-' + currentChat + '-' + mid, chatId: currentChat, userId: mid };
-    await api('/api/participants', 'POST', body);
-    renderMembers();
-    loadAvailableMembers();
-    toast(t('toast.added'));
-  } catch(e) { toast(t('err.addFail')); }
 }
 
 // ── Agent Management ──
@@ -5349,6 +5165,13 @@ function showLanMemberPicker(name) {
   wrap.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9999;display:flex;align-items:center;justify-content:center';
   wrap.innerHTML = '<div style="background:#1e1f26;border:1px solid #333;border-radius:10px;width:480px;max-width:92vw;max-height:80vh;display:flex;flex-direction:column">' +
     '<div style="padding:12px 16px;border-bottom:1px solid #333;font-size:14px;font-weight:600">👥 选择群成员（勾选，可多选）</div>' +
+    '<div style="padding:8px 14px;border-bottom:1px solid #2a2a33;display:flex;gap:6px;align-items:center">' +
+      '<input id="lanPickerQuery" placeholder="搜昵称或数字 ID，把别人拉进群" ' +
+        'onkeydown="if(event.key===\'Enter\'){event.preventDefault();lanPickerSearch();}" ' +
+        'style="flex:1;min-width:0;background:#15161c;border:1px solid #333;border-radius:6px;color:#e8eaf6;font-size:12px;padding:6px 9px;outline:none">' +
+      '<button class="btn-sm" onclick="lanPickerSearch()">🔍 搜索</button>' +
+    '</div>' +
+    '<div id="lanPickerSearchResult" style="max-height:180px;overflow-y:auto;border-bottom:1px solid #2a2a33"></div>' +
     '<div id="lanPickerList" style="flex:1;overflow-y:auto;padding:6px 0;min-height:120px"></div>' +
     '<div style="padding:10px 16px;border-top:1px solid #333;display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
     '<button class="btn-sm" onclick="lanPickerAll(true)">全选</button>' +
@@ -5362,6 +5185,46 @@ function showLanMemberPicker(name) {
   loadLanPickerList();
 }
 function hideLanPicker() { var w = document.getElementById('lanPickerWrap'); if (w) w.remove(); _lanPickerName = null; }
+// 公开部署（单实例几千~几万用户）：除邻居/好友外，还要能搜到本服务器上的任意注册用户，
+// 否则「所有人都能建群聊天」只在局域网内成立。
+async function lanPickerSearch() {
+  var q = (document.getElementById('lanPickerQuery') || {}).value || '';
+  q = String(q).trim();
+  var c = document.getElementById('lanPickerSearchResult');
+  if (!c) return;
+  if (!q) { c.innerHTML = ''; return; }
+  c.innerHTML = '<div style="padding:6px 14px;color:#888;font-size:11px">' + t('common.loading') + '</div>';
+  try {
+    var d = await api('/api/lan/search?q=' + encodeURIComponent(q), 'GET');
+    var list = (d && d.results) || [];
+    var myId = String(lanMyId());
+    list = list.filter(function(u){ return String(u.numericId) !== myId && !u.isSelf; });
+    if (!list.length) { c.innerHTML = '<div style="padding:6px 14px;color:#888;font-size:11px">没搜到用户（让对方把数字 ID 告诉你再搜）</div>'; return; }
+    c.innerHTML = list.slice(0, 30).map(function(u){
+      var nid = String(u.numericId);
+      return '<label style="display:flex;align-items:center;gap:8px;padding:7px 16px;border-bottom:1px solid #222;cursor:pointer">' +
+        '<input type="checkbox" class="lanPickerCb2" value="' + esc(nid) + '" onchange="lanPickerSyncSearch(this)">' +
+        '<span style="font-size:13px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">👤 ' + esc(u.displayName || nid) + ' #' + esc(nid) + '</span></label>';
+    }).join('');
+  } catch (e) { c.innerHTML = '<div style="padding:6px 14px;color:#ef4444;font-size:11px">搜索失败</div>'; }
+}
+// 搜索勾选 → 同步到上面原有多选列表（同一数字 ID 就勾上原来那一条），避免两套 id 打架
+function lanPickerSyncSearch(cb) {
+  var nid = String(cb.value);
+  var hit = Array.prototype.slice.call(document.querySelectorAll('.lanPickerCb')).filter(function(x){ return String(x.value) === nid; })[0];
+  if (hit) hit.checked = cb.checked;
+  else {
+    // 搜索结果里的人不在原列表里 → 动态补一条隐藏的 lanPickerCb，保持后端入参口径一致
+    var box = document.getElementById('lanPickerList');
+    if (box) {
+      var l = document.createElement('label');
+      l.style.display = 'none';
+      l.innerHTML = '<input type="checkbox" class="lanPickerCb" value="' + esc(nid) + '" checked>';
+      box.appendChild(l);
+    }
+  }
+  lanPickerRefreshCount();
+}
 async function loadLanPickerList() {
   var c = document.getElementById('lanPickerList');
   if (!c) return;

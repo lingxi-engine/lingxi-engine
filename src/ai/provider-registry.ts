@@ -84,7 +84,10 @@ export class ProviderRegistry {
         }
       }
       for (const [model, list] of this.modelIndex) {
-        list.sort((a, b) => a.isLocal ? 1 : -1);
+        list.sort((a, b) => {
+          if (a.isLocal !== b.isLocal) return a.isLocal ? 1 : -1; // 非本地优先
+          return 0; // 同优先级保持注册顺序（比较器必须对称，否则顺序会被打乱）
+        });
       }
       this.indexBuilt = true;
     }
@@ -98,7 +101,10 @@ export class ProviderRegistry {
         const list = this.modelIndex.get(model) || [];
         const filtered = list.filter(x => x.providerId !== providerId);
         filtered.push({ providerId, entry, isLocal });
-        filtered.sort((a, b) => a.isLocal ? 1 : -1);
+        filtered.sort((a, b) => {
+          if (a.isLocal !== b.isLocal) return a.isLocal ? 1 : -1; // 非本地优先
+          return 0; // 同优先级保持注册顺序（比较器必须对称）
+        });
         this.modelIndex.set(model, filtered);
       }
     }

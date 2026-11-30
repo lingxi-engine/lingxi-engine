@@ -1083,12 +1083,24 @@ export function listUsers() {
   return _db.prepare(`SELECT * FROM users`).all();
 }
 
-export function searchUsers(keyword: string, limit: number = 50): any[] {
+export function searchUsers(keyword: string, limit: number = 50) {
   if (!_db) return [];
-  const like = '%' + keyword + '%';
+  const kw = String(keyword || '').trim().slice(0, 64);
+  if (!kw) return [];
+  const like = '%' + kw + '%';
+  const lim = Math.max(1, Math.min(200, Number(limit) || 50));
+  // 排序：数字 ID 精确命中 > 昵称完全相同 > 昵称前缀 > 昵称包含，保证「搜 ID 第一行就是本人」
   return _db.prepare(
-    `SELECT id, numeric_id, display_name FROM users WHERE display_name LIKE ? OR CAST(numeric_id AS TEXT) LIKE ? LIMIT ?`
-  ).all(like, like, limit);
+    `SELECT id, numeric_id, display_name,
+            CASE WHEN CAST(numeric_id AS TEXT) = ? THEN 0
+                 WHEN display_name = ? THEN 1
+                 WHEN display_name LIKE ? THEN 2
+                 ELSE 3 END AS _rank
+       FROM users
+      WHERE display_name LIKE ? OR CAST(numeric_id AS TEXT) LIKE ?
+      ORDER BY _rank ASC, numeric_id ASC
+      LIMIT ?`
+  ).all(kw, kw, kw + '%', like, like, lim);
 }
 
 // ===== Agents =====

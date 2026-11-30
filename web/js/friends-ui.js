@@ -227,7 +227,8 @@
       var html = lastResults.map(function (u) {
         var uid = String(u.numericId);
         var name = u.displayName || (ft('me') + uid);
-        var isMe = uid === myId();
+        // 后端在 /api/lan/search 里直接标记 isSelf（同一实例下 numericId 才可靠）
+        var isMe = u.isSelf === true || uid === myId() || (u.userId && String(u.userId) === myId());
         var realId = String(u.userId || '');
         var isFriend = s.friends.some(function (f) { var fid = String(f.friendId); return fid === uid || (realId && fid === realId); });
         var isPending = s.outgoing.some(function (r) { var tid = String(r.toUserId); return (tid === uid || tid === 'remote-' + uid || (realId && tid === realId)) && r.status === 'pending'; });

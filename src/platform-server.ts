@@ -76,21 +76,33 @@ const JSON_BACKUP = join(DATA_DIR, 'platform.json'); // 旧数据迁移
  * 这里做一个薄壳，让上面几百行 SQL 一行都不用改。
  */
 function makeSqlJsCompat(raw: Database.Database) {
-  const normalize = (p: any): any[] => {
+  /**
+   * 把 sql.js 风格参数转成 better-sqlite3 能接受的形式。
+   *
+   * 2026-11-30 修：旧实现把命名参数对象 `{ $c: 1 }` 拆成数组 `[1]`，
+   * 而 SQL 里写的是 `WHERE last_heartbeat < $c` —— better-sqlite3 的匿名 `?`
+   * 与命名 `$c` 是两套占位符，拆成数组后必然抛
+   * `RangeError: Too many parameter values were provided`，
+   * 平台服务器每 30 秒定时清理时必崩（启动即自杀）。
+   * better-sqlite3 的命名参数不带 `$` 前缀（`{c:1}` 配 SQL 里的 `$c`/`:c`/`@c`），
+   * 所以这里保留对象形态、只剥掉前导 `$`。
+   */
+  const normalize = (p: any): any => {
     if (p === undefined || p === null) return [];
     if (Array.isArray(p)) return p;
     if (typeof p === 'object') {
-      // sql.js 的命名参数形如 { $em: 'x' }，better-sqlite3 要 ['x'] 或 {em:'x'}
-      const keys = Object.keys(p);
-      return keys.map(k => p[k]);
+      const out: Record<string, any> = {};
+      for (const k of Object.keys(p)) out[k.replace(/^[$:@]/, '')] = p[k];
+      return out;
     }
     return [p];
   };
+  const isNamed = (p: any): boolean => p !== null && typeof p === 'object' && !Array.isArray(p);
   const api: any = {
     run(sql: string, params?: any) {
       const stmt = raw.prepare(sql);
       const p = normalize(params);
-      const r = p.length ? stmt.run(...p) : stmt.run();
+      const r = isNamed(p) ? stmt.run(p) : (p.length ? stmt.run(...p) : stmt.run());
       return { changes: r.changes, lastInsertRowid: Number(r.lastInsertRowid) };
     },
     exec(sql: string) {
@@ -106,7 +118,7 @@ function makeSqlJsCompat(raw: Database.Database) {
       return {
         bind(params?: any) {
           const p = normalize(params);
-          rows = p.length ? (stmt.all(...p) as any[]) : (stmt.all() as any[]);
+          rows = isNamed(p) ? (stmt.all(p) as any[]) : (p.length ? (stmt.all(...p) as any[]) : (stmt.all() as any[]));
           idx = 0;
           return this;
         },
@@ -215,7 +227,7 @@ async function initDB() {
   try { raw.pragma('journal_mode = WAL'); } catch { /* ignore */ }
   try { raw.pragma('foreign_keys = OFF'); } catch { /* ignore */ }
   sqlDb = makeSqlJsCompat(raw);
-  sqlDb.run(SCHEMA);
+  raw.exec(SCHEMA); // 多语句 DDL 必须用原生 exec，run/prepare 只接受单语句
   migrateUsersTable();
   saveDB();
   migrateFromJson();
@@ -751,6 +763,33 @@ app.get('/api/instances/find-user', (req, res) => {
   }
 });
 
+
+// ── 兼容旧版 Mesh API：/api/users/find（friends-chats.ts 跨实例私聊路由用）──
+// 响应形状与 mesh-platform.ts 完全一致：{found, instanceId, userId, numericId, displayName}
+// MESH_TOKEN 鉴权；同号多实例时优先在线实例。
+app.get('/api/users/find', (req, res) => {
+  const auth = req.headers.authorization?.replace('Bearer ', '');
+  if (auth !== MESH_TOKEN) return res.status(403).json({ error: '鉴权失败' });
+  const nid = parseInt(String(req.query.numericId || ''), 10);
+  if (!Number.isFinite(nid)) return res.status(400).json({ found: false, error: 'numericId 必填且为数字' });
+  cleanExpiredInstances();
+  try {
+    const stmt = sqlDb.prepare(`SELECT iu.instance_id, iu.user_id, iu.numeric_id, iu.display_name, i.online
+      FROM instance_users iu JOIN instances i ON i.id = iu.instance_id
+      WHERE iu.numeric_id = $n ORDER BY i.online DESC LIMIT 1`);
+    stmt.bind({ $n: nid });
+    if (stmt.step()) {
+      const r = stmt.getAsObject();
+      stmt.free();
+      res.json({ found: true, instanceId: r.instance_id, userId: r.user_id, numericId: r.numeric_id, displayName: r.display_name });
+    } else {
+      stmt.free();
+      res.json({ found: false });
+    }
+  } catch (err: any) {
+    res.status(500).json({ found: false, error: err.message });
+  }
+});
 
 // 心跳超时清理
 function cleanExpiredInstances() {

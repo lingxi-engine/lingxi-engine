@@ -89,6 +89,7 @@ import { AppDirectoryStore } from './src/storage/app-directory.js';
 import { isDevMode, timingSafeTokenEqual } from './src/security/token-compare.js';
 import { metricsMiddleware, renderMetrics, setGauge } from './src/middleware/metrics.js';
 import { apiRateLimit, authRateLimit } from './src/middleware/rate-limit.js';
+import { pairAndCreateRoom, createSameInstanceGroup } from './src/social/same-instance-social.js';
 import { MessageRouter } from './src/core/router.js';
 import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
@@ -993,7 +994,14 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   // ── 认证接口限流 ──
   app.use('/api/auth', authRateLimit);
   // ── v2.0.4: 通用 API 限流（30次/分钟）──
+  // 公开部署（几千~几万用户）注意：旧实现按 "IP:路径" 计数，而线上所有请求都经 nginx 反代，
+  // IP 恒为 127.0.0.1 → 全站用户共用一个桶，30 次/分钟立刻耗尽，表现为「点几下就 429」。
+  // 改为：已登录按用户 ID 计数（每人独立额度），未登录才按 IP；额度同时放宽到 240 次/分钟。
+  // 仍然防刷：密码/注册等敏感端点另有 authRateLimit(5/分钟) 与 friendRequestRateLimit(5/分钟)。
   app.use('/api', apiRateLimit);
+  // 让限流拿到真实客户端 IP（nginx 反代必须）；只影响 Express 的 req.ip，
+  // 不改变任何鉴权逻辑。本机单机使用时没有 XFF 头，行为与以前一致。
+  try { app.set('trust proxy', 1); } catch { /* ignore */ }
 
   // ════════════════════════════════════════════════
   // ── V7 认证路由（持久身份：邮箱+密码+数字ID+JWT） ──
@@ -1003,7 +1011,27 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   app.post('/api/auth/register', authRateLimit, async (req, res) => {
     if (!registrationOpen()) return registrationClosedReply(res);
     try {
-      const { email, password, display_name, invite_code, agent_binding } = req.body;
+      const { email, password, display_name, invite_code, agent_binding, email_code } = req.body;
+      // ── 注册邮箱验证码（2026-11-30 修复）──
+      // REGISTRATION_REQUIRE_EMAIL_CODE=true 时强制必填；否则选填（填了就必须正确）
+      const requireEmailCode = /^(1|true|on|yes)$/i.test(String(process.env.REGISTRATION_REQUIRE_EMAIL_CODE || ''));
+      if (requireEmailCode || email_code) {
+        if (!email_code) return res.status(400).json({ error: '请先获取邮箱验证码', code: 'email_code_required' });
+        const storedCode = verificationCodes.get(email);
+        if (!storedCode) return res.status(400).json({ error: '请先获取验证码' });
+        if (Date.now() > storedCode.expiresAt) { verificationCodes.delete(email); return res.status(400).json({ error: '验证码已过期，请重新获取' }); }
+        // 尝试次数限制：与 register-with-email 保持一致，防 6 位验证码暴力枚举
+        const _att = verificationAttempts.get(email);
+        if (_att && Date.now() - _att.firstAttempt < ATTEMPT_WINDOW) {
+          if (_att.count >= MAX_CODE_ATTEMPTS) return res.status(429).json({ error: '验证码尝试次数过多，请稍后再试' });
+          _att.count++;
+        } else {
+          verificationAttempts.set(email, { count: 1, firstAttempt: Date.now() });
+        }
+        if (storedCode.code !== String(email_code)) return res.status(400).json({ error: '验证码错误' });
+        verificationAttempts.delete(email);
+        verificationCodes.delete(email);
+      }
       const result = auth.register({
         email, password, displayName: display_name, inviteCode: invite_code,
         agentBinding: agent_binding || 'skip',
@@ -1312,18 +1340,53 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
     });
 
   // ── 旧版兼容：验证码发送（保留 demo 模式） ──
-  app.post('/api/auth/send-code', (req, res) => {
+  app.post('/api/auth/send-code', authRateLimit, async (req, res) => {
     if (!registrationOpen()) return registrationClosedReply(res);
     const { email } = req.body;
     if (!email || !email.includes('@')) {
       return res.status(400).json({ error: '请输入有效的邮箱地址' });
     }
+    // 60 秒重发冷却（防滥用）：上次生成不足 60s 则拒绝
+    const prevCode = verificationCodes.get(email);
+    if (prevCode && prevCode.expiresAt - Date.now() > 4 * 60 * 1000) {
+      return res.status(429).json({ error: '发送太频繁，请 60 秒后再试' });
+    }
     const code = String(randomInt(100000, 1000000));
     const expiresAt = Date.now() + 5 * 60 * 1000;
     const username = req.body.username;
     verificationCodes.set(email, { email, code, username, expiresAt });
-    console.log('[Auth] 验证码已生成:', email, '(已脱敏)');
-    res.json({ ok: true, message: '验证码已生成', expiresIn: 300 });
+    // ── SMTP 模式：配置 SMTP_HOST/SMTP_USER/SMTP_PASS 后真实发邮件（需 npm i nodemailer）──
+    if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
+      try {
+        const nodemailer: any = await import('nodemailer');
+        const transporter = nodemailer.createTransport({
+          host: process.env.SMTP_HOST,
+          port: parseInt(process.env.SMTP_PORT || '465', 10),
+          secure: (process.env.SMTP_SECURE || 'true') !== 'false',
+          auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+        });
+        await transporter.sendMail({
+          from: process.env.SMTP_FROM || process.env.SMTP_USER,
+          to: email,
+          subject: '灵犀引擎注册验证码',
+          text: '您的注册验证码是 ' + code + '，5 分钟内有效。如非本人操作请忽略。',
+        });
+        console.log('[Auth] 验证码邮件已发送:', email);
+        return res.json({ ok: true, mode: 'smtp', message: '验证码已发送到邮箱，5 分钟内有效', expiresIn: 300 });
+      } catch (mailErr: any) {
+        console.warn('[Auth] SMTP 发送失败:', mailErr.message);
+        // 生产环境绝不能把验证码回给客户端（等于验证码形同虚设），直接报错让用户重试
+        if (!isDevMode()) {
+          return res.status(503).json({ error: '验证码邮件发送失败，请稍后重试或联系管理员' });
+        }
+      }
+    }
+    // ── 本地模式：未配置 SMTP 且处于开发模式，验证码直接返回，本机注册开箱即用 ──
+    if (!isDevMode()) {
+      return res.status(503).json({ error: '服务端未配置邮件服务，暂时无法发送验证码' });
+    }
+    console.log('[Auth] 验证码(本地开发模式):', email, code);
+    res.json({ ok: true, mode: 'local', devCode: code, message: '本地模式：未配置 SMTP，验证码已直接返回', expiresIn: 300 });
   });
 
   // ── 旧版兼容：验证码注册（保留 demo 模式） ──
@@ -4197,9 +4260,55 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     res.json({ ok: true, peers, count: peers.length });
   });
 
+  // 全站用户搜索：公开部署下（单实例几千~几万用户）所有注册用户都必须能互相搜到。
+  // 旧实现只搜「本机 LAN 用户 + 在线邻居」，同一台服务器上的其他注册用户根本搜不到
+  // → 表现为「加不了好友」。现在以本实例用户表为主，LAN/Mesh 邻居作为补充。
+  // 隐私：只返回 numericId/displayName/userId/isSelf，不返回 email/status。
   app.get('/api/lan/search', requireAuth, (req, res) => {
-    const q = (req.query.q as string) || '';
-    res.json({ ok: true, results: lanSocial.search(q) });
+    try {
+      const q = String((req.query.q as string) || '').trim().slice(0, 64);
+      const me: any = (req as any).user || {};
+      const myId = String(me.sub || me.id || '');
+      const myNid = String(me.numeric_id || '');
+      if (!q) return res.json({ ok: true, results: [] });
+
+      const results: any[] = [];
+      const seen = new Set<string>();
+      const push = (r: any) => {
+        const k = String(r.instanceId || '') + ':' + String(r.userId || r.numericId);
+        if (seen.has(k)) return;
+        seen.add(k);
+        results.push(r);
+      };
+
+      // 1) 本实例用户（主力）：按数字 ID / 昵称搜，最多 50 条
+      const rows = (() => {
+        try { return db.searchUsers(q, 50) as any[]; } catch { return [] as any[]; }
+      })();
+      for (const u of rows) {
+        if (!u || u.numeric_id == null) continue;
+        const isSelf = String(u.id) === myId || String(u.numeric_id) === myNid;
+        push({
+          numericId: Number(u.numeric_id),
+          displayName: u.display_name || ('用户' + u.numeric_id),
+          userId: String(u.id),
+          isSelf,
+          local: true,
+          source: 'server',
+          instanceId: '',
+        });
+      }
+
+      // 2) LAN 邻居 / Mesh 目录补充（跨引擎互通时仍然可用）
+      try {
+        for (const r of (lanSocial.search(q) || []) as any[]) {
+          const isSelf = String(r.userId) === myId || (r.local && String(r.numericId) === myNid);
+          push({ ...r, isSelf, source: r.local ? 'server' : 'lan' });
+        }
+      } catch { /* LAN 未启用时忽略 */ }
+
+      res.json({ ok: true, results, total: results.length });
+    } catch (err: any) { res.status(500).json({ ok: false, error: err.message }); }
   });
 
   // ── 全局用户搜索：按数字 ID 或用户名搜索 ──
@@ -4293,6 +4402,47 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       }
       const fromUserId = selfId;
       if (!fromUserId || !toNumericId) return res.status(400).json({ error: 'fromUserId 和 toNumericId 必填' });
+
+      // ── 同实例优先（公开部署最常见）：对方就是本服务器的注册用户 ──
+      // 旧实现直接走 lanSocial.sendFriendRequest()，它只认「LAN 邻居在线」，
+      // 同一台服务器上的其他注册用户永远找不到 → 几万用户的公开站根本加不了好友。
+      try {
+        const me = db.getUser(fromUserId);
+        // 公开部署几万用户：不能 listUsers() 全表拉取，按数字 ID 定点查（走 idx_users_numeric_id）
+        const target = (() => {
+          try {
+            const hit = (db.searchUsers(String(toNumericId), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(toNumericId));
+            return hit ? db.getUser(hit.id) : undefined;
+          } catch { return undefined; }
+        })();
+        const resolved = target
+          ? { sameInstance: String(target.id) !== String(me?.id || ''), isSelf: String(target.id) === String(me?.id || ''), target }
+          : { sameInstance: false, isSelf: false, target: undefined };
+        if (resolved.isSelf) return res.status(400).json({ error: '不能添加自己为好友' });
+        if (resolved.sameInstance && resolved.target && me) {
+          const r = pairAndCreateRoom({
+            sendFriendRequest: (f, t, m) => db.sendFriendRequest(f, t, m),
+            respondFriendRequest: (rid, act) => db.respondFriendRequest(rid, act),
+            getUser: (u) => db.getUser(u) as any,
+            createChat: (id, type, ws, nm) => db.createChat(id, type, ws, nm),
+            addParticipant: (id, chatId, userId, agentId, role) => db.addParticipant(id, chatId, userId, agentId, role),
+          }, me as any, resolved.target, message || '', { autoAccept: true });
+          if (!r.ok) return res.status(400).json({ error: r.error });
+          // 通知被加的一方（在线时立刻在「新朋友」里看到）
+          try {
+            broadcast({
+              type: 'lan.friend.request', chatId: LAN_SOCIAL_CHANNEL,
+              from: { userId: String(me.id), numericId: me.numeric_id, displayName: me.display_name },
+              toUserId: String(resolved.target.id), message: message || '', requestId: r.requestId,
+              status: r.status, timestamp: Date.now(),
+            });
+          } catch { /* ignore */ }
+          return res.json({ ok: true, local: true, sameInstance: true, status: r.status, requestId: r.requestId, chatId: r.chatId });
+        }
+      } catch (e: any) {
+        console.warn('[friends] 同实例好友处理失败，回退 LAN:', e?.message || e);
+      }
+
       const r = await lanSocial.sendFriendRequest(fromUserId, Number(toNumericId), message || '');
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
@@ -4333,7 +4483,40 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const { name, memberNumericIds, chatMode } = req.body || {};
       const ownerUserId = lanUserId(req, req.body?.ownerUserId);
       if (!ownerUserId || !name) return res.status(401).json({ error: '未登录或身份无效' });
-      const r = await lanSocial.createGroup(ownerUserId, name, Array.isArray(memberNumericIds) ? memberNumericIds.map(Number) : [], chatMode || 'free');
+      const owner = db.getUser(ownerUserId);
+      if (!owner) return res.status(401).json({ error: '未登录或身份无效' });
+      const nidList: number[] = Array.isArray(memberNumericIds) ? memberNumericIds.map(Number) : [];
+
+      // 公开部署（单实例几千~几万用户）：所有成员都是本服务器用户时，
+      // 直接服务端建群，不依赖 LAN 邻居在线 —— 旧实现会抛「未找到在线邻居」。
+      // 成员用数字 ID 定点查（idx_users_numeric_id），不做 listUsers() 全表扫描。
+      try {
+        const nids = Array.from(new Set([Number(owner.numeric_id), ...nidList.filter((n) => Number.isFinite(n))]));
+        const found = nids.map((n) => (db.searchUsers(String(n), 5) as any[]).find((u: any) => Number(u.numeric_id) === n))
+          .filter(Boolean)
+          .map((u: any) => db.getUser(u.id) || u);
+        if (found.length === nids.length && found.length > 0) {
+          const g = createSameInstanceGroup(
+            {
+              createChat: (id, type, ws, nm) => db.createChat(id, type, ws, nm),
+              addParticipant: (id, chatId, userId, agentId, role) => db.addParticipant(id, chatId, userId, agentId, role),
+              getUser: (u) => db.getUser(u) as any,
+            },
+            owner as any,
+            String(name),
+            nidList,
+            found as any[],
+          );
+          if (g) {
+            try { broadcast({ type: 'lan.group.created', chatId: LAN_SOCIAL_CHANNEL, groupId: g.chatId, name: g.name, timestamp: Date.now() }); } catch { /* ignore */ }
+            return res.json({ ...g, chatMode: chatMode || 'free' });
+          }
+        }
+      } catch (e: any) {
+        console.warn('[group-create] 同实例建群失败，回退 LAN:', e?.message || e);
+      }
+
+      const r = await lanSocial.createGroup(ownerUserId, name, nidList, chatMode || 'free');
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
