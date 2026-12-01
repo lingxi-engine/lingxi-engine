@@ -455,18 +455,18 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
     top:0 !important;
     left:0 !important;
     right:0 !important;
-    bottom:var(--bottom-h) !important;
+    bottom:0 !important;
   }
 
   /* v2.0.37 fix: 窄屏工具栏必须容得下 44px 触控按钮，否则「任务」按钮
    * 底部溢出视口（iPhone SE 实测 y=626..670 > 667），看起来就是「点不动」。
    * --bottom-h 同时被 .content-panel 的 bottom 使用，面板会同步内缩，
-   * 聊天输入框不会被工具栏压住。
+   * .content-panel 用 bottom:0 即贴齐工具栏上沿；旧写法二次内缩会留出 48px 死区。
    */
   :root{--bottom-h:48px !important}
   .bottom-toolbar{
     height:var(--bottom-h) !important;
-    overflow-x:hidden !important;
+    overflow-x:auto !important;
     overflow-y:hidden !important;
     padding:0 8px !important;
     gap:4px !important;
@@ -483,7 +483,7 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
   /* 「任务」按钮固定到右下角 */
   .bottom-toolbar #tbTasksBtn{margin-left:auto !important}
 }
-}}
+}
 /* Markdown 表格样式 */
 .md-table-wrap{overflow-x:auto;margin:8px 0;border-radius:var(--radius-sm);}
 .md-table{width:100%;border-collapse:collapse;font-size:13px;border:1px solid var(--border);}

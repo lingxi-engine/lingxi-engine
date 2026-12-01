@@ -26,6 +26,9 @@
  *   - v2.0.37：窄屏 --bottom-h 提到 48px，隐藏 .tb-status 消除横向溢出，
  *     工具栏按钮固定 44px 且 #tbTasksBtn 用 margin-left:auto 固定到右下角。
  *
+ * v2.2.1：工具栏改为文档流内布局后，.content-panel 用 bottom:0 贴齐（旧 bottom:var(--bottom-h)
+ *         会多内缩出 48px 死区）；窄屏工具栏允许横向滚动，避免新增「好友」按钮被裁切。
+ *
  * 本测试用静态断言检查 CSS/JS 是否包含修复所需的规则（不依赖浏览器），
  * 浏览器端行为由 workspace/test-task-btn-regression.cjs 做 e2e 验证。
  */
@@ -52,9 +55,15 @@ describe('v2.0.36/v2.0.37 移动端右下角任务按钮修复', () => {
         expect(existsSync(file)).toBe(true);
       });
 
-      it('窄屏下 .content-panel 显式内缩 bottom:var(--bottom-h)，不再伸进工具栏', () => {
+      // v2.2.1（2026-12-01）：工具栏已在文档流内且 .main-area 的 flex 高度已扣除工具栏，
+      // 再让 .content-panel 内缩 var(--bottom-h) 会造成 48px 死区（面板与工具栏之间留白）。
+      // 改为 bottom:0 贴齐工具栏上沿；真实布局由 scripts/regression/chat-layout-regression.mjs 用浏览器验证。
+      it('v2.2.1: 窄屏下 .content-panel 用 bottom:0 贴齐工具栏上沿（无 48px 死区）', () => {
         const html = read(file);
         expect(html).toMatch(
+          /\.content-panel\s*\{[^}]*bottom:\s*0\s*!important/s,
+        );
+        expect(html).not.toMatch(
           /\.content-panel\s*\{[^}]*bottom:\s*var\(--bottom-h\)\s*!important/s,
         );
       });
@@ -117,11 +126,14 @@ describe('v2.0.36/v2.0.37 移动端右下角任务按钮修复', () => {
         expect(html).toMatch(/\.bottom-toolbar button\s*\{[^}]*flex-shrink:\s*0\s*!important/s);
       });
 
-      it('v2.0.37: 窄屏隐藏 .tb-status 并关闭横向滚动，消除溢出', () => {
+      // v2.2.1（2026-12-01）：窄屏工具栏新增「好友」入口后，按钮总宽可能超过 320px，
+      // 强制 overflow-x:hidden 会把最右侧按钮裁掉（点不到）。改为 auto：可横向滚动，
+      // 按钮本身仍 flex-shrink:0 保持 44px 触控尺寸，不换行、不压缩。
+      it('v2.2.1: 窄屏隐藏 .tb-status，横向溢出可滚动（不裁掉新增「好友」入口）', () => {
         const html = read(file);
         expect(html).toMatch(/\.bottom-toolbar \.tb-status\s*\{\s*display:\s*none\s*!important/);
         expect(html).toMatch(
-          /\.bottom-toolbar\s*\{[^}]*overflow-x:\s*hidden\s*!important[^}]*overflow-y:\s*hidden\s*!important/s,
+          /\.bottom-toolbar\s*\{[^}]*overflow-x:\s*auto\s*!important[^}]*overflow-y:\s*hidden\s*!important/s,
         );
       });
 

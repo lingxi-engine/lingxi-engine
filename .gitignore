@@ -423,3 +423,6 @@ lingxi_engine/data/
 !/workspace/bench
 
 coverage/
+
+# UI regression screenshots (scripts/regression/chat-layout-regression.mjs output)
+_shots/

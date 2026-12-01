@@ -14,6 +14,7 @@
 <title>灵犀引擎</title>
 <link rel="stylesheet" href="/css/style.css?v=20261002a">
 <link rel="stylesheet" href="/css/mobile.css?v=20261002a">
+<link rel="stylesheet" href="/css/friends-ui.css?v=20261118a">
 <style>
 /* ══════════════ 基础变量（深海暗黑 · 默认主题） ══════════════ */
 :root{
@@ -345,7 +346,7 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
 .bottom-toolbar{position:static !important;transform:none !important}
 .content-panel.active{display:flex !important}
 
-/* 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲 v2.0.36 fix: mobile bottom-right Tasks button unclickable 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
+/* ══════════ v2.0.36 fix: mobile bottom-right Tasks button unclickable ══════════
  * Symptom: on viewports <=900px, clicking the bottom-right "Tasks" button does nothing
  *           (the click is swallowed by the chat textarea).
  * Root cause:
@@ -367,6 +368,7 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
   .bottom-toolbar{position:relative !important;z-index:60 !important;flex-shrink:0 !important}
   .input-area{position:relative !important;z-index:1 !important}
   .rightbar{z-index:100 !important}
+}
 
 /* v2.0.36 fix (part 2): narrow-screen rightbar must be an off-canvas drawer.
  * The desktop override block above forces `.rightbar{position:static !important}`,
@@ -454,18 +456,18 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
     top:0 !important;
     left:0 !important;
     right:0 !important;
-    bottom:var(--bottom-h) !important;
+    bottom:0 !important;
   }
 
   /* v2.0.37 fix: 窄屏工具栏必须容得下 44px 触控按钮，否则「任务」按钮
    * 底部溢出视口（iPhone SE 实测 y=626..670 > 667），看起来就是「点不动」。
-   * --bottom-h 同时被 .content-panel 的 bottom 使用，面板会同步内缩，
-   * 聊天输入框不会被工具栏压住。
+   * v2.2.1: 工具栏在文档流内（position:relative），.main-area 的 flex 高度已扣除工具栏，
+   * .content-panel 用 bottom:0 即贴齐工具栏上沿；旧写法二次内缩会留出 48px 死区。
    */
   :root{--bottom-h:48px !important}
   .bottom-toolbar{
     height:var(--bottom-h) !important;
-    overflow-x:hidden !important;
+    overflow-x:auto !important;
     overflow-y:hidden !important;
     padding:0 8px !important;
     gap:4px !important;
@@ -482,7 +484,6 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
   /* 「任务」按钮固定到右下角 */
   .bottom-toolbar #tbTasksBtn{margin-left:auto !important}
 }
-}}
 /* Markdown 表格样式 */
 .md-table-wrap{overflow-x:auto;margin:8px 0;border-radius:var(--radius-sm);}
 .md-table{width:100%;border-collapse:collapse;font-size:13px;border:1px solid var(--border);}
@@ -885,6 +886,7 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
 <!-- ═══ 底部工具栏（纯文字）═══ -->
 <div class="bottom-toolbar">
   <button class="active" onclick="switchPanel('chat');toggleSidebar()" id="tbChatBtn" data-i18n="tb.chat">会话</button>
+  <button onclick="showFriendPanel()" id="tbFriendsBtn" data-feature="platform" style="display:none" data-i18n="sidebar.friends">好友</button>
   <button onclick="switchPanel('market')" id="tbMarketBtn" data-i18n="tb.market" data-feature="market" style="display:none">市场</button>
   <button onclick="switchPanel('tools')" id="tbToolsBtn" data-i18n="tb.tools">工具</button>
   <button onclick="switchPanel('social')" id="tbSocialBtn" data-i18n="tb.social">局域网</button>
@@ -1220,6 +1222,7 @@ if (ov) ov.classList.remove('show');
 <script src="/chat/platform-config.js"></script>
 <script src="/js/auth-refresh.js?v=20261119a"></script>
 <script src="/js/app.js?v=20261130a"></script>
+<script src="/js/friends-ui.js?v=20261118a"></script>
 <script>
 // ── 包装 switchPanel 同步更新底部工具栏 ──
 (function(){
@@ -1259,7 +1262,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 <div id="chatSearchResults" style="display:none"></div>
 <div id="filePreview" style="display:none"></div>
 <div id="filePreviewName" style="display:none"></div>
-<div id="friendPanel" style="display:none;flex-direction:column;flex:1;overflow:hidden">
+<div id="friendPanel" style="display:none;position:fixed;inset:0;z-index:1200;background:var(--bg);flex-direction:column;overflow:hidden">
   <!-- 搜索栏 -->
   <div style="padding:10px;border-bottom:1px solid var(--border)">
     <div style="display:flex;gap:6px;margin-bottom:8px">
