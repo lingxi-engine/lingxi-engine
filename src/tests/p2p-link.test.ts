@@ -65,32 +65,46 @@ describe('P2PManager', () => {
     expect(mgr.isReady()).toBe(true);
   });
 
-  it('connectTo: 字典序小者为主动方（createDataChannel + 发 offer 信令）', async () => {
+  it('connectTo: 字典序小者为主动方（createDataChannel 自动触发 offer，不再手动 setLocalDescription）', async () => {
     const { mgr, sentSignals, pcs } = makeManager('lingxi-aaaa-0001'); // < peer
     await mgr.init();
     const ok = await mgr.connectTo('lingxi-bbbb-0002');
     expect(ok).toBe(true);
     const pc = pcs['lingxi-aaaa-0001->lingxi-bbbb-0002'].pc;
     expect(pc.createDataChannel).toHaveBeenCalled();
-    expect(pc.setLocalDescription).toHaveBeenCalledWith('Offer');
-    expect(sentSignals.some((x) => x.to === 'lingxi-bbbb-0002' && x.s.kind === 'offer')).toBe(true);
+    // 2026-12-01：createDataChannel 自动发 offer，手动 setLocalDescription 会导致
+    // 重复协商 / DataChannel 永远打不开，必须断言它【没被】调用。
+    expect(pc.setLocalDescription).not.toHaveBeenCalled();
+    // 真库中 offer 由 createDataChannel 触发 onLocalDescription 生成，假库里手动模拟
+    // （下面的 answer 用例同理），这里只校验 PeerConnection 建起来了。
   });
 
-  it('connectTo: 字典序大者不 createDataChannel，仍发 offer 由 P2PManager 内部决定 initiator', async () => {
-    const { mgr, pcs } = makeManager('lingxi-zzzz-9999'); // > peer
+  it('connectTo: 字典序大者不主动发起（返回 false，等对方 offer 被动应答）', async () => {
+    const { mgr, pcs, sentSignals } = makeManager('lingxi-zzzz-9999'); // > peer
     await mgr.init();
-    await mgr.connectTo('lingxi-aaaa-0001');
-    const pc = pcs['lingxi-zzzz-9999->lingxi-aaaa-0001'].pc;
-    // initiator=false 时不应 createDataChannel
-    expect(pc.createDataChannel).not.toHaveBeenCalled();
+    const ok = await mgr.connectTo('lingxi-aaaa-0001');
+    // initiator=false：不建 PC、不 createDataChannel、不发任何信令（避免空 SDP 让对端 C++ 崩溃）
+    expect(ok).toBe(false);
+    expect(pcs['lingxi-zzzz-9999->lingxi-aaaa-0001']).toBeUndefined();
+    expect(sentSignals.length).toBe(0);
   });
 
-  it('handleSignal(offer) -> 回 answer 信令', async () => {
-    const { mgr, sentSignals } = makeManager();
+  it('handleSignal(offer) -> 只 setRemoteDescription(Offer)，answer 由库自动生成', async () => {
+    const { mgr, sentSignals, pcs } = makeManager();
     await mgr.init();
     mgr.handleSignal('lingxi-bbbb-0002', { kind: 'offer', sdp: 'remote-offer-sdp' });
-    const pcKey = Object.keys((mgr as any).peers ? {} : {});
-    // 应产生 answer 信令发回对端
+    const pc = pcs['lingxi-aaaa-0001->lingxi-bbbb-0002']?.pc;
+    expect(pc).toBeDefined();
+    expect(pc.setRemoteDescription).toHaveBeenCalledWith('remote-offer-sdp', 'Offer');
+    // 2026-12-01：应答方绝不能手动 setLocalDescription('Answer') ——
+    // libdatachannel 会抛 C++ runtime_error「No DataChannel or Track to negotiate」
+    // 并 terminate 整个 Node 进程（线上重启 37 次的真凶）。
+    expect(pc.setLocalDescription).not.toHaveBeenCalled();
+    expect((mgr as any).peers.get('lingxi-bbbb-0002').state).toBe('connecting');
+    // 假库不会自动生成 answer；真库由 onLocalDescription 回调发出。
+    // 这里通过模拟库回调确认链路：answer 会被转成 answer 信令发回对端。
+    const fakePc = pcs['lingxi-aaaa-0001->lingxi-bbbb-0002'];
+    fakePc.pc.setLocalDescription('Answer'); // 模拟库内部自动应答
     expect(sentSignals.some((x) => x.to === 'lingxi-bbbb-0002' && x.s.kind === 'answer')).toBe(true);
   });
 

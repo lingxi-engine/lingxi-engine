@@ -587,6 +587,21 @@ function connect() {
         socket.onopen = function() {
       if (ws !== socket) return; // 已被更新的连接替换，忽略
       reconnectAttempts = 0;
+      // 断线期间排队的消息会滞留（ws 未连时 maybeFlushQueue 直接 return），
+      // 重连成功后主动补发；旧连接的 end 事件永远收不到，先清残留"生成中"标记，
+      // 否则该会话的排队消息会被永久卡住。
+      try {
+        if (sendQueue.length) {
+          for (var _gk in generatingChats) {
+            if (Object.prototype.hasOwnProperty.call(generatingChats, _gk)) generatingChats[_gk] = 0;
+          }
+          for (var _smid in streamingMsgs) {
+            if (Object.prototype.hasOwnProperty.call(streamingMsgs, _smid)) delete streamingMsgs[_smid];
+          }
+          updateGenUI();
+          maybeFlushQueue(currentChat);
+        }
+      } catch (_qe) { console.warn('[queue] reconnect flush failed', _qe); }
       restoreUnreadCounts();
       var _wsEl = document.getElementById('wsState'); if (_wsEl) { _wsEl.textContent = t('status.wsConnected'); _wsEl.className = 'ok'; }
       setStatus(t('status.online'), 'ok');
@@ -1807,16 +1822,23 @@ function forceResetGenerating(chatId) {
   }
 }
 // 根据"当前聊天是否生成 / 队列是否有消息，刷新停止按钮和排队提示。
+// 当前会话的排队条数（排队条属于当前会话语境，不能显示全局数）
+function queueCountFor(chatId) {
+  if (!chatId) return 0;
+  var n = 0;
+  for (var i = 0; i < sendQueue.length; i++) { if (sendQueue[i].chatId === chatId) n++; }
+  return n;
+}
 function updateGenUI() {
   const stopBar = document.getElementById('stopBar');
   const queueBar = document.getElementById('queueBar');
   const busy = !!(currentChat && isChatGenerating(currentChat));
   if (stopBar) stopBar.style.display = busy ? 'flex' : 'none';
   if (queueBar) {
-    if (sendQueue.length) {
+    if (queueCountFor(currentChat) > 0) {
       queueBar.style.display = 'flex';
       const qc = document.getElementById('queueCount');
-      if (qc) qc.textContent = t('chat.queuedInfo', { n: sendQueue.length });
+      if (qc) qc.textContent = t('chat.queuedInfo', { n: queueCountFor(currentChat) });
     } else {
       queueBar.style.display = 'none';
     }
@@ -1828,10 +1850,23 @@ function stopGeneration() {
   ws.send(JSON.stringify({ type: 'stop', chatId: currentChat }));
   toast(t('chat.stopRequested'));
 }
+// "取消排队"只应影响当前会话：旧实现 sendQueue = [] 会把其他会话里
+// 还没发出去的排队消息一并静默丢弃，用户毫无察觉。
 function clearQueue() {
-  sendQueue = [];
+  var cid = currentChat;
+  if (!cid) return;
+  var removed = 0, kept = [];
+  for (var i = 0; i < sendQueue.length; i++) {
+    if (sendQueue[i].chatId === cid) removed++;
+    else kept.push(sendQueue[i]);
+  }
+  if (!removed) { toast(t('chat.queueCleared')); return; }
+  sendQueue = kept;
   updateGenUI();
-  toast(t('chat.queueCleared'));
+  var other = sendQueue.length;
+  toast(other > 0
+    ? (t('chat.queueCleared') + '（其他会话仍有 ' + other + ' 条待发送）')
+    : t('chat.queueCleared'));
 }
 // 某聊天回复结束后，若队列里有该聊天的消息则自动发送下一。
 function maybeFlushQueue(chatId) {
@@ -1845,7 +1880,7 @@ function maybeFlushQueue(chatId) {
   }
   if (nextIdx === -1) return; // 所有排队消息的聊天都还在生成中，继续等
   const next = sendQueue.splice(nextIdx, 1)[0];
-  // 支持文件类排队消息（。fileType/originalName）和普通文本消。
+  // 支持文件类排队消息（含 fileType/originalName）和普通文本消息。
   var sendPayload = { type: 'message', chatId: next.chatId, content: next.content };
   if (next.fileType) { sendPayload.fileType = next.fileType; sendPayload.originalName = next.originalName; }
   ws.send(JSON.stringify(sendPayload));
@@ -1910,7 +1945,7 @@ async function send() {
     sendQueue.push({ chatId: chatId, content: content });
     input.value = '';
     updateGenUI();
-    toast(t('chat.queuedAuto', { n: sendQueue.length }));
+    toast(t('chat.queuedAuto', { n: queueCountFor(chatId) }));
     return;
   }
   ws.send(JSON.stringify({ type: 'message', chatId: chatId, content: content }));
@@ -2047,7 +2082,7 @@ async function uploadAndSendFile(file) {
       if (isChatGenerating(chatId)) {
         sendQueue.push({ chatId: chatId, content: data.url, fileType: msgType, originalName: file.name, isFile: true });
         updateGenUI();
-        toast(t('chat.queuedAuto', { n: sendQueue.length }));
+        toast(t('chat.queuedAuto', { n: queueCountFor(chatId) }));
       } else {
         ws.send(JSON.stringify({ type: 'message', chatId: chatId, content: data.url, originalName: file.name, fileType: msgType }));
         // 乐观渲染：文。图片消息立即显示
@@ -2099,7 +2134,7 @@ async function sendFile() {
       if (isChatGenerating(chatId)) {
         sendQueue.push({ chatId: chatId, content: data.url, fileType: msgType, originalName: currentFile.name, isFile: true });
         updateGenUI();
-        toast(t('chat.queuedAuto', { n: sendQueue.length }));
+        toast(t('chat.queuedAuto', { n: queueCountFor(chatId) }));
       } else {
         ws.send(JSON.stringify({ type: 'message', chatId: chatId, content: data.url, originalName: currentFile.name, fileType: msgType }));
         // 乐观渲染

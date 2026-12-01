@@ -690,10 +690,6 @@ app.post('/api/instances/heartbeat', (req, res) => {
   if (auth !== MESH_TOKEN) return res.status(403).json({ error: '鉴权失败' });
   const { instanceId, hostname: hn, lanIp, port, agents, version, users } = req.body;
   if (!instanceId) return res.status(400).json({ error: '缺 instanceId' });
-  // 2026-11-30 诊断：确认引擎真的把 users 发上来了（空数组 = 上游没填）
-  if (process.env.MESH_DEBUG_HB === '1') {
-    console.log(`[Mesh][HB] ${instanceId} users=${Array.isArray(users) ? users.length : 'NOT_ARRAY'} sample=${JSON.stringify((users || []).slice(0, 2))}`);
-  }
 
   const now = Date.now();
   sqlDb.run(`INSERT INTO instances (id, hostname, lan_ip, port, version, online, last_heartbeat) VALUES ($id,$h,$ip,$p,$v,1,$now)

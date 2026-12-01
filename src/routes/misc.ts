@@ -230,10 +230,6 @@ export function setupMesh(ctx: ServerContext, port: number) {
         const mapped = all
           .filter((u: any) => u.numeric_id)
           .map((u: any) => ({ numericId: u.numeric_id, displayName: u.display_name || u.username || '', email: u.email || '', userId: u.id }));
-        // 2026-11-30 诊断：跨实例目录依赖该返回值，为空会导致 find-user 全 null
-        if (process.env.MESH_DEBUG_HB === '1') {
-          console.log(`[Mesh][Provider] listUsers=${all.length} mapped=${mapped.length} ids=${mapped.map((m: any) => m.numericId).join(',')}`);
-        }
         return mapped;
       } catch (e: any) {
         console.warn('[Mesh][Provider] 失败:', e?.message || e);

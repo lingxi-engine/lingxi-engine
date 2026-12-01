@@ -35,6 +35,10 @@ interface PeerConn {
   dc: any | null;
   state: 'new' | 'connecting' | 'connected' | 'disconnected' | 'failed' | 'closed';
   initiator: boolean;
+  /** 'offerer' = 本端发起（createDataChannel + 自动 offer）；'answerer' = 被动应答 */
+  role: 'offerer' | 'answerer';
+  /** 发起方是否已处理过对端 answer（去重，避免重复 setRemoteDescription 崩溃） */
+  gotAnswer?: boolean;
   lastActivity: number;
   reconnectTimer?: ReturnType<typeof setTimeout>;
 }
@@ -91,7 +95,7 @@ export class P2PManager {
   private createPC(peerId: string, initiator: boolean): PeerConn {
     const factory = this.pcFactoryFn || ((name: string, config: any) => new this.dcLib.PeerConnection(name, config));
     const pc = factory(`${this.selfId}->${peerId}`, { iceServers: this.stun });
-    const conn: PeerConn = { pc, dc: null, state: 'new', initiator, lastActivity: Date.now() };
+    const conn: PeerConn = { pc, dc: null, state: 'new', initiator, role: initiator ? 'offerer' : 'answerer', lastActivity: Date.now() };
 
     pc.onLocalDescription((sdp: string, type: string) => {
       // type: 'Offer' | 'Answer'
@@ -184,17 +188,28 @@ export class P2PManager {
     const existing = this.peers.get(peerId);
     if (existing && (existing.state === 'connected' || existing.state === 'connecting')) return true;
     const initiator = this.selfId < peerId;
+    // 2026-12-01 修复：只有 initiator 可以主动发起 offer。
+    // 非 initiator 之前也会走到下面 createPC + setLocalDescription('Offer')，
+    // 但没 createDataChannel → SDP 里没有 m-line → 对端 setLocalDescription('Answer')
+    // 抛 C++ std::runtime_error「No DataChannel or Track to negotiate」，
+    // try/catch 抓不住，直接 terminate 整个 Node 进程（线上重启 37 次的真凶）。
+    // 由对端（字典序小者）发起；本方只被动应答。
+    if (!initiator) {
+      // 不在这里建 PC（避免空 pc 被 handleSignal 解引用）；等对端 offer 到达时被动创建
+      return false;
+    }
     const conn = this.createPC(peerId, initiator);
     conn.state = 'connecting';
     try {
-      if (initiator) {
-        const dc = conn.pc.createDataChannel(DC_LABEL, { ordered: true });
-        this.attachDC(peerId, conn, dc);
-      }
-      conn.pc.setLocalDescription('Offer');
+      // 注意：createDataChannel 会自动触发 offer（onLocalDescription 回调里收到 type='offer'），
+      // 绝对不能再手动 setLocalDescription('Offer')——会导致重复协商 / 状态错乱
+      // （实测：手动调用后 DataChannel 永远打不开）。
+      const dc = conn.pc.createDataChannel(DC_LABEL, { ordered: true });
+      this.attachDC(peerId, conn, dc);
     } catch (e: any) {
       console.warn(`[P2P] 发起连接失败 ${peerId}:`, e?.message || e);
       conn.state = 'failed';
+      try { conn.pc.close(); } catch { /* 忽略 */ }
       return false;
     }
     return true;
@@ -207,21 +222,44 @@ export class P2PManager {
     let conn = this.peers.get(fromInstance);
 
     if (signal.kind === 'offer') {
-      // 对方发 offer → 本方应答（无论字典序，收到 offer 就回 answer，避免 glare 死锁）
-      if (!conn || conn.state === 'failed' || conn.state === 'closed') {
-        conn = this.createPC(fromInstance, false);
+      // 对方发 offer → 本方应答。
+      // 2026-12-01 修复（三处 C++ 崩溃，全部实测复现过）：
+      //  a) 「No DataChannel or Track to negotiate」——应答方在没有任何 media 的 pc 上调
+      //     setLocalDescription('Answer')，libdatachannel 直接抛 C++ 异常并 terminate 整个进程。
+      //  b) 「Unexpected local desciption type answer in signaling state stable」——重复应答。
+      //  c) 补 m-line / 双方都 createDataChannel 又能引出
+      //     「Illegal role actpass in remote answer description」。
+      // 正确做法（本地最小复现脚本验证通过，DataChannel 能真正打通）：
+      //   应答方只 setRemoteDescription(offer)，**不调用 setLocalDescription**，
+      //   node-datachannel 会自动生成 answer（在 onLocalDescription 回调里 type='answer'）；
+      //   DataChannel 只由发起方 createDataChannel 创建，应答方通过 onDataChannel 收到。
+      // 注意：这个库的 signalingState() 不可靠（setRemoteDescription 后仍返回 stable），
+      //   不能拿它做状态判断，只能靠 conn.state / dc 是否已建立来去重。
+      if (conn && (conn.dc || conn.state === 'connecting')) {
+        return; // 已有连接在协商/已打通，重复 offer 直接丢弃
       }
+      if (conn) {
+        try { conn.pc.close(); } catch { /* 忽略 */ }
+      }
+      conn = this.createPC(fromInstance, false);
       try {
         conn.pc.setRemoteDescription(signal.sdp, 'Offer');
-        conn.pc.setLocalDescription('Answer');
         conn.state = 'connecting';
       } catch (e: any) {
         console.warn(`[P2P] 处理 offer 失败 ${fromInstance}:`, e?.message || e);
+        conn.state = 'failed';
+        try { conn.pc.close(); } catch { /* 忽略 */ }
       }
       return;
     }
     if (!conn) return;
     if (signal.kind === 'answer') {
+      // answer 只对发起方的 pc 有意义。用 remoteDescription 是否存在 + conn.state 去重，
+      // 不用 signalingState（该库返回值不可靠）。
+      if (conn.state !== 'connecting' && conn.state !== 'connected') return;
+      if (conn.role !== 'offerer') return; // 应答方收到 answer 属于异常信令，忽略
+      if (conn.gotAnswer) return;
+      conn.gotAnswer = true;
       try {
         conn.pc.setRemoteDescription(signal.sdp, 'Answer');
         conn.state = 'connecting';

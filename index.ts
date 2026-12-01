@@ -3757,7 +3757,6 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     }
     switch (rpcPath) {
       case '/api/lan/peer/friend-request':
-        if (process.env.MESH_DEBUG_HB === '1') console.log('[LAN-RPC][debug] friend-request body=', JSON.stringify(body).slice(0, 400));
         return lanSocial.handleIncomingFriendRequest(body);
       case '/api/lan/peer/friend-accept': return lanSocial.handleFriendAccept(body);
       case '/api/lan/peer/group-invite': return lanSocial.handleGroupInvite(body);
