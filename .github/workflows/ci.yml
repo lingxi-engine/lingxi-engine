@@ -149,6 +149,9 @@ jobs:
           # BEFORE the friends-chats router mount, so Express first-match served the
           # stale inline copies in production while tests hit the router. 5003 -> 4734;
           # cap lowered 5003 -> 4734 per the ratchet-down rule.
+          # 2026-12-01: workflows/ratings 的 sql.js 遗留 prepare/bind/step 改写为
+          # better-sqlite3 run()（等量替换，净 -4 行）。4733 -> 4729，cap 同步
+          # 4734 -> 4729 per the ratchet-down rule.
           set -euo pipefail
           FAIL=0
           check() {
@@ -162,7 +165,7 @@ jobs:
               fi
             fi
           }
-          check index.ts 4734
+          check index.ts 4729
           check web/js/app.js 5906
           check src/storage/db.ts 2300
           [ "$FAIL" = "0" ] && echo "line ratchet: all monoliths within caps"

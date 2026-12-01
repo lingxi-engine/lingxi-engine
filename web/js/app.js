@@ -4280,7 +4280,7 @@ function renderWF() {
   container.innerHTML = wfNodes.map(n => 
     '<div class="wf-node'+(n.id===wfSelectedNode?' wf-selected':'')+'" data-node-id="'+n.id+'" style="left:'+n.x+'px;top:'+n.y+'px">' +
     '<div class="wf-header">'+(n.type==='start'?'🟢':'🤖')+' '+esc(n.label)+'</div>' +
-    '<div class="wf-body">'+(n.type==='agent'?t('wf.instructionPrefix')+(n.config.prompt||'').slice(0,30):t('wf.flowStart'))+'</div>' +
+    '<div class="wf-body">'+(n.type==='agent'?t('wf.instructionPrefix')+((n.config&&n.config.prompt)||'').slice(0,30):t('wf.flowStart'))+'</div>' +
     '<button class="wf-delete" onclick="event.stopPropagation();wfDeleteNode(\''+n.id+'\')\">×</button>' +
     (n.type!=='start'?'<div class="wf-connector wf-in" title="'+t('wf.inputTitle')+'" onclick="event.stopPropagation();wfEndConnection(\''+n.id+'\')\"></div>':'') +
     '<div class="wf-connector wf-out" title="'+t('wf.outputTitle')+'" onmousedown="event.stopPropagation();wfStartConnection(\''+n.id+'\',\'out\')"></div>' +
@@ -4348,8 +4348,9 @@ async function wfLoadFromCloud() {
     const detail = await api('/api/workflows/' + d.workflows[idx].id);
     if (detail.ok && detail.workflow) {
       const dd = detail.workflow.data;
-      wfNodes = dd.nodes || [];
-      wfConnections = dd.connections || [];
+      const norm = wfNormalize(dd.nodes, dd.connections);
+      wfNodes = norm.nodes;
+      wfConnections = norm.connections;
       document.getElementById('wfName').value = detail.workflow.name;
       renderWF();
       toast(t('wf.loaded', {name: detail.workflow.name}));
@@ -4367,6 +4368,24 @@ function wfExportJSON() {
   a.click();
   toast(t('wf.exported', {name: name}));
 }
+// 归一化外部导入的工作流数据（云端/JSON 文件可能来自旧版本或手改，节点缺字段会让 renderWF 崩）
+function wfNormalize(nodes, connections) {
+  const ok = t => t === 'start' || t === 'agent', num = (v, d) => Number.isFinite(Number(v)) ? Number(v) : d;
+  const out = [];
+  (Array.isArray(nodes) ? nodes : []).forEach((n, i) => {
+    if (!n || typeof n !== 'object' || Array.isArray(n)) return;
+    const type = ok(n.type) ? n.type : 'agent';
+    out.push({ id: (typeof n.id === 'string' && n.id) || ('node-' + Date.now() + i), type,
+      label: typeof n.label === 'string' ? n.label : (type === 'start' ? 'Start' : 'Agent'),
+      x: num(n.x, 100), y: num(n.y, 100 + i * 100),
+      config: (n.config && typeof n.config === 'object') ? n.config : {} });
+  });
+  const ids = new Set(out.map(n => n.id));
+  // 丢弃指向不存在节点的连线（SVG 里画不出来的幽灵线）与自连线
+  const conns = (Array.isArray(connections) ? connections : []).filter(c => c && typeof c === 'object'
+    && !Array.isArray(c) && ids.has(c.from) && ids.has(c.to) && c.from !== c.to).map(c => ({ from: c.from, to: c.to }));
+  return { nodes: out, connections: conns };
+}
 function wfImportJSON(e) {
   const file = e.target.files[0];
   if (!file) return;
@@ -4374,8 +4393,9 @@ function wfImportJSON(e) {
   reader.onload = () => {
     try {
       const json = JSON.parse(reader.result);
-      if (json.nodes) wfNodes = json.nodes;
-      if (json.connections) wfConnections = json.connections;
+      const norm = wfNormalize(json.nodes, json.connections);
+      wfNodes = norm.nodes;
+      wfConnections = norm.connections;
       document.getElementById('wfName').value = json.name || '';
       renderWF();
       toast(t('wf.imported', {n: json.nodes?.length||0}));

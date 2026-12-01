@@ -1527,9 +1527,8 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
       const { id, name, data } = req.body || {};
       if (!id || !name || !data) return res.status(400).json({ error: 'id/name/data 必填' });
       const now = Date.now();
-      const stmt = getDB().prepare('INSERT OR REPLACE INTO workflows (id, name, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)');
-      stmt.bind([id, name, JSON.stringify(data), now, now]);
-      stmt.step(); stmt.free();
+      getDB().run('INSERT OR REPLACE INTO workflows (id, name, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        [id, name, JSON.stringify(data), now, now]);
       res.json({ ok: true, id });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -1538,15 +1537,15 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
     try {
       const { name, data } = req.body || {};
       const now = Date.now();
-      if (name) {
-        const stmt = getDB().prepare('UPDATE workflows SET name = ?, data = ?, updated_at = ? WHERE id = ?');
-        stmt.bind([name, data ? JSON.stringify(data) : null, now, req.params.id]);
-        stmt.step(); stmt.free();
-      }
-      if (data) {
-        const stmt = getDB().prepare('UPDATE workflows SET data = ?, updated_at = ? WHERE id = ?');
-        stmt.bind([JSON.stringify(data), now, req.params.id]);
-        stmt.step(); stmt.free();
+      if (name || data) {
+        // 按字段合并，避免"只传 name 就把 data 写成 NULL / 只传 data 就丢 name"
+        const sets: string[] = [];
+        const vals: any[] = [];
+        if (name) { sets.push('name = ?'); vals.push(name); }
+        if (data) { sets.push('data = ?'); vals.push(JSON.stringify(data)); }
+        sets.push('updated_at = ?'); vals.push(now);
+        vals.push(req.params.id);
+        getDB().run(`UPDATE workflows SET ${sets.join(', ')} WHERE id = ?`, vals);
       }
       res.json({ ok: true });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
@@ -1554,9 +1553,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
 
   app.delete('/api/workflows/:id', requireAuth, (req, res) => {
     try {
-      const stmt = getDB().prepare('DELETE FROM workflows WHERE id = ?');
-      stmt.bind([req.params.id]);
-      stmt.step(); stmt.free();
+      getDB().run('DELETE FROM workflows WHERE id = ?', [req.params.id]);
       res.json({ ok: true });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -4408,9 +4405,8 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       if (!messageId || !userId || !rating) return res.status(400).json({ error: 'messageId/userId/rating 必填' });
       if (rating < 1 || rating > 5) return res.status(400).json({ error: '评分 1-5' });
       const id = 'rating-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-      const stmt = getDB().prepare('INSERT INTO message_ratings (id, message_id, user_id, rating, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)');
-      stmt.bind([id, messageId, userId, rating, comment || null, Date.now()]);
-      stmt.step(); stmt.free();
+      getDB().run('INSERT INTO message_ratings (id, message_id, user_id, rating, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        [id, messageId, userId, rating, comment || null, Date.now()]);
       res.json({ ok: true, id });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
