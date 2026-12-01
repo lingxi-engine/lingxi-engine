@@ -6,7 +6,7 @@
  */
 
 import { logger } from './logger.js';
-import { getChatMemory, upsertChatMemory, listChatMemoryPairs } from '../storage/db.js';
+import { getChatMemory, upsertChatMemory, listChatMemoryPairs, getRuntimeState, setRuntimeState } from '../storage/db.js';
 
 // ─── 类型 ───
 
@@ -118,12 +118,36 @@ export class Dreamer {
   private dailyCount = 0;
   private dailyDate = '';
 
+  /**
+   * 2026-12-01 FIX-DREAM-BUDGET：预算原先只存进程内存，引擎一重启就归零重算。
+   * 实测一天重启两次 → 跑了 94 次，超出 40 的预算一倍多，白烧钱。
+   * 改为落盘到 runtime_state：{date, count}，重启后接着上次的计数。
+   */
+  private loadDailyBudget(): void {
+    try {
+      const raw = getRuntimeState('dreamer.daily_budget');
+      if (!raw) return;
+      const o = JSON.parse(raw);
+      if (o && typeof o.date === 'string' && typeof o.count === 'number') {
+        this.dailyDate = o.date;
+        this.dailyCount = o.count;
+      }
+    } catch { /* 损坏就当没有，今天重新计一遍 */ }
+  }
+
+  private saveDailyBudget(): void {
+    try {
+      setRuntimeState('dreamer.daily_budget', JSON.stringify({ date: this.dailyDate, count: this.dailyCount }));
+    } catch { /* 落盘失败不影响主流程，最坏情况退回内存计数 */ }
+  }
+
   /** 今天是否还有预算（跨自然日自动重置） */
   private hasDailyBudget(): boolean {
     const today = new Date().toISOString().slice(0, 10);
     if (today !== this.dailyDate) {
       this.dailyDate = today;
       this.dailyCount = 0;
+      this.saveDailyBudget();
     }
     return this.dailyCount < DAILY_DREAM_BUDGET;
   }
@@ -131,6 +155,7 @@ export class Dreamer {
   /** 记一次已发起的 dream（无论成败都计入，因为请求已经发出去了） */
   private consumeDailyBudget(): void {
     this.dailyCount++;
+    this.saveDailyBudget();
   }
 
   /** 判断这次错误是不是「账户级」——余额耗尽/未授权/无权限/限流，退避要更长 */
@@ -158,6 +183,8 @@ export class Dreamer {
       const bu = aiClient?.baseURL || aiClient?.baseUrl || '(unknown)';
       logger.info('Dreamer', `客户端就绪: model=${aiModel} baseURL=${bu}`);
     } catch { /* ignore */ }
+    // 2026-12-01 FIX-DREAM-BUDGET：启动即恢复当日已用预算，避免重启后额度重置
+    this.loadDailyBudget();
   }
 
   /** 记录活动，重置空闲计时 */
@@ -251,8 +278,16 @@ export class Dreamer {
             this.successHold.set(`${p.chat_id}:${p.agent_id}`, Date.now() + DREAM_SUCCESS_HOLD);
           }
         } catch (err: any) {
-          this.consecutiveFailures++;
           const msg = err?.message || String(err);
+          // 2026-12-01 FIX-DREAM-WASTE：模型空转（reasoning 烧光预算、content 为空）
+          // 不是账号问题也不是网络问题，dream() 内已把该对记忆打入长效抑制，
+          // 这里只需跳过，不能计进 consecutiveFailures（否则 5 次空转就把整个
+          // Dreamer 熔断 10 分钟，反而让正常记忆也整理不了）。
+          if (err?.wasteful) {
+            logger.warn('Dreamer', `Dream ${p.chat_id}/${p.agent_id} 空转，已抑制 24 小时: ${msg}`);
+            continue;
+          }
+          this.consecutiveFailures++;
           logger.warn('Dreamer', `Dream ${p.chat_id}/${p.agent_id} 失败: ${msg}`);
           if (this.isAccountLevelError(msg)) {
             // 账户级错误（余额/额度/鉴权）：整个 Dreamer 停 30 分钟，别继续烧
@@ -366,7 +401,19 @@ ${insights.join('\n')}
           `Dreaming 返回空内容（finish_reason=${finish || 'unknown'}，reasoning ${String(reasoning).length} 字，` +
           `tokens: prompt=${usage.prompt_tokens ?? '?'}/completion=${usage.completion_tokens ?? '?'}）`
         );
-        return null;
+        // 2026-12-01 FIX-DREAM-WASTE：模型把整个 4000 token 预算全烧在 reasoning 上、
+        // content 一个字没留（finish_reason=length）。这不是网络抖动，是模型这次就是
+        // 出不来结果 —— 重试只会再烧一次同样的钱。
+        // 老逻辑返回 null 且不更新 lastDream，6 小时后冷却到期又原样重试，无限循环。
+        // 这里记入 lastDream（拉长到 24 小时），并给这对记忆打上成功抑制，
+        // 让它在下一次记忆内容真正变化前彻底不再重试。
+        const wasteKey = `${chatId}:${agentId}`;
+        this.lastDream.set(wasteKey, Date.now());
+        this.successHold.set(wasteKey, Date.now() + DREAM_SUCCESS_HOLD);
+        throw Object.assign(
+          new Error(`模型空转（finish_reason=${finish || 'unknown'}，reasoning ${String(reasoning).length} 字）`),
+          { wasteful: true }
+        );
       }
 
       // 2026-11-11 FIX-DREAM-JSON：老正则是非贪婪的 \{...\:\|\} —— 遇到嵌套对象

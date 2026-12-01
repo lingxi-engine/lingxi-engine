@@ -45,6 +45,7 @@ import {
   generateInstanceSecret,
   type AppInstanceRecord,
 } from '../storage/app-directory.js';
+import { getRuntimeState, setRuntimeState, deleteRuntimeState } from '../storage/db.js';
 
 export interface AppConnectDeps {
   dataDir: string;
@@ -873,15 +874,50 @@ export class AppConnectService {
       used: false,
       user: { id: userId, numericId: 0, email: '', displayName: '' },
     });
+    // 2026-12-01 FIX-RELAY-PERSIST：会话键必须活过进程重启。
+    // 原先只存内存，引擎一重启（部署/崩溃/PM2 拉起）全部失效 —— 手机端 localStorage
+    // 里存着的旧 key 立刻全 401（实测一次重启后十几分钟内几十个 401），
+    // 用户看到的就是「手机登录不上、设备列表空白」。
+    this.persistRelayKey(key, instanceId, userId, exp);
     return { key, exp };
+  }
+
+  /** 把 relay 会话键写入 runtime_state，供重启后恢复 */
+  private persistRelayKey(key: string, instanceId: string, userId: string, exp: number): void {
+    try {
+      setRuntimeState(`relay_key.${key}`, JSON.stringify({ instanceId, userId, exp }));
+    } catch { /* 落盘失败退回纯内存：功能可用，只是重启后失效（保持旧行为） */ }
   }
 
   public verifyRelayKey(key: string, instanceId: string): boolean {
     if (!key || !instanceId) return false;
     const rec = this.tickets.get(String(key));
-    if (!rec) return false;
-    if (rec.exp < Date.now()) return false;
-    return rec.instanceId === instanceId;
+    if (rec) {
+      if (rec.exp < Date.now()) return false;
+      return rec.instanceId === instanceId;
+    }
+    // 2026-12-01 FIX-RELAY-PERSIST：内存里没有 → 回查落盘的键（进程重启后的正常路径）。
+    // 命中则回填内存，后续请求不再查库。
+    try {
+      const raw = getRuntimeState(`relay_key.${key}`);
+      if (!raw) return false;
+      const o = JSON.parse(raw);
+      if (!o || typeof o.exp !== 'number' || o.exp < Date.now()) {
+        deleteRuntimeState(`relay_key.${key}`); // 过期即清，避免状态表无限增长
+        return false;
+      }
+      if (o.instanceId !== instanceId) return false;
+      this.tickets.set(String(key), {
+        ticket: String(key),
+        instanceId,
+        exp: o.exp,
+        used: false,
+        user: { id: String(o.userId || ''), numericId: 0, email: '', displayName: '' },
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Hub 侧：手机 WebSocket → 电脑 WebSocket 的桥接（打字机回复必须走这条） */

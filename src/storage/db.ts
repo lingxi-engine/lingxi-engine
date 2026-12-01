@@ -802,6 +802,16 @@ function _dbInit(db: Database.Database) {
       updated_at INTEGER
     );
 
+    -- 2026-12-01 FIX-RUNTIME-STATE：跨重启保留的少量运行时状态。
+    -- 存在的理由：Dreamer 的每日预算、手机接管的 relay key 原先只存进程内存，
+    -- 引擎一重启（部署/崩溃/PM2 拉起）就全部清零 —— 预算清零导致一天烧两遍钱，
+    -- relay key 清零导致所有手机端接管瞬间 401。这类「必须活过重启」的小状态放这里。
+    CREATE TABLE IF NOT EXISTS runtime_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS chat_read_state (
       user_id TEXT NOT NULL,
       chat_id TEXT NOT NULL,
@@ -1945,6 +1955,55 @@ export function validateInviteCode(code: string): { valid: boolean; reason?: str
 }
 
 /** 创建会话记录 */
+// ── runtime_state：跨重启保留的小状态（Dreamer 预算 / relay key 等）──
+// 用同步接口而非异步，因为调用点（预算检查、relay 校验）都在热路径上，
+// 每次 hot path 都 await 一次 DB 不值得。better-sqlite3 本身就是同步的。
+
+/** 读一个运行时状态值；不存在或失效返回 null */
+export function getRuntimeState(key: string): string | null {
+  if (!_db) return null;
+  try {
+    const row = _db.prepare('SELECT value FROM runtime_state WHERE key = ?').get(key) as any;
+    return row && typeof row.value === 'string' ? row.value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 写一个运行时状态值（覆盖） */
+export function setRuntimeState(key: string, value: string): void {
+  if (!_db) return;
+  try {
+    _db.prepare(
+      `INSERT INTO runtime_state (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).run(key, String(value), Date.now());
+    markDirty();
+  } catch { /* 状态写不进去不能影响主流程 */ }
+}
+
+/** 删一个运行时状态值 */
+export function deleteRuntimeState(key: string): void {
+  if (!_db) return;
+  try {
+    _db.prepare('DELETE FROM runtime_state WHERE key = ?').run(key);
+    markDirty();
+  } catch { /* ignore */ }
+}
+
+/** 清理指定前缀下 updated_at 早于 cutMs 的状态（用于过期 relay key 回收） */
+export function pruneRuntimeState(prefix: string, cutMs: number): number {
+  if (!_db) return 0;
+  try {
+    const r = _db.prepare('DELETE FROM runtime_state WHERE key LIKE ? AND updated_at < ?')
+      .run(`${prefix}%`, cutMs) as any;
+    markDirty();
+    return Number(r?.changes || 0);
+  } catch {
+    return 0;
+  }
+}
+
 export function createUserSession(params: {
   id: string; userId: string; refreshTokenHash: string; deviceInfo?: string; expiresAtMs: number;
 }): void {
