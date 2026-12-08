@@ -6,10 +6,10 @@
  * 可扩展：Anthropic / Google / DeepSeek / vLLM / Ollama-cloud / 自定义
  */
 
+import "fs";
+import "path";
 import OpenAI from "openai";
-import { writeFileSync, readFileSync, existsSync, mkdirSync } from "fs";
-import { join } from "path";
-import { dataDir, dataPath } from '../core/paths.js';
+import { dataPath } from '../core/paths.js';
 
 const PROVIDERS_STORE_PATH = dataPath('providers.json');
 
@@ -83,7 +83,7 @@ export class ProviderRegistry {
           this.modelIndex.set(model, list);
         }
       }
-      for (const [model, list] of this.modelIndex) {
+      for (const [, list] of this.modelIndex) {
         list.sort((a, b) => {
           if (a.isLocal !== b.isLocal) return a.isLocal ? 1 : -1; // 非本地优先
           return 0; // 同优先级保持注册顺序（比较器必须对称，否则顺序会被打乱）
@@ -122,7 +122,7 @@ export class ProviderRegistry {
 
   /** 保存所有 Provider 到磁盘（异步，不阻塞） */
   private persist(): void {
-    (async () => {
+    void (async () => {
       try {
         const { writeFile, mkdir } = await import('fs/promises');
         const { dataDir } = await import('../core/paths.js');

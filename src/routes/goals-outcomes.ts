@@ -287,7 +287,7 @@ export function createGoalOutcomeRoutes(ctx: ServerContext): Router {
       if (!goal) return res.status(404).json({ error: '目标不存在' });
       const { chatId, extra } = req.body || {};
       if (!chatId) return res.status(400).json({ error: '需要 chatId' });
-      const msgId = 'goal-ask-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      const msgId = `goal-ask-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       let content = `请针对目标任务「${goal.title}」进行结构化分析。请严格使用半角冒号（Q:、A:、B:），不要使用全角冒号，不要加Markdown加粗，不要输出除问题列表外的任何其他内容。
 
 要求输出格式（严格遵循）：
@@ -308,7 +308,7 @@ B: 选项B描述
       ctx.db.addMessage({ id: msgId, chatId, senderType: 'user', senderId: 'goal-tracker', content, type: 'text', timestamp: Date.now() });
       ctx.broadcast({ type: 'message.new', chatId, from: 'goal-tracker', senderId: 'goal-tracker', senderType: 'user', content, timestamp: Date.now() });
       // 触发 AI 审查目标
-      try { processUserMessage(chatId, 'goal-tracker', content, undefined, ctx.router, ctx.broadcast); } catch (_) {}
+      try { processUserMessage(chatId, 'goal-tracker', content, undefined, ctx.router, ctx.broadcast); } catch {}
       res.json({ ok: true });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -324,11 +324,11 @@ B: 选项B描述
       if (!selections || !selections.length) return res.status(400).json({ error: '需要 selections' });
       const selectedText = selections.join("；");
       if (action === 'create') {
-        const newTitle = goal.title + "（" + selectedText.slice(0, 30) + "）";
+        const newTitle = `${goal.title}（${selectedText.slice(0, 30)}）`;
         const newGoal = GoalTracker.create(goal.projectId, newTitle, selectedText);
         res.json({ ok: true, goal: newGoal, action: 'create' });
       } else if (action === 'criteria') {
-        const updated = (goal.acceptanceCriteria ? goal.acceptanceCriteria + '\n' : '') + selectedText;
+        const updated = (goal.acceptanceCriteria ? `${goal.acceptanceCriteria}\n` : '') + selectedText;
         GoalTracker.update(goal.id, { acceptanceCriteria: updated });
         res.json({ ok: true, goal: GoalTracker.get(goal.id), action: 'criteria' });
       } else {
@@ -351,7 +351,7 @@ B: 选项B描述
           .replace(/## 项目目标进度.*\n/, '')
           .trim()
           .split('\n')
-          .map(line => line.replace(/^\s*[✅❌⏳🔄]\s*/, '').trim())
+          .map(line => line.replace(/^\s*[✅❌⏳🔄]\s*/u, '').trim())
           .filter(Boolean)
           .join('；') || `项目 ${projectId} 的目标全部完成`;
         // 异步创建评分卡，失败不抛到调用方

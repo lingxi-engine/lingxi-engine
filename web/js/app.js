@@ -113,9 +113,16 @@ function switchMarketTab(tab) {
   loadMarket();
 }
 
-function showPublishForm() { document.getElementById('publishForm').style.display = 'block'; }
+function showPublishForm() {
+  if (!featOn('market')) return; // v2.4.3: 市场关闭时别开发布表单
+  document.getElementById('publishForm').style.display = 'block';
+}
+
+function featOn(key) { try { return !!(typeof FEATURES !== 'undefined' && FEATURES && FEATURES[key] === true); } catch (e) { return false; } }
 
 async function loadMarket() {
+  // v2.4.3: 市场总开关关闭、或 /api/features 还没返回时直接跳过，避免打已退役的 /api/market/*（后端 hard 404）
+  if (!featOn('market')) return;
   const search = document.getElementById('marketSearch')?.value?.toLowerCase() || '';
   const cat = document.getElementById('marketCategory')?.value || '';
   const sort = document.getElementById('marketSort')?.value || 'hot';
@@ -182,6 +189,7 @@ function hireFromDetail() {
 }
 
 async function publishAgent() {
+  if (!featOn('market')) return toast(t('market.disabled')); // v2.4.3
   if (!clientId) return toast(t('toast.connectFirst'));
   const title = document.getElementById('pubTitle').value.trim();
   const desc = document.getElementById('pubDesc').value.trim();
@@ -200,6 +208,7 @@ async function publishAgent() {
 }
 
 async function hireAgent(listingId) {
+  if (!featOn('market')) return toast(t('market.disabled')); // v2.4.3
   if (!clientId) return toast(t('toast.connectFirst'));
   if (!confirm(t('market.confirmHire'))) return;
   try {
@@ -343,7 +352,15 @@ function markdownToHtml(text) {
   });
 
   // 3) 转换行内代码 `code`（同样抽成占位符）
-  html = html.replace(/`([^`\n]+)`/g, function(m, code) { return keep('<code>' + code + '</code>'); });
+  // v2.1.x: 反引号里的工作区文件路径（如 `docs/报告.md`、`src/index.ts`）→ 可点击链接，点击弹出预览
+  html = html.replace(/`([^`\n]+)`/g, function(m, code) {
+    const raw = code.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&amp;/g,'&');
+    if (isWorkspaceFilePath(raw)) {
+      const attr = code.replace(/"/g,'&quot;');
+      return keep('<a href="#" class="ws-file-link" data-path="' + attr + '" onclick="return openWorkspaceFile(this)" title="点击打开文件">📄 ' + code + '</a>');
+    }
+    return keep('<code>' + code + '</code>');
+  });
 
   // 4) 转换 Markdown 表格
   html = parseMarkdownTable(html);
@@ -359,6 +376,65 @@ function markdownToHtml(text) {
   return html;
 }
 
+// ── 工作区文件链接（v2.1.x）──
+// 判断反引号里的内容是否像一个工作区文件路径：有目录分隔符 + 合法扩展名，不含空白/控制字符
+function isWorkspaceFilePath(p) {
+  if (!p || typeof p !== 'string') return false;
+  if (p.length < 4 || p.length > 260) return false;
+  if (/[\s\u0000-\u001f<>|*?]/.test(p)) return false;
+  // 必须有扩展名（1~8 位字母数字）
+  if (!/\.[A-Za-z0-9]{1,8}$/.test(p)) return false;
+  // 必须含至少一个目录分隔符，且每一段非空（排除 v2.0.36 / 3.14 之类的纯数字点号串）
+  // 剥离 Windows 盘符前缀（C:\ 或 C:/）后再做段检查；根目录单文件（无分隔符）不算链接
+  const q = p.replace(/^[A-Za-z]:[\\/]/, '');
+  if (!/[\\/]/.test(q)) return false;
+  const segs = q.split(/[\\/]/).filter(Boolean);
+  if (segs.length < 2) return false;
+  for (const seg of segs) {
+    if (!/^[\w\u4e00-\u9fa5.\- ()\[\]（）【】]+$/.test(seg)) return false;
+  }
+  return true;
+}
+
+// 点击文件链接：优先走后端 /api/workspace/file 预览；后端未就绪（404）则退化为复制路径
+async function openWorkspaceFile(el) {
+  const p = el && el.getAttribute ? el.getAttribute('data-path') : '';
+  if (!p) return false;
+  try {
+    const r = await fetch('/api/workspace/file?path=' + encodeURIComponent(p), { credentials: 'same-origin' });
+    if (r.ok) {
+      const d = await r.json();
+      if (d && d.ok) { showFilePreview(p, d.content || '', d.truncated); return false; }
+      toast('打开失败：' + (d && d.error ? d.error : '未知错误'));
+      return false;
+    }
+  } catch (e) { /* fallthrough */ }
+  try { await navigator.clipboard.writeText(p); } catch (e) {}
+  toast('已复制路径 ' + p + '（后端重启后可一键预览）');
+  return false;
+}
+
+// 简易文件预览弹层（纯前端，不依赖后端模板）
+function showFilePreview(path, content, truncated) {
+  let wrap = document.getElementById('wsFilePreview');
+  if (!wrap) {
+    wrap = document.createElement('div');
+    wrap.id = 'wsFilePreview';
+    wrap.className = 'ws-file-preview';
+    wrap.addEventListener('click', function(e) { if (e.target === wrap) wrap.style.display = 'none'; });
+    document.body.appendChild(wrap);
+  }
+  const name = path.split(/[\\/]/).pop();
+  wrap.innerHTML = '<div class="ws-file-box">' +
+    '<div class="ws-file-head"><span class="ws-file-title">📄 ' + esc(name) + '</span>' +
+    '<span class="ws-file-path">' + esc(path) + '</span>' +
+    '<button class="ws-file-copy" onclick="navigator.clipboard.writeText(this.getAttribute(\'data-p\'));toast(\'已复制路径\')" data-p="' + esc(path).replace(/"/g, '&quot;') + '">复制路径</button>' +
+    '<button class="ws-file-close" onclick="this.parentNode.parentNode.style.display=\'none\'">✕</button></div>' +
+    '<pre class="ws-file-body">' + esc(content) + '</pre>' +
+    (truncated ? '<div class="ws-file-foot">文件较大，仅显示前部分内容</div>' : '') +
+    '</div>';
+  wrap.style.display = 'flex';
+}
 // 块级渲染：逐行判定，列表/引用需要聚合连续行
 function mdRenderBlocks(html) {
   const lines = String(html).split('\n');
@@ -564,10 +640,42 @@ function getOrCreateUserId() {
   } catch(e) { return 'u-' + Date.now().toString(36); }
 }
 
-function connect() {
+// 2026-12-09 P2-11: 用 Bearer token 换一次性 WS 票据（30s、单次消费），
+// 这样 JWT 不会再出现在 WebSocket URL 里（网关 access log / 浏览器历史 / 崩溃上报都拿不到）。
+// 失败（超时 / 旧服务端没有该接口）时返回 null，由 connect() 回退到 ?token= 兼容路径。
+function fetchWsTicket() {
+  return new Promise(function (resolve) {
+    var settled = false;
+    var finish = function (tk) { if (!settled) { settled = true; resolve(tk); } };
+    try {
+      var ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+      var timer = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (e) {} finish(null); }, 5000);
+      fetch('/api/ws-ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + authToken },
+        signal: ctl ? ctl.signal : undefined
+      }).then(function (r) {
+        clearTimeout(timer);
+        return r && r.ok ? r.json() : null;
+      }).then(function (d) {
+        finish(d && d.ok && d.ticket ? d.ticket : null);
+      }).catch(function () {
+        clearTimeout(timer);
+        finish(null);
+      });
+    } catch (e) { finish(null); }
+  });
+}
+
+// 连接序号：换票是异步的，期间若又触发 connect()（重连定时器 / 登录成功），
+// 旧的那次必须放弃，否则会出现两条并存连接互相顶掉的抖动。
+var _connectSeq = 0;
+
+async function connect() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   const id = getOrCreateUserId();
   connectIntended = true;
+  const _mySeq = ++_connectSeq;
   try {
     if (ws) {
       // 。先剥离旧连接的全部事件句柄再关闭——否则旧 socket 。onclose 会再次触。
@@ -576,7 +684,13 @@ function connect() {
     }
     clientId = id;
     const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    const url = wsProto + location.host + '/ws?id=' + encodeURIComponent(id) + (authToken ? '&token=' + encodeURIComponent(authToken) : '');
+    let authSuffix = '';
+    if (authToken) {
+      const tk = await fetchWsTicket();
+      if (_mySeq !== _connectSeq) return; // 已有更新的 connect() 接管，本次放弃
+      authSuffix = tk ? '&ticket=' + encodeURIComponent(tk) : '&token=' + encodeURIComponent(authToken);
+    }
+    const url = wsProto + location.host + '/ws?id=' + encodeURIComponent(id) + authSuffix;
     const socket = new WebSocket(url);
         ws = socket;
         // [FEATURE_PLATFORM] 建连同时拉一次功能开关。必须在这里拉：
@@ -804,53 +918,6 @@ function restoreNotifyUI() {
     var tg = document.getElementById('notifyToggle'); if (tg) tg.checked = localStorage.getItem('lingxi-notify') === '1';
     var al = document.getElementById('notifyAlwaysToggle'); if (al) al.checked = localStorage.getItem('lingxi-notify-always') === '1';
   } catch (e) { /* 静默 */ }
-}
-
-function toggleChatSearch() {
-  var bar = document.getElementById('chatSearchBar');
-  var res = document.getElementById('chatSearchResults');
-  if (!bar) return;
-  var showing = bar.style.display !== 'none';
-  bar.style.display = showing ? 'none' : 'flex';
-  if (res) res.style.display = 'none';
-  if (!showing) { var inp = document.getElementById('chatSearchInput'); if (inp) inp.focus(); }
-}
-
-// ════════════════════════════════════════════
-// 消息搜索
-// ════════════════════════════════════════════
-async function searchMessages() {
-  var input = document.getElementById('chatSearchInput');
-  var q = input ? input.value.trim() : '';
-  var box = document.getElementById('chatSearchResults');
-  if (!q) { if (box) box.innerHTML = ''; return; }
-  if (!box) return;
-  box.innerHTML = '<div style="padding:8px;color:#888">' + t('chat.searching') + '</div>';
-  try {
-    var url = '/api/search/messages?q=' + encodeURIComponent(q) + (currentChat ? '&chatId=' + encodeURIComponent(currentChat) : '');
-    var d = await api(url);
-    renderSearchResults(d.results || []);
-  } catch (e) {
-    box.innerHTML = '<div style="padding:8px;color:#ef4444">' + t('err.searchFail') + '</div>';
-  }
-}
-function renderSearchResults(results) {
-  var box = document.getElementById('chatSearchResults');
-  if (!box) return;
-  if (!results.length) { box.innerHTML = '<div style="padding:8px;color:#888">' + t('chat.searchEmpty') + '</div>'; return; }
-  box.innerHTML = '<div style="padding:4px 8px;font-size:11px;color:#888">' + t('chat.searchResults') + ' · ' + results.length + '</div>' +
-    results.map(function (r) {
-      var preview = esc((r.content || '').slice(0, 60));
-      var date = new Date(r.timestamp).toLocaleString();
-      return '<div class="search-hit" onclick="openSearchResult(\'' + esc(r.chat_id) + '\')" style="padding:6px 8px;cursor:pointer;border-bottom:1px solid var(--border);font-size:12px">' +
-        '<div style="opacity:.85">' + preview + '</div>' +
-        '<div style="font-size:10px;color:#888">' + esc(r.chat_id) + ' · ' + date + '</div></div>';
-    }).join('');
-}
-function openSearchResult(chatId) {
-  var box = document.getElementById('chatSearchResults'); if (box) box.innerHTML = '';
-  var input = document.getElementById('chatSearchInput'); if (input) input.value = '';
-  if (typeof switchChat === 'function') switchChat(chatId);
 }
 
 // ════════════════════════════════════════════
@@ -1229,13 +1296,6 @@ function toggleSidebar(force) {
 // 移动端遮罩点击关闭侧栏（index.html #sidebarOverlay 的 onclick 调用）
 function hideSidebar() { toggleSidebar(false); }
 
-// 移动端返回列。
-function mobileBack() {
-  document.querySelector('.content').classList.add('hide-mobile');
-  const mb = document.getElementById('mobileBackBtn'); if (mb) mb.style.display = 'none';
-  toggleSidebar(true);
-}
-
 // 初始化移动端状。
 if (window.innerWidth <= 768) {
   document.querySelector('.content').classList.add('hide-mobile');
@@ -1348,7 +1408,7 @@ function appendMessage(msg) {
     }
   } catch (e) {}
   el.innerHTML = '<div class="msg-avatar ' + esc(avatarClass) + '">' + esc(avatarIcon) + '</div>' +
-    '<div style="max-width:70%">' + (isAgent ? _agentNameLine(senderId) : '') + '<div class="msg-bubble">' + _thinkBlock + bubbleContent + actions + '</div>' +
+    '<div class="msg-col">' + (isAgent ? _agentNameLine(senderId) : '') + '<div class="msg-bubble">' + _thinkBlock + bubbleContent + actions + '</div>' +
     '<div class="msg-meta">' + esc(time) + '</div></div>';
   
   container.appendChild(el);
@@ -1374,7 +1434,7 @@ function appendToolCallRow(msg) {
   try { argsText = JSON.stringify(msg.args || {}, null, 2); } catch (e) { argsText = String(msg.args || ''); }
   el.innerHTML =
     '<div class="msg-avatar ai">\u2699</div>' +
-    '<div style="max-width:70%"><div class="msg-bubble tool-bubble">' +
+    '<div class="msg-col"><div class="msg-bubble tool-bubble">' +
       '<div class="tool-head"><span class="tool-spinner"></span>' +
         '<b class="tool-name">' + esc(msg.toolName || '') + '</b>' +
         (desc ? '<span class="tool-desc">' + esc(desc) + '</span>' : '') +
@@ -1475,7 +1535,7 @@ function buildStreamBubble(s, container) {
   el.className = 'msg-row ' + (isMe ? 'me' : 'ai');
   el.classList.add('streaming');
   el.innerHTML = '<div class="msg-avatar ai">🤖</div>' +
-    '<div style="max-width:70%">' + _agentNameLine(senderId) + '<div class="msg-bubble"><div class="msg-think" style="display:none;font-size:12px;color:#8b949e;font-style:italic;padding-bottom:6px;border-bottom:1px solid #30363d;margin-bottom:6px"></div><div class="msg-content"></div></div>' +
+    '<div class="msg-col">' + _agentNameLine(senderId) + '<div class="msg-bubble"><div class="msg-think" style="display:none;font-size:12px;color:#8b949e;font-style:italic;padding-bottom:6px;border-bottom:1px solid #30363d;margin-bottom:6px"></div><div class="msg-content"></div></div>' +
     '<div class="msg-meta">' + new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) + '</div></div>';
   container.appendChild(el);
   return el;
@@ -1635,7 +1695,7 @@ function appendStreamingMsg(msg) {
   el.classList.add('streaming');
   const displayName = senderId.replace(/^agent-|^user-/, '').charAt(0).toUpperCase() || '?';
   el.innerHTML = '<div class="msg-avatar ai">🤖</div>' +
-    '<div style="max-width:70%">' + _agentNameLine(senderId) + '<div class="msg-bubble"><div class="msg-think" style="display:none;font-size:12px;color:#8b949e;font-style:italic;padding-bottom:6px;border-bottom:1px solid #30363d;margin-bottom:6px"></div><div class="msg-content"><span class="typing-dot" style="animation:blink 1s infinite;color:#4a9eff"></span></div></div>' +
+    '<div class="msg-col">' + _agentNameLine(senderId) + '<div class="msg-bubble"><div class="msg-think" style="display:none;font-size:12px;color:#8b949e;font-style:italic;padding-bottom:6px;border-bottom:1px solid #30363d;margin-bottom:6px"></div><div class="msg-content"><span class="typing-dot" style="animation:blink 1s infinite;color:#4a9eff"></span></div></div>' +
     '<div class="msg-meta">' + new Date(msg.timestamp || Date.now()).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) + '</div></div>';
   container.appendChild(el);
   container.scrollTop = container.scrollHeight;
@@ -2062,39 +2122,6 @@ document.addEventListener('drop', function(e) {
   for (const file of files) queueAttachment(file);
 });
 
-// ── 通用文件上传发。──
-async function uploadAndSendFile(file) {
-  if (!ws || ws.readyState !== 1) { toast(t('toast.notConnected')); return; }
-  if (file.size > 10 * 1024 * 1024) { toast(t('err.fileTooLarge')); return; }
-  if (!currentChat) { toast(t('chat.selectChatFirst')); return; }
-  const chatId = currentChat;
-  const fd = new FormData();
-  fd.append('file', file);
-  var token = localStorage.getItem('authToken');
-  try {
-    var headers = {};
-    if (token) headers['Authorization'] = 'Bearer ' + token;
-    const res = await fetch('/api/upload', { method: 'POST', headers: headers, body: fd });
-    const data = await res.json();
-    if (data.ok) {
-      const msgType = file.type.startsWith('image/') ? 'image' : 'file';
-      // 检查是否生成中：生成中时排队，避免并发
-      if (isChatGenerating(chatId)) {
-        sendQueue.push({ chatId: chatId, content: data.url, fileType: msgType, originalName: file.name, isFile: true });
-        updateGenUI();
-        toast(t('chat.queuedAuto', { n: queueCountFor(chatId) }));
-      } else {
-        ws.send(JSON.stringify({ type: 'message', chatId: chatId, content: data.url, originalName: file.name, fileType: msgType }));
-        // 乐观渲染：文。图片消息立即显示
-        const _dedupKey = chatId + '|' + data.url + '|' + (clientId || '');
-        _optimisticSent.add(_dedupKey);
-        setTimeout(() => _optimisticSent.delete(_dedupKey), 8000);
-        appendMessage({ chatId, senderId: clientId || 'user', senderType: 'user', content: data.url, fileType: msgType, originalName: file.name, timestamp: Date.now() });
-      }
-    } else { toast(t('err.uploadFail') + ': ' + (data?.error?.message || data?.error || '')); }
-  } catch(err) { toast(t('err.uploadError') + ': ' + (err.message || '')); }
-}
-
 // ── File Upload ──
 // v2.0.35: 点击 📎 选文件后先进预览条（与粘贴/拖拽一致），可补充文字后再发送
 function onFileSelected(input) {
@@ -2102,14 +2129,6 @@ function onFileSelected(input) {
   if (!file) return;
   queueAttachment(file);
   input.value = ''; // 重置以便再次选择同一文件
-}
-function previewFile() {
-  const input = document.getElementById('fileInput');
-  const file = input.files[0];
-  if (!file) return;
-  currentFile = file;
-  document.getElementById('filePreviewName').textContent = file.name + ' (' + (file.size/1024).toFixed(1) + 'KB)';
-  document.getElementById('filePreview').style.display = 'block';
 }
 function clearFile() {
   currentFile = null;
@@ -2504,44 +2523,6 @@ async function withdrawRequest(rid) {
   } catch(e) { toast(t('err.operationFail')); }
 }
 
-// ── 个人中心搜索用户（走云平台） ──
-async function searchUser() {
-  const q = (document.getElementById('userSearchInput') || {}).value || '';
-  const box = document.getElementById('userSearchResults');
-  if (!box) return;
-  if (!q || !q.trim()) { box.innerHTML = ''; return; }
-  box.innerHTML = '<div style="color:var(--text3);font-size:12px;padding:8px">'+t('chat.searching')+'</div>';
-  try {
-    let results = [];
-    if (authToken) {
-      const d = await platformApi('/api/lan/search?q=' + encodeURIComponent(q.trim()), 'GET');
-      // v2.0.9: token 失效时清除旧 token 并回退本地免登录搜。
-      const d2 = (!d || d.ok === false) ? await (api('/api/lan/search?q=' + encodeURIComponent(q.trim()), 'GET')) : d;
-      results = (d2.results || []).map(u => ({ numericId: u.numericId, displayName: u.displayName }));
-    } else {
-      const d = await api('/api/lan/search?q=' + encodeURIComponent(q.trim()), 'GET');
-      results = (d.results || []).map(u => ({ numericId: u.numericId, displayName: u.displayName }));
-    }
-    // 去重
-    const seen = new Set();
-    results = results.filter(u => { const k = String(u.numericId); if (seen.has(k)) return false; seen.add(k); return true; });
-    if (!results.length) { box.innerHTML = '<div style="color:var(--text3);font-size:12px;padding:8px">'+t('friends.userNotFound')+'</div>'; return; }
-    box.innerHTML = results.map(u => {
-      const isFriend = myFriends.some(f => String(f.friendId) === String(u.numericId));
-      const isPending = outgoingRequests.some(r => String(r.toUserId) === String(u.numericId) && r.status === 'pending');
-      const isMe = String(u.numericId) === String(lanMeId);
-      let action;
-      if (isMe) action = '<span style="color:var(--text3);font-size:11px">'+t('friends.meShort')+'</span>';
-      else if (isFriend) action = '<span style="color:#4ade80;font-size:11px">'+t('friends.isFriend')+'</span>';
-      else if (isPending) action = '<span style="color:#f59e0b;font-size:11px">'+t('friends.requestedStatus')+'</span>';
-      else action = '<button class="btn-sm btn-accept" onclick="askAddFriend(\''+u.numericId+'\')">'+t('social.addFriend')+'</button>';
-      const initial = (u.displayName||'?')[0].toUpperCase();
-      const avatar = '<div style="width:36px;height:36px;border-radius:50%;background:var(--bg3);display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0">'+esc(initial)+'</div>';
-      return '<div style="display:flex;align-items:center;gap:10px;padding:8px;border-bottom:1px solid var(--border)">'+avatar+'<div style="flex:1"><div style="font-size:13px;color:var(--text)">'+esc(u.displayName)+'</div><div style="font-size:11px;color:var(--text3)">ID: '+u.numericId+'</div></div>'+action+'</div>';
-    }).join('');
-  } catch(e) { box.innerHTML = '<div style="color:#ef4444;font-size:12px;padding:8px">'+t('err.searchFail')+'</div>'; }
-}
-
 // ── Create Group ──
 function showCreateGroup() {
   // 弹窗让用户输入群聊名称，建群后自动弹出多选勾选面板（不再手输序号。
@@ -2788,8 +2769,6 @@ async function renameAgent(btn) {
   } catch(e) { toast('改名失败'); }
 }
 
-// ── Agent Management ──
-function showAgentMgmt(){document.getElementById('agentMgmtOverlay').classList.add('open');document.getElementById('agentMgmtPanel').classList.add('open');loadAgentMgmt();}
 function hideAgentMgmt(){document.getElementById('agentMgmtOverlay').classList.remove('open');document.getElementById('agentMgmtPanel').classList.remove('open');}
 async function loadAgentMgmt(){const c=document.getElementById('agentMgmtList');c.innerHTML='<div style="padding:10px;color:var(--text3)">'+t('common.loading')+'</div>';try{const d=await api('/api/agents');const agents=d.agents||[];var nameCount={};for(var a of agents){nameCount[a.displayName]=(nameCount[a.displayName]||0)+1;}var dupNames=Object.keys(nameCount).filter(function(n){return nameCount[n]>1;});var html='<div style="font-size:11px;color:var(--text3);margin-bottom:6px">'+t('agentMgmt.total',{n:agents.length});if(dupNames.length)html+=' | <span style="color:var(--red)">'+t('agentMgmt.dups',{n:dupNames.length})+'</span>';html+='</div>';html+=agents.map(function(a){var isDup=nameCount[a.displayName]>1;var badge=isDup?' <span style="color:var(--red);font-size:10px">['+t('agentMgmt.dupTag')+']</span>':'';return '<div style="padding:8px 10px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center"><div style="flex:1;min-width:0"><div style="font-size:12px">'+esc(a.displayName)+badge+'</div><div style="font-size:10px;color:var(--text3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(a.id)+' | '+esc(a.model||'default')+'</div></div><button class="btn-sm" style="color:var(--red);border-color:var(--red);font-size:10px;padding:2px 8px;flex-shrink:0;margin-left:6px" onclick="deleteAgentMgmt(\''+esc(a.id)+'\',\''+esc(a.displayName)+'\')">'+t('common.delete')+'</button></div>';}).join('');c.innerHTML=html;}catch(e){c.innerHTML='<div style="padding:10px;color:var(--red)">'+t('err.loadFail')+'</div>';}}
 async function deleteAgentMgmt(agentId,displayName){if(!confirm(t('agentMgmt.confirmDelete',{name:displayName})))return;try{await api('/api/agents/'+encodeURIComponent(agentId),'DELETE');toast(t('toast.deleted'));loadAgentMgmt();}catch(e){toast(t('err.deleteFail'));}}
@@ -3341,24 +3320,6 @@ async function connectOllama() {
   } catch(e) { sEl.textContent='⚠' + e.message; sEl.style.color='#ef4444'; }
 }
 
-async function pullOllamaCloud(modelId) {
-  var sEl = document.getElementById('ollamaStatus') || document.getElementById('localStatus');
-  if (!sEl) sEl = document.getElementById('ollamaStatus');
-  if (sEl) { sEl.textContent=t('settings.addingModel', { id: modelId }); sEl.style.color='#faad14'; }
-  try {
-    await fetch('http://localhost:11434/api/pull', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({name: modelId, stream: false}), signal: AbortSignal.timeout(30000),
-    });
-    await api('/api/providers','POST',{id:'ollama-cloud',type:'ollama',name:'Ollama Cloud',apiKey:'ollama',baseUrl:'http://localhost:11434/v1',models:[modelId],isLocal:false});
-    await api('/api/providers/default','PUT',{model:modelId});
-    document.getElementById('headerModelSelect').value = modelId;
-    if (sEl) { sEl.textContent=t('settings.modelReady', { id: modelId }); sEl.style.color='#4ade80'; }
-    toast(t('settings.modelAdded', { id: modelId }));
-    loadModels();
-  } catch(e) { if (sEl) { sEl.textContent='⚠' + e.message; sEl.style.color='#ef4444'; } toast('⚠' + e.message); }
-}
-
 
 // ── v1.3 补全：审。提示。视觉/TTS ──
 
@@ -3400,45 +3361,6 @@ async function loadPromptAgentSelect() {
       agents.map(a => '<option value="'+esc(a.id)+'">'+esc(a.displayName || a.id)+'</option>').join('');
   } catch(e) {}
 }
-async function loadAgentPrompt() {
-  const agentId = document.getElementById('promptAgentSelect').value;
-  if (!agentId) return;
-  try {
-    const d = await api('/api/agents/' + agentId + '/memory');
-    document.getElementById('promptEditArea').value = d.personality || d.memory_summary || '';
-  } catch(e) { toast('⚠' + t('err.loadFail')); }
-}
-async function saveAgentPrompt() {
-  const agentId = document.getElementById('promptAgentSelect').value;
-  const prompt = document.getElementById('promptEditArea').value;
-  if (!agentId) { toast(t('admin.selectAgentFirst')); return; }
-  try {
-    await api('/api/agents/' + agentId + '/memory', 'PUT', { personality: prompt });
-    toast(t('admin.promptSaved'));
-  } catch(e) { toast('⚠' + t('err.saveFail') + ': ' + e.message); }
-}
-
-async function uploadVision(event) {
-  const file = event.target.files[0];
-  if (!file) return;
-  document.getElementById('visionResult').textContent = t('admin.analyzing');
-  try {
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('prompt', t('admin.visionPrompt'));
-    var visToken = localStorage.getItem('authToken');
-    var visHeaders = {};
-    if (visToken) visHeaders['Authorization'] = 'Bearer ' + visToken;
-    const r = await fetch('/api/vision/analyze', { method: 'POST', headers: visHeaders, body: fd });
-    const d = await r.json();
-    if (d.ok && d.result) {
-      document.getElementById('visionResult').textContent = d.result;
-    } else {
-      document.getElementById('visionResult').textContent = '⚠' + _errMsg(d, t('admin.analyzeFail'));
-    }
-  } catch(e) { document.getElementById('visionResult').textContent = '⚠' + e.message; }
-}
-
 async function loadVoiceStatus() {
   try {
     const d = await api('/api/voice/status');
@@ -3766,64 +3688,16 @@ async function loadProfileCard() {
     el = document.getElementById('pcAvatar'); if (el) { if (avatarUrl) { el.style.backgroundImage = 'url(' + esc(avatarUrl) + ')'; el.style.backgroundSize = 'cover'; } el.textContent = avatarUrl ? '' : esc((name[0]||'U').toUpperCase()); }
     el = document.getElementById('pcName'); if (el) el.textContent = name;
     el = document.getElementById('pcId'); if (el) el.textContent = 'ID: ' + esc(String(idShow));
-    el = document.getElementById('pcCredits'); if (el) el.textContent = t('profile.creditsVal', {n: Number(credits).toLocaleString()});
     el = document.getElementById('pdName'); if (el) el.textContent = name;
     el = document.getElementById('pdId'); if (el) el.textContent = esc(String(idShow));
     el = document.getElementById('pdEmail'); if (el) el.textContent = esc(email || t('profile.notSet'));
     // v2.4.0: 钱包余额（USD/CNY）
-    // v2.0.35: 钱包功能已退役（后端 /api/wallet 返回 404）时不再请求，避免控制台刷红
-    if (FEATURES.wallet !== false) try {
-      var wr = await api('/api/wallet?userId=' + encodeURIComponent(userId));
-      if (wr && wr.ok) {
-        var wu = Number(wr.balanceUsd) || 0, wc = Number(wr.balanceCny) || 0;
-        var pw = document.getElementById('pdWallet'); if (pw) pw.textContent = '$' + wu.toFixed(2) + ' / ¥' + wc.toFixed(2);
-        var pw2 = document.getElementById('pcWallet'); if (pw2) pw2.textContent = '$' + wu.toFixed(2) + ' / ¥' + wc.toFixed(2);
-      }
-    } catch(_we) {}
-    el = document.getElementById('pdCredits'); if (el) el.textContent = t('profile.creditsVal', {n: Number(credits).toLocaleString()});
     el = document.getElementById('pdRating'); if (el) el.textContent = rating;
     el = document.getElementById('pdUsage'); if (el) el.textContent = t('profile.usageLine', {tokens: Number(tokens).toLocaleString(), calls: Number(calls).toLocaleString()});
     el = document.getElementById('pdBio'); if (el) el.textContent = bio ? t('profile.bioPrefix') + esc(bio) : t('profile.noBio');
   } catch(e) { console.error('[loadProfileCard]', e); }
 }
 
-
-// ── 钱包：模拟充值（测试模式，未接真实支付）──
-// v2.4.0: 钱包充值（模拟，未接真实支付）
-function openRechargeModal() {
-  var ov = document.getElementById('rechargeOverlay');
-  var m = document.getElementById('rechargeModal');
-  if (ov) ov.style.display = 'block';
-  if (m) m.style.display = 'block';
-}
-function closeRechargeModal() {
-  var ov = document.getElementById('rechargeOverlay');
-  var m = document.getElementById('rechargeModal');
-  if (ov) ov.style.display = 'none';
-  if (m) m.style.display = 'none';
-}
-async function doRechargeModal() {
-  var currency = document.getElementById('rcCurrency') ? document.getElementById('rcCurrency').value : 'usd';
-  var amount = parseFloat(document.getElementById('rcAmount') ? document.getElementById('rcAmount').value : '0');
-  if (!(amount > 0)) { toast('请输入有效金额'); return; }
-  var uid = await getCurrentUserId();
-  if (!uid) { toast('请先登录'); return; }
-  try {
-    var d = await api('/api/wallet/recharge', 'POST', { userId: uid, currency: currency, amount: amount });
-    if (d && d.ok) {
-      toast((currency === 'usd' ? '$' : '¥') + amount + ' 充值成功（模拟，未产生真实扣款）');
-      closeRechargeModal();
-      loadProfileCard().catch(function(){});
-    } else {
-      toast('充值失败：' + ((d && d.error) || '未知错误'));
-    }
-  } catch(e) { toast('充值失败：' + e.message); }
-}
-
-async function addWalletCredits() {
-  // v2.4.2 修复：左侧栏快捷充值改走钱包接口（原为积分接口，钱充错口袋）
-  openRechargeModal();
-}
 
 // ── 编辑资料 ──
 async function editProfile() {
@@ -3892,61 +3766,6 @@ async function doUploadAvatar(input) {
       toast('⚠' + t('err.uploadFail') + ': ' + (data?.error || t('err.unknown')));
     }
   } catch(e) { toast('⚠' + t('err.uploadFail') + ': ' + e.message); }
-}
-
-// ── 积分明细 ──
-async function showCreditsDetail() {
-  var token = localStorage.getItem('authToken');
-  if (!token) { toast(t('auth.loginFirst')); return; }
-  var userId = await getCurrentUserId();
-  if (!userId) { toast(t('profile.noUserInfo')); return; }
-  // 获取积分余额
-  var credits = 0, totalEarned = 0, totalSpent = 0;
-  try {
-    var pr = await api('/api/profile?userId=' + encodeURIComponent(userId));
-    if (pr && pr.ok) {
-      credits = pr.credits || 0;
-      totalEarned = pr.totalEarned || 0;
-      totalSpent = pr.totalSpent || 0;
-    }
-  } catch(e) {}
-  // 获取积分历史
-  var history = [];
-  try {
-    var hr = await api('/api/credits/history?userId=' + encodeURIComponent(userId));
-    if (hr && hr.ok && hr.history) history = hr.history;
-  } catch(e) {}
-  // 构建弹窗内容
-  var html = '<div style="margin-bottom:12px">';
-  html += '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:14px">';
-  html += '<div style="text-align:center;background:var(--bg3);border-radius:8px;padding:10px"><div style="font-size:18px;font-weight:700;color:var(--accent)">' + Number(credits).toLocaleString() + '</div><div style="font-size:10px;color:var(--text3)">' + t('profile.creditsNow') + '</div></div>';
-  html += '<div style="text-align:center;background:var(--bg3);border-radius:8px;padding:10px"><div style="font-size:18px;font-weight:700;color:#4ade80">' + Number(totalEarned).toLocaleString() + '</div><div style="font-size:10px;color:var(--text3)">' + t('profile.creditsEarned') + '</div></div>';
-  html += '<div style="text-align:center;background:var(--bg3);border-radius:8px;padding:10px"><div style="font-size:18px;font-weight:700;color:#f59e0b">' + Number(totalSpent).toLocaleString() + '</div><div style="font-size:10px;color:var(--text3)">' + t('profile.creditsSpent') + '</div></div>';
-  html += '</div>';
-  if (history.length > 0) {
-    html += '<div style="font-size:13px;color:var(--text2);margin-bottom:8px">' + t('profile.creditsHistory') + '</div>';
-    html += '<div style="max-height:300px;overflow-y:auto">';
-    for (var i = 0; i < history.length; i++) {
-      var h = history[i];
-      var isEarn = h.amount > 0;
-      var time = h.created_at ? new Date(h.created_at).toLocaleString('zh-CN') : '';
-      html += '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px;border-bottom:1px solid var(--border)">';
-      html += '<div><span style="color:' + (isEarn ? '#4ade80' : '#f59e0b') + ';font-weight:600">' + (isEarn ? '+' : '') + h.amount + '</span> <span style="font-size:11px;color:var(--text3);margin-left:6px">' + esc(h.reason || '') + '</span></div>';
-      html += '<div style="font-size:10px;color:var(--text3)">' + esc(time) + '</div>';
-      html += '</div>';
-    }
-    html += '</div>';
-  } else {
-    html += '<div style="text-align:center;color:var(--text3);padding:20px 0">' + t('profile.noCreditsHistory') + '</div>';
-  }
-  html += '</div>';
-  // 用已有的 profileModal 显示
-  var box = document.getElementById('profileContent');
-  if (box) {
-    document.getElementById('profileOverlay').style.display = 'block';
-    document.getElementById('profileModal').style.display = 'block';
-    box.innerHTML = html;
-  }
 }
 
 // ── 个人中心弹窗 ──
@@ -4046,18 +3865,6 @@ async function loadProfile() {
     box.innerHTML = '<div style="text-align:center;color:var(--red);padding:30px 0">' + t('err.loadFail') + ': ' + esc(e.message) + '</div>';
   }
 }
-async function rateMessage(msgId, rating) {
-  try {
-    const token = localStorage.getItem('authToken');
-    if (!token) { toast(t('auth.loginFirst')); return; }
-    const r = await fetch('/api/auth/me', { headers: { 'Authorization': 'Bearer ' + token } });
-    const d = await r.json();
-    if (!d.ok) return;
-    await api('/api/ratings', 'POST', { messageId: msgId, userId: d.user.id, rating });
-    toast(t('profile.rated', {n: rating}));
-  } catch(e) { toast(t('profile.rateFail')); }
-}
-
 
 // ── 群聊协作模式 ──
 async function loadChatMode(chatId) {
@@ -4405,27 +4212,32 @@ function wfImportJSON(e) {
 }
 
 // ── Theme ──
-const THEMES = ['dark', 'light', 'ocean', 'warm', 'forest'];
-function themeName(k) {
-  var m = { dark: t('misc.themeDark'), light: t('misc.themeLight'), ocean: t('misc.themeOcean'), warm: t('misc.themeWarm'), forest: t('misc.themeForest') };
-  return m[k] || k;
-}
-function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-  const idx = THEMES.indexOf(cur);
-  const next = THEMES[(idx + 1) % THEMES.length];
-  setTheme(next);
-  toast(t('misc.themePrefix') + themeName(next));
+// 页面内 6 套皮肤由 web/index.html / web/chat/index.html 的内联 <style> 用 body.theme-* 实现。
+// style.css 里遗留的 [data-theme="light|ocean|warm|forest"] 是上一代主题的残留（配套的切换入口已删除），
+// 若继续写 data-theme，root 与 body 两套变量会串味；这里统一走 body class 并主动清掉 data-theme。
+const LINGXI_THEMES = ['dark', 'glass', 'light', 'retro', 'minimal', 'pink'];
+function normalizeTheme(t) {
+  return LINGXI_THEMES.indexOf(t) >= 0 ? t : 'dark';
 }
 function setTheme(t) {
-  document.documentElement.setAttribute('data-theme', t);
-  localStorage.setItem('theme', t);
+  const name = normalizeTheme(t);
+  document.documentElement.removeAttribute('data-theme');
+  const body = document.body;
+  if (body) {
+    LINGXI_THEMES.forEach(function (n) { body.classList.remove('theme-' + n); });
+    body.classList.add('theme-' + name);
+  }
+  document.querySelectorAll('.theme-switch button[data-theme]').forEach(function (b) {
+    b.classList.toggle('active', b.getAttribute('data-theme') === name);
+  });
+  try { localStorage.setItem('theme', name); } catch (e) { /* 隐私模式/配额满时忽略 */ }
 }
 function applyTheme(t) {
   setTheme(t);
 }
 checkAuthStatus();
-const savedTheme = localStorage.getItem('theme') || 'dark';
+let savedTheme = 'dark';
+try { savedTheme = normalizeTheme(localStorage.getItem('theme')); } catch (e) { /* ignore */ }
 applyTheme(savedTheme);
 
 // ── Admin Panel ──
@@ -4439,7 +4251,7 @@ function toggleAdmin(force) {
   if (show) refreshAllAdmin();
 }
 async function refreshAllAdmin() {
-  adminHealth(); adminAgents(); adminSessions(); adminSubAgents(); adminCron(); adminMCP(); adminPlugins(); loadApprovals(); loadVoiceStatus(); loadPromptAgentSelect(); loadGoals();
+  adminHealth(); adminAgents(); adminSessions(); adminSubAgents(); adminCron(); adminMCP(); adminPlugins(); loadApprovals(); loadVoiceStatus(); loadPromptAgentSelect();
   refreshStatusBar(); refreshAdminVersion();
 }
 let _statusRetryTimer = null;
@@ -4631,68 +4443,6 @@ async function loadUsage() {
   } catch(e) { document.getElementById('usageStats').innerHTML = '<span style="color:#f44">Error: ' + esc(e.message) + '</span>'; }
 }
 
-async function resetUsage() {
-  if (!confirm(t('admin.confirmResetUsage'))) return;
-  try { await api('/api/usage/reset', 'POST'); loadUsage(); } catch(e) {}
-}
-
-// ── v1.8.4: 目标系统 ──
-const GOAL_EMOJI = { pending: '⏳', in_progress: '🔄', done: '✅', cancelled: '❌' };
-async function loadGoals() {
-  const el = document.getElementById('goalsList');
-  if (!el) return;
-  try {
-    const project = currentChat ? ('project-' + currentChat) : 'default';
-    const d = await api('/api/goals?project=' + encodeURIComponent(project));
-    if (!d.ok) { el.innerHTML = '⚠' + esc(_errMsg(d, t('err.loadFail'))); return; }
-    const goals = d.goals || [];
-    const pg = document.getElementById('goalProgress');
-    if (pg) pg.textContent = d.progress ? (d.progress.done + '/' + d.progress.total) : '-';
-    if (!goals.length) { el.innerHTML = '<span style="color:var(--text3)">' + t('admin.noGoals') + '</span>'; return; }
-    el.innerHTML = goals.map(g => {
-      const acts = [];
-      if (g.status === 'pending') acts.push('<a onclick="setGoalStatus(\'' + g.id + '\',\'in_progress\')" title="' + t('admin.goalStart') + '" style="cursor:pointer;font-size:16px">▶️</a>');
-      if (g.status !== 'done' && g.status !== 'cancelled') acts.push('<a onclick="setGoalStatus(\'' + g.id + '\',\'done\')" title="' + t('admin.goalDone') + '" style="cursor:pointer;font-size:16px">✅</a>');
-      if (g.status === 'done' || g.status === 'cancelled') acts.push('<a onclick="setGoalStatus(\'' + g.id + '\',\'pending\')" title="' + t('admin.goalRestore') + '" style="cursor:pointer;font-size:16px">↩️</a>');
-      acts.push('<a onclick="askAIAboutGoal(\'' + g.id + '\',\'' + esc(g.title).replace(/'/g, "\\'") + '\')" title="' + t('admin.aiAskTitle') + '" style="cursor:pointer;font-size:16px">🤖</a>');
-      acts.push('<a onclick="removeGoal(\'' + g.id + '\')" title="' + t('common.delete') + '" style="cursor:pointer;font-size:16px">🗑</a>');
-      const style = g.status === 'done' ? 'text-decoration:line-through;color:var(--text3)' : (g.status === 'cancelled' ? 'color:var(--text3)' : '');
-      const criteria = g.acceptanceCriteria ? '<div style="font-size:10px;color:var(--text3)">' + esc(g.acceptanceCriteria) + '</div>' : '';
-      return '<div style="padding:4px 0;border-bottom:1px solid var(--border)">' +
-        '<span>' + (GOAL_EMOJI[g.status] || '❓') + ' <span style="' + style + '">' + esc(g.title) + '</span></span> ' +
-        '<span style="float:right">' + acts.join(' ') + '</span>' + criteria + '</div>';
-    }).join('');
-  } catch(e) { el.innerHTML = '⚠' + esc(e.message || t('err.networkError')); }
-}
-async function addGoal() {
-  const inp = document.getElementById('goalInput');
-  const title = inp ? inp.value.trim() : '';
-  if (!title) { toast(t('admin.enterGoal')); return; }
-  try {
-    const project = currentChat ? ('project-' + currentChat) : 'default';
-    const d = await api('/api/goals', 'POST', { title, project: project });
-    if (!d.ok) { toast('⚠' + _errMsg(d, t('err.addFail'))); return; }
-    if (inp) inp.value = '';
-    toast(t('admin.goalAdded'));
-    loadGoals();
-  } catch(e) { toast('⚠' + e.message); }
-}
-async function setGoalStatus(id, status) {
-  try {
-    const d = await api('/api/goals/' + id, 'PATCH', { status });
-    if (!d.ok) { toast('⚠' + _errMsg(d, t('err.operationFail'))); return; }
-    loadGoals();
-  } catch(e) { toast('⚠' + e.message); }
-}
-async function removeGoal(id) {
-  if (!confirm(t('admin.confirmDeleteGoal'))) return;
-  try {
-    const d = await api('/api/goals/' + id, 'DELETE');
-    if (!d.ok) { toast('⚠' + _errMsg(d, t('err.deleteFail'))); return; }
-    toast(t('common.deleted'));
-    loadGoals();
-  } catch(e) { toast('⚠' + e.message); }
-}
 // ── 反向提问：AI 针对目标提澄清问题（含多选表。+ 继续反问。──
 async function askAIAboutGoal(goalId, title) {
   _currentAskGoalId = goalId;
@@ -4710,7 +4460,6 @@ async function askAIAboutGoal(goalId, title) {
 }
 
 // 兼容旧调用名
-var askGoal = askAIAboutGoal;
 
 // ── 目标反向提问 -> 选项表单渲染 ──
 // AI 回复中包。Q:/A:/B:/C: 格式时，自动在消息下方插入多选表。
@@ -4774,7 +4523,6 @@ function applyGoalRefine(btn, action) {
     if (d.ok) {
       toast('⚠' + (action === 'create' ? t('admin.goalCreated') : action === 'criteria' ? t('admin.criteriaAdded') : t('admin.goalRefined')));
       if (typeof loadRightGoals === 'function') loadRightGoals();
-      if (typeof loadGoals === 'function') loadGoals();
     } else toast('⚠' + _errMsg(d, t('err.operationFail')));
   }).catch(function(e) { toast('⚠' + e.message); });
 }
@@ -4810,11 +4558,6 @@ async function adminSubAgents() {
     const d = await api('/api/subagents');
     document.getElementById('adminSubOut').textContent = JSON.stringify(d.tasks || d, null, 2).slice(0, 600);
   } catch(e) { document.getElementById('adminSubOut').textContent = '⚠' + e.message; }
-}
-function spawnSubAgent() {
-  const task = prompt(t('admin.subagentPh'));
-  if (!task || !clientId) { toast(t('toast.connectFirst')); return; }
-  api('/api/subagents/spawn', 'POST', { name: t('admin.manualTask') + Date.now(), task: task, userId: clientId }).then(d => toast(t('admin.taskCreated', {id: d.id}))).catch(e => toast('⚠' + t('err.fail') + ': ' + e.message));
 }
 async function adminCron() {
   try {
@@ -4882,17 +4625,6 @@ async function adminPlugins() {
     document.getElementById('adminPluginsOut').textContent = JSON.stringify(d.plugins || d, null, 2).slice(0, 600);
   } catch(e) { document.getElementById('adminPluginsOut').textContent = '⚠' + e.message; }
 }
-async function reloadPlugins() {
-  try { const d = await api('/api/plugins/reload', 'POST', {}); toast(t('admin.pluginsReloaded')); adminPlugins(); }
-  catch(e) { toast('⚠' + t('err.fail') + ': ' + e.message); }
-}
-
-// ── Skill binding (bonus) ──
-async function bindSkill(agentId, skillName) {
-  try { await api('/api/agents/'+encodeURIComponent(agentId)+'/skills', 'POST', { skill: skillName }); toast(t('admin.skillBound', {skill: skillName})); }
-  catch(e) { toast(t('admin.bindFail')); }
-}
-
 // ── Utility ──
 // ── V5 语音录制 ──
 let mediaRecorder = null, audioChunks = [], recordingStream = null, recordingTimer = null, recordingStart = 0;
@@ -4966,14 +4698,6 @@ async function readInbox(id) {
   try { await api('/api/inbox/' + id + '/read', 'POST'); loadInbox(); } catch(e) {}
 }
 
-// ── V5 通知。──
-function showNotificationBar(text) {
-  const bar = document.getElementById('notificationBar');
-  if (!bar) return;
-  bar.textContent = text;
-  bar.classList.add('show');
-  setTimeout(() => bar.classList.remove('show'), 4000);
-}
 // 修改 handleMessage 增加通知
 const _origHandleMessage = window.handleMessage;
 window.handleMessage = function(msg) {
@@ -5477,7 +5201,7 @@ function lanAppendMessage(msg, container) {
   // v2.1.4: 智能体消息显示「命。+ 模型」徽。
   const senderLine = isAgent ? _agentNameLine(senderId) : '<div class="msg-sender" style="font-size:10px;color:var(--text3);margin-bottom:2px">' + esc(name) + '</div>';
   el.innerHTML = '<div class="msg-avatar ' + (isAgent ? 'ai' : 'human') + '">' + avatar + '</div>' +
-    '<div style="max-width:72%">' + senderLine +
+    '<div class="msg-col">' + senderLine +
     '<div class="msg-bubble">' + _lanThink + bubble + '</div><div class="msg-meta">' + time + '</div></div>';
   container.appendChild(el);
   container.scrollTop = container.scrollHeight;
@@ -5493,7 +5217,7 @@ function lanStreamingStart(msg) {
   el.className = 'msg-row ai';
   const name = (msg.senderName || (msg.from || '').replace(/^agent:/, '')).toString();
   const senderLine = _agentNameLine(msg.senderId || msg.from || '');
-  el.innerHTML = '<div class="msg-avatar ai">🤖</div><div style="max-width:72%">' + senderLine +
+  el.innerHTML = '<div class="msg-avatar ai">🤖</div><div class="msg-col">' + senderLine +
     '<div class="msg-bubble"><div class="msg-think" style="display:none;font-size:12px;color:#8b949e;font-style:italic;padding-bottom:6px;border-bottom:1px solid #30363d;margin-bottom:6px"></div><div class="msg-content"><span class="typing-dot">' + t('chat.thinking') + '</span></div></div></div>';
   container.appendChild(el);
   container.scrollTop = container.scrollHeight;
@@ -5784,13 +5508,13 @@ async function loadRightGoals() {
     const d = await api('/api/goals?project=' + encodeURIComponent(project));
     if (!d.ok) { el.innerHTML = '<span style="color:var(--red)">⚠ ' + esc(_errMsg(d, t('err.loadFail'))) + '</span>'; return; }
     const goals = d.goals || [];
+    // v2.4.4: 「目标进度」原由已下线的 admin 卡片目标列表函数写入，活页面恒为 "-"，改由右侧面板写入
+    const _gp = document.getElementById('goalProgress');
+    if (_gp) _gp.textContent = goals.length ? (goals.filter(g => g.status === 'done').length + '/' + goals.length) : '-';
     if (!goals.length) {
       el.innerHTML = '<span style="color:var(--text3)">' + t('right.noGoals') + '</span>';
       return;
     }
-    const done = goals.filter(g => g.status === 'done').length;
-    const total = goals.length;
-    const pct = total > 0 ? Math.round(done / total * 100) : 0;
     el.innerHTML = goals.map(g => {
       const st = g.status || 'pending';
       const emoji = RIGHT_GOAL_EMOJI[st] || '🔊';

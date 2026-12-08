@@ -49,7 +49,7 @@ export interface PairDeps {
 
 /** 私聊 chatId 口径：与前端 openChatFriend() 完全一致（数字 ID 排序后拼接） */
 export function privateChatIdFor(a: string, b: string): string {
-  return 'chat-platform-' + [String(a), String(b)].sort().join('-');
+  return `chat-platform-${[String(a), String(b)].sort().join('-')}`;
 }
 
 /**
@@ -101,8 +101,8 @@ function safeChatId(deps: PairDeps, aNid: number, bNid: number, preset?: string)
   const chatId = preset || privateChatIdFor(String(aNid), String(bNid));
   if (!deps.createChat || !deps.addParticipant) return chatId;
   try { deps.createChat(chatId, 'private', undefined, undefined); } catch { /* 已存在 */ }
-  try { deps.addParticipant('p-' + chatId + '-1', chatId, String(aNid), undefined, 'member'); } catch { /* ignore */ }
-  try { deps.addParticipant('p-' + chatId + '-2', chatId, String(bNid), undefined, 'member'); } catch { /* ignore */ }
+  try { deps.addParticipant(`p-${chatId}-1`, chatId, String(aNid), undefined, 'member'); } catch { /* ignore */ }
+  try { deps.addParticipant(`p-${chatId}-2`, chatId, String(bNid), undefined, 'member'); } catch { /* ignore */ }
   return chatId;
 }
 
@@ -134,11 +134,11 @@ export function createSameInstanceGroup(
   if (members.length < 1) return null;
   if (!deps.createChat || !deps.addParticipant) return null;
 
-  const chatId = 'team-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const chatId = `team-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   try { deps.createChat(chatId, 'group', undefined, String(name || '群聊').slice(0, 60)); } catch { return null; }
   for (const m of members) {
     const role = Number(m.numeric_id) === ownerNid ? 'owner' : 'member';
-    try { deps.addParticipant('p-' + chatId + '-' + String(m.numeric_id), chatId, String(m.id), undefined, role); } catch { /* ignore */ }
+    try { deps.addParticipant(`p-${chatId}-${String(m.numeric_id)}`, chatId, String(m.id), undefined, role); } catch { /* ignore */ }
   }
   return { ok: true, groupId: chatId, chatId, name: String(name || '群聊'), memberCount: members.length, mode: 'server' };
 }

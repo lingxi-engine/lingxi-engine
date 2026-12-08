@@ -8,6 +8,8 @@
  *  - 仅保留真正高危的破坏性操作强制审批
  */
 
+import { resolve } from 'path';
+import { findDangerousCommand } from './shell-guard.js';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'timeout';
 
 /** 解析环境变量布尔值：1/true/yes/on 视为开启 */
@@ -113,7 +115,7 @@ export class ApprovalManager {
     this.clearTimer(id);
     const resolver = this.resolvers.get(id);
     if (resolver) { this.resolvers.delete(id); resolver(req); }
-    const waitTimer = this.timers.get(id + '-wait'); if (waitTimer) clearTimeout(waitTimer);
+    const waitTimer = this.timers.get(`${id}-wait`); if (waitTimer) clearTimeout(waitTimer);
     console.log(`[Approval] 批准 ${id}`);
     return true;
   }
@@ -133,7 +135,7 @@ export class ApprovalManager {
     this.clearTimer(id);
     const resolver2 = this.resolvers.get(id);
     if (resolver2) { this.resolvers.delete(id); resolver2(req); }
-    const waitTimer2 = this.timers.get(id + '-wait'); if (waitTimer2) clearTimeout(waitTimer2);
+    const waitTimer2 = this.timers.get(`${id}-wait`); if (waitTimer2) clearTimeout(waitTimer2);
     console.log(`[Approval] 拒绝 ${id}: ${reason || ''}`);
     return true;
   }
@@ -153,7 +155,7 @@ export class ApprovalManager {
     this.clearTimer(id);
     const resolver3 = this.resolvers.get(id);
     if (resolver3) { this.resolvers.delete(id); resolver3(req); }
-    const waitTimer3 = this.timers.get(id + '-wait'); if (waitTimer3) clearTimeout(waitTimer3);
+    const waitTimer3 = this.timers.get(`${id}-wait`); if (waitTimer3) clearTimeout(waitTimer3);
     console.log(`[Approval] 超时 ${id}`);
   }
 
@@ -182,7 +184,7 @@ export class ApprovalManager {
         const r = this.pending.get(id) || this.history.find(h => h.id === id);
         resolve(r || { ...req, status: 'timeout' });
       }, this.timeoutMs + 1000);
-      this.timers.set(id + '-wait', timeout);
+      this.timers.set(`${id}-wait`, timeout);
     });
   }
 
@@ -208,19 +210,27 @@ export class ApprovalManager {
    * 仅保留真正高危的操作需审批。
    */
   needsApproval(tool: string, args: Record<string, any>): boolean {
-    // shell_exec 仅在执行破坏性命令时需审批
+    // shell_exec 仅在执行破坏性命令时需审批（2026-12-08：与执行闸共用同一套规则，
+    // 不再各写一份子串黑名单 —— 旧实现只认 'rm -rf' 等 8 个字面量，变形即绕过）
     if (tool === 'shell_exec' && args.command) {
-      const cmd = String(args.command).toLowerCase();
-      const dangerousPatterns = ['rm -rf', 'mkfs', 'shutdown', 'reboot', 'dd if=', 'chmod 777', 'format ', 'del /f'];
-      if (dangerousPatterns.some(p => cmd.includes(p))) return true;
+      if (findDangerousCommand(String(args.command))) return true;
     }
 
-    // 写系统关键目录需审批
+    // 写系统关键目录需审批（2026-12-08 加固：大小写不敏感 + 先 resolve 消掉 `..` 穿越）
+    // 旧实现直接对原始字符串 startsWith：`c:\windows\x.dll`、`..\..\Windows\x` 都能绕过。
     if (tool === 'write_file' && args.path) {
       const sysPaths = process.platform === 'win32'
-        ? ['C:\\Windows', 'C:\\Windows\\System32', 'C:\\Program Files', 'C:\\Program Files (x86)']
+        ? ['c:/windows', 'c:/program files', 'c:/program files (x86)', 'c:/programdata', 'c:/boot']
         : ['/etc', '/usr', '/bin', '/sbin', '/boot', '/sys', '/proc'];
-      if (sysPaths.some(p => String(args.path).startsWith(p))) return true;
+      const raw = String(args.path);
+      let normalized: string;
+      try {
+        normalized = resolve(raw).replace(/\\/g, '/').toLowerCase();
+      } catch {
+        normalized = raw.replace(/\\/g, '/').toLowerCase();
+      }
+      // 用「目录边界」比较，避免 c:/windows.old 被误判成 c:/windows
+      if (sysPaths.some(p => normalized === p || normalized.startsWith(`${p}/`))) return true;
     }
 
     // v2.0: 强制完成模式下，非高危操作直接放行（无人值守不中断）

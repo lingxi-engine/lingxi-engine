@@ -62,8 +62,8 @@ export class OutcomeTracker {
 
       const raw = resp.choices[0]?.message?.content || '';
       // 先尝试从 markdown 代码块提取
-      let jsonStr = raw.match(/```(?:json)?\s*\[([\s\S]*?)\]```/);
-      let jsonMatch = jsonStr ? ['[' + jsonStr[1] + ']'] : null;
+      const jsonStr = raw.match(/```(?:json)?\s*\[([\s\S]*?)\]```/);
+      let jsonMatch = jsonStr ? [`[${jsonStr[1]}]`] : null;
       // 非贪婪匹配
       if (!jsonMatch) jsonMatch = raw.match(/\[([\s\S]*?)\]/);
       const items: OutcomeItem[] = jsonMatch
@@ -132,8 +132,8 @@ ${conversationSummary.slice(0, 2000)}
 
       const raw = resp.choices[0]?.message?.content || '';
       // 先尝试从 markdown 代码块提取
-      let jsonStr = raw.match(/```(?:json)?\s*\{([\s\S]*?)\}```/);
-      let jsonMatch = jsonStr ? ['{' + jsonStr[1] + '}'] : null;
+      const jsonStr = raw.match(/```(?:json)?\s*\{([\s\S]*?)\}```/);
+      let jsonMatch = jsonStr ? [`{${jsonStr[1]}}`] : null;
       // 非贪婪匹配
       if (!jsonMatch) jsonMatch = raw.match(/\{([\s\S]*?)\}/);
       if (!jsonMatch) return card;

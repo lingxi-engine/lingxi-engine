@@ -11,12 +11,12 @@
  * 安全网: tests/baseline/routes-baseline.json 路由快照 + tsc 全量类型检查
  */
 import type { Express, RequestHandler } from 'express';
-import { getDB, deleteFriendshipByPair, getChatMode, setChatMode, CHAT_MODES, makePrivateChatId, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, type DB } from '../storage/db.js';
 import { sendPeerMessage, getInstanceId } from '../core/instance-mesh.js';
-import { canUseAgent, grantDeniedMessage } from './agent-grants.js';
 import { friendRequestRateLimit } from '../core/mesh-security.js';
-import { parseXlanAlias, isXlanAlias, makeCrossEnginePrivateChatId } from '../net/lan-identity.js';
 import { getLanInstanceId } from '../net/lan-discovery.js';
+import { parseXlanAlias, isXlanAlias, makeCrossEnginePrivateChatId } from '../net/lan-identity.js';
+import { getDB, deleteFriendshipByPair, getChatMode, setChatMode, CHAT_MODES, makePrivateChatId, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, type DB } from '../storage/db.js';
+import { canUseAgent, grantDeniedMessage } from './agent-grants.js';
 
 export interface FriendsChatsRouteDeps {
   db: DB;
@@ -123,7 +123,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
           if (toId5 !== jwtUserId5 && toId5 !== jwtNumericId5) {
             return res.status(403).json({ error: '无权处理他人的好友请求' });
           }
-        } catch(_e5) {
+        } catch {
           return res.status(403).json({ error: '无法验证好友请求归属' });
         }
       }
@@ -263,7 +263,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
             const friends = myKey ? ((db as any).listFriends(myKey) as any[]) : [];
             const isFriend = (friends || []).some((f: any) => String(f.friendId || f.friend_id || f.id || '') === reqUid);
             allowed = meInChat && isFriend;
-          } catch (_e) { allowed = false; }
+          } catch { allowed = false; }
           if (!allowed) return res.status(403).json({ error: '无权以他人身份加入群聊' });
         }
       }
@@ -400,7 +400,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
           const stillFriends = (db.listFriends(myKeySf) as any[]).some((f: any) => String(f.friendId) === String(localFriend.id) || String(f.friendId) === String(localFriend.numeric_id));
           if (!stillFriends) return res.status(403).json({ error: '你们已不是好友，无法发送消息' });
         }
-        const msgId = 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+        const msgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         db.addMessage({ id: msgId, chatId, senderType: 'user', senderId: String(fromUserId), content, type: 'text', timestamp: Date.now() });
         broadcast({ type: 'message.new', chatId, from: String(fromUserId), senderId: String(fromUserId), senderType: 'user', content, timestamp: Date.now() });
         return res.json({ ok: true, local: true });
@@ -418,7 +418,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
           try {
             const lr = await hub.sendPrivateMessage(String(fromUserId), resolvedFriendId, content);
             if (lr && lr.ok) return res.json({ ok: true, lan: true, queued: !!lr.queued });
-          } catch (_e) { /* 非 LAN 远程好友或发送失败，回退 Mesh */ }
+          } catch { /* 非 LAN 远程好友或发送失败，回退 Mesh */ }
         }
       }
       // S5：UUID 好友无数字 ID 时尝试从 LAN 身份表回填，避免拿 NaN 查 Mesh
@@ -435,13 +435,13 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       if (!_meshUrl || !_meshTok) return res.status(500).json({ error: 'Mesh 未配置' });
 
       if (!Number.isFinite(friendNumericId)) return res.status(400).json({ error: '无法解析好友的数字 ID，跨实例消息无法路由' });
-      const r = await fetch(_meshUrl.replace(/\/$/, '') + '/api/users/find?numericId=' + friendNumericId, {
-        headers: { 'Authorization': 'Bearer ' + _meshTok },
+      const r = await fetch(`${_meshUrl.replace(/\/$/, '')}/api/users/find?numericId=${friendNumericId}`, {
+        headers: { 'Authorization': `Bearer ${_meshTok}` },
       });
       // S6：防御非 JSON 响应（旧版 Mesh 无 /api/users/find 时返回 404 HTML，r.json() 抛异常→500）
       const ct = String(r.headers.get('content-type') || '');
       if (!r.ok || !ct.includes('application/json')) {
-        return res.status(502).json({ error: 'Mesh 用户查询失败（HTTP ' + r.status + '），请确认平台已支持 /api/users/find' });
+        return res.status(502).json({ error: `Mesh 用户查询失败（HTTP ${r.status}），请确认平台已支持 /api/users/find` });
       }
       const d = await r.json() as any;
       if (!d.found) return res.status(404).json({ error: '好友不在线或未注册到 Mesh' });
@@ -461,7 +461,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       if (!ok) return res.status(500).json({ error: 'Mesh 未连接或目标不在线' });
 
       // 本地也落库
-      const msgId = 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      const msgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       db.addMessage({ id: msgId, chatId, senderType: 'user', senderId: String(fromUserId), content, type: 'text', timestamp: Date.now() });
 
       // 广播给前端（发送方也能实时看到消息）
@@ -618,7 +618,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
     }
       const { mode } = req.body || {};
       if (!setChatMode(req.params.id as string, mode)) {
-        return res.status(400).json({ error: '无效模式，可选: ' + CHAT_MODES.join(', ') });
+        return res.status(400).json({ error: `无效模式，可选: ${CHAT_MODES.join(', ')}` });
       }
       res.json({ ok: true, mode });
     } catch (err: any) { res.status(500).json({ error: err.message }); }

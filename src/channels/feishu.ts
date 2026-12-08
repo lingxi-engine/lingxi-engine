@@ -3,9 +3,9 @@
  * 飞书机器人，支持群聊和私聊
  */
 
-import { MessageRouter } from '../core/router.js';
-import { AgentManager } from '../agents/manager.js';
-import { DB } from '../storage/db.js';
+import type { AgentManager } from '../agents/manager.js';
+import type { MessageRouter } from '../core/router.js';
+import type { DB } from '../storage/db.js';
 
 export interface FeishuConfig {
   appId: string;
@@ -87,7 +87,7 @@ export class FeishuAdapter {
       if (!agent) return { ok: true };
       
       try {
-        const reply = await this.router.generateReply(sessionChatId, agent.agent_id || agent.id, 'feishu-' + event.message?.message_id);
+        const reply = await this.router.generateReply(sessionChatId, agent.agent_id || agent.id, `feishu-${event.message?.message_id}`);
         if (reply && chatId) {
           await this.sendReply(chatId, reply, event.message?.message_id);
         }

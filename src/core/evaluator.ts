@@ -7,11 +7,11 @@
  *
  * 让每一次进化都有可量化的证据，而不是修辞。
  */
-import { logger } from './logger.js';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { getDataDir } from '../storage/db.js';
 import type { CritiqueIssue } from './critic.js';
+import { logger } from './logger.js';
 
 // ─── 类型 ───
 

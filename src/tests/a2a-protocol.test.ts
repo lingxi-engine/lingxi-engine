@@ -1,9 +1,10 @@
 /**
  * A2A 协议单元测试
- * 覆盖：Agent Card 构造、JSON-RPC 解析、任务状态机（不真正调 AI，用假 router）
+ * 覆盖：Agent Card 构造、JSON-RPC 解析、任务状态机（不真正调 AI，用假 router）、
+ *      鉴权中间件 a2aAuth（2026-12-08 新增：上线前补的回归覆盖）
  */
 import { describe, it, expect } from 'vitest';
-import { buildAgentCard, parseJsonRpc } from '../routes/a2a.js';
+import { buildAgentCard, parseJsonRpc, a2aAuth } from '../routes/a2a.js';
 
 describe('A2A buildAgentCard', () => {
   it('生成符合规范的 Agent Card', () => {
@@ -51,5 +52,87 @@ describe('A2A parseJsonRpc', () => {
   it('id 缺省为 null（通知）', () => {
     const r = parseJsonRpc({ jsonrpc: '2.0', method: 'tasks/get', params: {} });
     if (!('error' in r)) expect(r.id).toBeNull();
+  });
+});
+
+/** 极简 res 桩：记录 status / json，不真的写 socket */
+function mkRes() {
+  const res: any = { statusCode: 0, body: null };
+  res.status = (c: number) => { res.statusCode = c; return res; };
+  res.json = (b: any) => { res.body = b; return res; };
+  return res;
+}
+
+function withApiKey(key: string | undefined, fn: () => void) {
+  const prev = process.env.A2A_API_KEY;
+  if (key === undefined) delete process.env.A2A_API_KEY;
+  else process.env.A2A_API_KEY = key;
+  try { fn(); } finally {
+    if (prev === undefined) delete process.env.A2A_API_KEY;
+    else process.env.A2A_API_KEY = prev;
+  }
+}
+
+describe('A2A a2aAuth 鉴权中间件', () => {
+  it('无任何凭证 → 401（不得 500）', () => {
+    withApiKey(undefined, () => {
+      const res = mkRes();
+      let called = false;
+      a2aAuth({ headers: {} } as any, res, () => { called = true; });
+      expect(called).toBe(false);
+      expect(res.statusCode).toBe(401);
+      expect(res.body?.error?.code).toBe(-32001);
+    });
+  });
+
+  it('x-api-key 长度与配置不同 → 401（曾因 timingSafeEqual 抛 RangeError 变成 500）', () => {
+    withApiKey('super-secret-key', () => {
+      const res = mkRes();
+      let called = false;
+      a2aAuth({ headers: { 'x-api-key': 'short' } } as any, res, () => { called = true; });
+      expect(called, '长度不同的 key 绝不能放行').toBe(false);
+      expect(res.statusCode, '长度不同的 key 应返回 401 而非 500').toBe(401);
+    });
+  });
+
+  it('x-api-key 等长但内容不同 → 401', () => {
+    withApiKey('super-secret-key', () => {
+      const res = mkRes();
+      let called = false;
+      a2aAuth({ headers: { 'x-api-key': 'super-secret-XXX' } } as any, res, () => { called = true; });
+      expect(called).toBe(false);
+      expect(res.statusCode).toBe(401);
+    });
+  });
+
+  it('x-api-key 正确 → next() 且标记为 apiKey', () => {
+    withApiKey('super-secret-key', () => {
+      const res = mkRes();
+      const req: any = { headers: { 'x-api-key': 'super-secret-key' } };
+      let called = false;
+      a2aAuth(req, res, () => { called = true; });
+      expect(called).toBe(true);
+      expect(req.a2aCaller?.kind).toBe('apiKey');
+    });
+  });
+
+  it('未配置 A2A_API_KEY 时，任何 x-api-key 都不放行（不存在的密钥不能当通行证）', () => {
+    withApiKey(undefined, () => {
+      const res = mkRes();
+      let called = false;
+      a2aAuth({ headers: { 'x-api-key': 'anything-at-all' } } as any, res, () => { called = true; });
+      expect(called).toBe(false);
+      expect(res.statusCode).toBe(401);
+    });
+  });
+
+  it('无效 Bearer token → 401（verifyAccessToken 抛错也不能变成 500）', () => {
+    withApiKey(undefined, () => {
+      const res = mkRes();
+      let called = false;
+      a2aAuth({ headers: { authorization: 'Bearer not-a-real-jwt' } } as any, res, () => { called = true; });
+      expect(called).toBe(false);
+      expect(res.statusCode).toBe(401);
+    });
   });
 });

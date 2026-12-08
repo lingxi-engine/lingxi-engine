@@ -9,8 +9,8 @@
  */
 
 import { existsSync, mkdirSync, writeFileSync, renameSync, rmSync, readFileSync } from 'fs';
-import { join, resolve } from 'path';
 import { tmpdir } from 'os';
+import { join, resolve } from 'path';
 import {
   DEFAULT_MARKET_URL,
   verifySkillPackage,

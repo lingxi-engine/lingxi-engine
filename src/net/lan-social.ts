@@ -13,32 +13,16 @@
  * 且使用同一个 msgId，前端按 msgId 去重。
  */
 
+import { findMeshUserByNumericId, getInstanceId } from '../core/instance-mesh.js';
 import type { MessageRouter } from '../core/router.js';
-import {
-  createChat, addParticipant, addMessage, getChatMode, setChatMode,
-  getChatById, listMessages, messageExists,
-  sendFriendRequest, respondFriendRequest, getFriendRequests, listFriends,
-  getFriendshipById, getFriendshipByPair,
-  createLanGroup, getLanGroup, listLanGroups, setLanGroupMode,
-  addLanGroupMember, getLanGroupMembers,
-  upsertLanRemoteIdentity, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, listLanRemoteIdentities,
-  getAgentByUserId, getUser, getUserByNumericId,
-  saveLanGroupInvite, getLanGroupInvite, listLanGroupInvites,
-  updateLanGroupInviteStatus, getLanGroupInviteByGroup,
-  getDB,
-  deleteFriendshipByPair,
-  deleteLanGroup,
-  removeLanGroupMember,
-  makePrivateChatId,
-} from '../storage/db.js';
+import { encryptForPeer, decryptFromPeer, getPeerPublicKey, setPeerPublicKey, getIdentityPublicKeyB64, isE2EE } from '../security/e2ee.js';
+import { createChat, addParticipant, addMessage, setChatMode, getChatById, listMessages, messageExists, sendFriendRequest, respondFriendRequest, getFriendRequests, listFriends, getFriendshipById, getFriendshipByPair, createLanGroup, getLanGroup, listLanGroups, setLanGroupMode, addLanGroupMember, getLanGroupMembers, upsertLanRemoteIdentity, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, getAgentByUserId, getUser, getUserByNumericId, saveLanGroupInvite, getLanGroupInvite, listLanGroupInvites, updateLanGroupInviteStatus, getDB, deleteFriendshipByPair, deleteLanGroup, removeLanGroupMember, makePrivateChatId } from '../storage/db.js';
 import {
   getLanPeers, getLanPeer, findPeerByNumericId, getLanInstanceId, registerMeshPeer,
   type LanPeer, type LanUser,
 } from './lan-discovery.js';
-import { sendToPeer } from './lan-transport.js';
-import { findMeshUserByNumericId, getInstanceId } from '../core/instance-mesh.js';
 import { xlanAlias, parseXlanAlias, makeCrossEnginePrivateChatId } from './lan-identity.js';
-import { encryptForPeer, decryptFromPeer, getPeerPublicKey, setPeerPublicKey, getIdentityPublicKeyB64, isE2EE } from '../security/e2ee.js';
+import { sendToPeer } from './lan-transport.js';
 
 /** 社交面板订阅的专用频道（WS chatId） */
 export const LAN_SOCIAL_CHANNEL = '__lan_social__';
@@ -373,12 +357,12 @@ export class LanSocialHub {
           row = stmt.getAsObject();
         }
         stmt.free();
-      } catch (_e) { /* 忽略查询错误 */ }
+      } catch { /* 忽略查询错误 */ }
     }
     if (row) {
       // S7: 占位/历史行转正为命名空间别名，保证后续 friends()/私聊路由命中
       if (row.to_user_id !== fromAlias && row.from_user_id === localTo) {
-        try { getDB().run('UPDATE friendships SET to_user_id = ? WHERE id = ?', [fromAlias, row.id]); } catch (_e) {}
+        try { getDB().run('UPDATE friendships SET to_user_id = ? WHERE id = ?', [fromAlias, row.id]); } catch {}
       }
       respondFriendRequest(row.id, 'accept');
     } else {
@@ -472,7 +456,7 @@ export class LanSocialHub {
     const owner = this.localUsers().find((u) => u.id === ownerUserId) || this.primaryLocalUser();
     if (!owner) throw new Error('本机没有可用用户');
 
-    const groupId = 'lg-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const groupId = `lg-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     createLanGroup(groupId, name, getLanInstanceId(), chatMode);
 
     // 收集成员：创建者 + 各数字 ID 对应的用户
@@ -543,7 +527,7 @@ export class LanSocialHub {
     if (invitedUser) {
       try {
         saveLanGroupInvite({
-          id: 'invite-' + group.id + '-' + invitedUser.id,
+          id: `invite-${group.id}-${invitedUser.id}`,
           groupId: group.id,
           groupName: group.name,
           ownerInstance: group.ownerInstance || '',
@@ -698,7 +682,7 @@ export class LanSocialHub {
   }
 
   private safeAddParticipant(id: string, chatId: string, userId?: string, agentId?: string, role = 'member') {
-    try { addParticipant(id, chatId, userId, agentId, role); } catch (_e) { /* 重复忽略 */ }
+    try { addParticipant(id, chatId, userId, agentId, role); } catch { /* 重复忽略 */ }
   }
 
   /** P1: 邀请好友/用户加入已有群组（本地落库 + 邻居引擎同步，幂等） */
@@ -809,7 +793,7 @@ export class LanSocialHub {
     setChatMode(agentChatId(groupId), mode);
     // 同步给所有成员引擎
     for (const peer of this.groupRemotePeers(groupId)) {
-      try { await sendToPeer(peer, '/api/lan/peer/group-mode', { groupId, mode }); } catch (_e) {}
+      try { await sendToPeer(peer, '/api/lan/peer/group-mode', { groupId, mode }); } catch {}
     }
     return { ok: true, mode };
   }
@@ -830,7 +814,7 @@ export class LanSocialHub {
     if (!group) throw new Error('群组不存在');
     const chatId = humanChatId(groupId);
     const sender = this.localUsers().find((u) => u.id === senderUserId);
-    const msgId = 'lmsg-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const msgId = `lmsg-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const ts = Date.now();
 
     // 本地落库 + 广播
@@ -838,12 +822,12 @@ export class LanSocialHub {
     // FIX-ALL: human message also mirrors into agents chat so AI sees it
     try {
       const aChat = agentChatId(groupId);
-      const mirrorId = msgId + '-mirror';
+      const mirrorId = `${msgId}-mirror`;
       if (!messageExists(mirrorId)) {
         addMessage({ id: mirrorId, chatId: aChat, senderType: 'user', senderId: senderUserId, content, type: 'text', timestamp: ts });
         this.broadcast({ type: 'message.new', chatId: aChat, from: senderUserId, senderId: senderUserId, senderType: 'user', senderName: sender?.displayName, content, msgId: mirrorId, timestamp: ts });
       }
-    } catch (_e) {}
+    } catch {}
     this.broadcast({ type: 'message.new', chatId, from: senderUserId, senderId: senderUserId, senderType: 'user', senderName: sender?.displayName, content, msgId, timestamp: ts });
 
     // 同步到其他成员引擎
@@ -855,7 +839,7 @@ export class LanSocialHub {
           const enc = encryptForPeer(db, peer.instanceId, content);
           if (enc) wireContent = enc;
         }
-      } catch (_e) {}
+      } catch {}
       const payload = { groupId, chatId, box: 'human', fromInstance: getLanInstanceId(), msg: { id: msgId, senderId: senderUserId, senderName: sender?.displayName, content: wireContent, ts } };
       sendToPeer(peer, '/api/lan/peer/group-message', payload).catch((e) => console.error('[LAN] group-message sync failed:', e.message));
     }
@@ -896,7 +880,7 @@ export class LanSocialHub {
 
   /** 收到群消息（对方引擎调用）：落库 + 本地广播（按 msgId 去重） */
   handleGroupMessage(body: any): any {
-    const { groupId, chatId, msg } = body || {};
+    const { chatId, msg } = body || {};
     if (!chatId || !msg) return { error: '缺少消息' };
     // E2EE: 加密消息用发送方实例公钥解密
     try {
@@ -905,7 +889,7 @@ export class LanSocialHub {
         const db = getDB();
         if (db) msg.content = decryptFromPeer(db, fromInst, msg.content);
       }
-    } catch (_e) {}
+    } catch {}
     // 去重：已落库则直接返回，不再重复广播（否则前端会收到重复消息）
     if (msg.id && messageExists(msg.id)) return { ok: true, dedup: true };
     try {
@@ -915,15 +899,15 @@ export class LanSocialHub {
       if (box === 'human' && chatId.endsWith('-human')) {
         const gid = chatId.replace(/^langroup-/, '').replace(/-human$/, '');
         const aChat = agentChatId(gid);
-        const mirrorId = (msg.id || '') + '-mirror';
+        const mirrorId = `${msg.id || ''}-mirror`;
         if (mirrorId && !messageExists(mirrorId)) {
           addMessage({ id: mirrorId, chatId: aChat, senderType: msg.senderType || 'user', senderId: msg.senderId, content: msg.content, type: 'text', timestamp: msg.ts, metadata: msg.reasoning ? { reasoning: msg.reasoning } : undefined });
           this.broadcast({ type: 'message.new', chatId: aChat, from: msg.senderId, senderId: msg.senderId, senderType: msg.senderType || 'user', senderName: msg.senderName, content: msg.content, msgId: mirrorId, timestamp: msg.ts });
         }
       }
-    } catch (_e) {}
+    } catch {}
       addMessage({ id: msg.id, chatId, senderType: msg.senderType || 'user', senderId: msg.senderId, content: msg.content, type: 'text', timestamp: msg.ts, metadata: msg.reasoning ? { reasoning: msg.reasoning } : undefined });
-    } catch (_e) {
+    } catch {
       // 并发写入触发主键冲突时兜底，视为已去重，避免向 peer 返回 500
       return { ok: true, dedup: true };
     }
@@ -944,7 +928,7 @@ export class LanSocialHub {
     const chatId = agentChatId(groupId);
     const mode = (group.chat_mode as string) || 'free';
     const sender = this.localUsers().find((u) => u.id === senderUserId);
-    const topicMsgId = 'lmsg-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const topicMsgId = `lmsg-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const ts = Date.now();
 
     // 话题作为用户消息落库 + 广播 + 同步
@@ -956,7 +940,7 @@ export class LanSocialHub {
     // 异步编排各成员 Agent 回复
     this.orchestrateAgents(groupId, chatId, mode, topicMsgId, topic).catch((e) => {
       console.error('[LAN] 智能体编排失败:', e.message);
-      this.broadcast({ type: 'error', chatId, message: '智能体编排失败: ' + e.message });
+      this.broadcast({ type: 'error', chatId, message: `智能体编排失败: ${e.message}` });
     });
     return { ok: true, msgId: topicMsgId, mode };
   }
@@ -1051,7 +1035,7 @@ export class LanSocialHub {
               await sendToPeer(peer, '/api/lan/peer/group-member-left', {
                 groupId, userId, displayName: localUser?.displayName || userId,
               });
-            } catch (e: any) { /* 静默 */ }
+            } catch { /* 静默 */ }
           }
         }
       }
@@ -1070,7 +1054,7 @@ export class LanSocialHub {
     const ORCH_TIMEOUT = 180_000;  // P1-11: 120秒超时，防止 Promise 永不 resolve 卡死队列
     const run = () => Promise.race([
       this.orchestrateAgentsCore(groupId, chatId, mode, triggerMsgId, topic),
-      new Promise<void>((_, reject) => setTimeout(() => reject(new Error('编排超时(' + ORCH_TIMEOUT/1000 + 's)')), ORCH_TIMEOUT)),
+      new Promise<void>((_, reject) => setTimeout(() => reject(new Error(`编排超时(${ORCH_TIMEOUT/1000}s)`)), ORCH_TIMEOUT)),
     ]);
     const prev = this.orchLocks.get(chatId) ?? Promise.resolve();
     // 前一个无论成败，后续都继续（, run 兜底），失败的编排不会卡死队列
@@ -1194,7 +1178,7 @@ export class LanSocialHub {
    *  而是回读刚落库的消息拿到权威 id，用它做最终广播与跨引擎同步，保证各成员引擎存的是同一个 msgId。 */
   private async runLocalAgent(entry: AgentRosterEntry, chatId: string, triggerMsgId: string, customPrompt?: string): Promise<string> {
     const agentId = entry.agentId!;
-    const bubbleId = 'lmsg-agent-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const bubbleId = `lmsg-agent-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const agentSenderId = `agent:${agentId}`;
     let full = '';
     this.broadcast({ type: 'agent.streaming.start', chatId, from: agentSenderId, senderId: agentSenderId, senderType: 'agent', msgId: bubbleId, replyTo: triggerMsgId, timestamp: Date.now() });
@@ -1243,7 +1227,7 @@ export class LanSocialHub {
         try {
           const md = typeof m.metadata === 'string' ? JSON.parse(m.metadata || '{}') : (m.metadata || {});
           reasoning = md.reasoning || md.reasoning_content || '';
-        } catch (e) {}
+        } catch {}
         return { id: m.id, content: m.content, timestamp: m.timestamp, reasoning };
       }
     }
@@ -1297,7 +1281,7 @@ export class LanSocialHub {
       userId: agent.userId || agent.user_id, displayName: agent.displayName || agent.display_name, agentId: agent.id,
       instanceId: getLanInstanceId(), isLocal: true,
     };
-    const content = await this.runLocalAgent(entry, chatId, triggerMsgId || ('remote-' + Date.now()), customPrompt);
+    const content = await this.runLocalAgent(entry, chatId, triggerMsgId || (`remote-${Date.now()}`), customPrompt);
     return { ok: true, content };
   }
 
@@ -1359,7 +1343,7 @@ export class LanSocialHub {
           const enc = encryptForPeer(db, peer.instanceId, body.msg.content);
           if (enc) wireBody = { ...body, msg: { ...body.msg, content: enc } };
         }
-      } catch (_e) {}
+      } catch {}
       sendToPeer(peer, path, wireBody).catch(() => {
         // 直发失败（可能刚掉线）→ 入队补发
         this.enqueueForPeer(peer.instanceId, path, wireBody);
@@ -1382,7 +1366,7 @@ export class LanSocialHub {
         const enc = encryptForPeer(db, instanceId, body.msg.content);
         if (enc) wireBody = { ...body, msg: { ...body.msg, content: enc }, fromInstance: body.fromInstance || getLanInstanceId() };
       }
-    } catch (_e) {}
+    } catch {}
     q.push({ path, body: wireBody, ts: now });
     // 去重：同一 msg.id 只留最新（避免重复补发同一条群消息）
     const seen = new Set<string>();
@@ -1499,7 +1483,7 @@ export class LanSocialHub {
           makeCrossEnginePrivateChatId(getLanInstanceId(), senderUserId, remoteInstanceId, remoteRawId))
       : this.ensurePrivateChat(senderUserId, friendUserId, remote.agent_id || undefined);
     const sender = this.localUsers().find((u) => u.id === senderUserId);
-    const msgId = 'lmsg-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const msgId = `lmsg-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const ts = Date.now();
 
     addMessage({ id: msgId, chatId, senderType: 'user', senderId: senderUserId, content, type: 'text', timestamp: ts });
@@ -1519,10 +1503,10 @@ export class LanSocialHub {
         const enc = encryptForPeer(db, remoteInstanceId, content);
         if (enc) wireContent = enc;
       }
-    } catch (_e) {}
+    } catch {}
     try {
       await sendToPeer(peer, '/api/lan/peer/private-message', { ...wireBase, msg: { id: msgId, content: wireContent, ts } });
-    } catch (e: any) {
+    } catch {
       this.enqueueForPeer(remoteInstanceId, '/api/lan/peer/private-message', { ...wireBase, msg: { id: msgId, content: wireContent, ts } });
       return { ok: true, msgId, queued: true };
     }
@@ -1545,7 +1529,7 @@ export class LanSocialHub {
         const db = getDB();
         if (db) msg.content = decryptFromPeer(db, String(fromInstance), msg.content);
       }
-    } catch (_e) {}
+    } catch {}
     if (msg.id && messageExists(msg.id)) return { ok: true, dedup: true };
     // S7: 优先用 wire 携带的规范 ID（双方同一四元组计算）；缺失时本地计算
     const localChatId = chatId || makeCrossEnginePrivateChatId(
@@ -1556,7 +1540,7 @@ export class LanSocialHub {
       this.safeAddParticipant(`p-${localChatId}-2`, localChatId, senderAlias, undefined, 'member');
     }
     const senderIdentity = getLanRemoteIdentity(senderAlias) as any;
-    addMessage({ id: String(msg.id || ('rmt-' + Date.now().toString(36))), chatId: localChatId, senderType: 'user', senderId: senderAlias, content: String(msg.content || ''), type: 'text', timestamp: Number(msg.ts) || Date.now() });
+    addMessage({ id: String(msg.id || (`rmt-${Date.now().toString(36)}`)), chatId: localChatId, senderType: 'user', senderId: senderAlias, content: String(msg.content || ''), type: 'text', timestamp: Number(msg.ts) || Date.now() });
     this.broadcast({ type: 'message.new', chatId: localChatId, from: senderAlias, senderId: senderAlias, senderType: 'user', senderName: senderIdentity?.display_name || undefined, content: String(msg.content || ''), msgId: String(msg.id), timestamp: Number(msg.ts) || Date.now() });
     return { ok: true };
   }

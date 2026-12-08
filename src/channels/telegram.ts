@@ -9,8 +9,8 @@
  *   - 支持文字/图片/文件
  */
 
-import type { MessageRouter } from '../core/router.js';
 import type { AgentManager } from '../agents/manager.js';
+import type { MessageRouter } from '../core/router.js';
 
 export interface TelegramConfig {
   botToken: string;
@@ -87,7 +87,7 @@ export class TelegramAdapter {
 
     console.log(`[Telegram] ✅ Bot 已连接: @${me.result.username} (${me.result.first_name})`);
     this.running = true;
-    this.poll();
+    void this.poll();
     return true;
   }
 
@@ -136,7 +136,7 @@ export class TelegramAdapter {
 
     // 继续轮询
     if (this.running) {
-      this.pollingTimer = setTimeout(() => this.poll(), 1000);
+      this.pollingTimer = setTimeout(() => { void this.poll(); }, 1000);
     }
   }
 
@@ -169,7 +169,7 @@ export class TelegramAdapter {
 
     // 映射到灵犀引擎用户
     const userId = this.config.defaultUserId || 'user-shen';
-    const chatId = this.config.defaultChatId || 'chat-tg-' + tgChatId;
+    const chatId = this.config.defaultChatId || `chat-tg-${tgChatId}`;
 
     console.log(`[Telegram] ← ${tgUsername}(${tgUserId}): ${text.slice(0, 80)}`);
 
@@ -194,7 +194,7 @@ export class TelegramAdapter {
       }
     } catch (err: any) {
       console.error('[Telegram] 处理消息失败:', err.message);
-      await this.sendMessage(tgChatId, '❌ 处理失败: ' + err.message.slice(0, 100));
+      await this.sendMessage(tgChatId, `❌ 处理失败: ${err.message.slice(0, 100)}`);
     }
   }
 

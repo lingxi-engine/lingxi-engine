@@ -1,8 +1,8 @@
 import type { Express } from 'express';
 import { Dreamer } from './core/dreamer.js';
 import { EntityExtractor } from './core/entity-extractor.js';
+import './core/logger.js';
 import { OutcomeTracker } from './core/outcome-tracker.js';
-import { logger } from './core/logger.js';
 
 function getAIHubClient(deps: any) {
   const aiHub = deps?.aiHub;

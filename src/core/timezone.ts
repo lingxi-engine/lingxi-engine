@@ -148,7 +148,7 @@ export function zonedTimeToUtc(
   const wallAsUtc = Date.UTC(year, month - 1, day, hour, minute, second);
 
   // 迭代法：先按猜测的 offset 换算，再用实际 offset 校正
-  let guessOffset = getTimezoneOffsetMinutes(new Date(wallAsUtc), tz);
+  const guessOffset = getTimezoneOffsetMinutes(new Date(wallAsUtc), tz);
   let ts = wallAsUtc - guessOffset * 60000;
   // 校正一轮（跨 DST 边界时 offset 可能变化）
   const actualOffset = getTimezoneOffsetMinutes(new Date(ts), tz);

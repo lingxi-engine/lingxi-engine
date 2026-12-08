@@ -3,9 +3,9 @@
  * 基于 QQ 开放平台 Bot API
  */
 
-import { MessageRouter } from '../core/router.js';
-import { AgentManager } from '../agents/manager.js';
-import { DB } from '../storage/db.js';
+import type { AgentManager } from '../agents/manager.js';
+import type { MessageRouter } from '../core/router.js';
+import type { DB } from '../storage/db.js';
 
 export interface QQBotConfig {
   appId: string;
@@ -78,7 +78,7 @@ export class QQBotAdapter {
       if (!agent) return { ok: true };
       
       try {
-        const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, 'qqbot-' + msgId);
+        const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, `qqbot-${msgId}`);
         if (reply && groupId) {
           await this.sendGroupReply(groupId, reply, msgId);
         }
@@ -104,7 +104,7 @@ export class QQBotAdapter {
       if (!agent) return { ok: true };
       
       try {
-        const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, 'qqbot-' + msgId);
+        const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, `qqbot-${msgId}`);
         if (reply && openId) {
           await this.sendPrivateReply(openId, reply, msgId);
         }

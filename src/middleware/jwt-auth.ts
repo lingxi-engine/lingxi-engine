@@ -8,7 +8,7 @@
  */
 
 import type { Request } from 'express';
-import { verifyAccessToken, JwtPayload } from '../auth/index.js';
+import { verifyAccessToken, type JwtPayload } from '../auth/index.js';
 import { isDevMode, timingSafeTokenEqual } from '../security/token-compare.js';
 
 export interface AuthOptions {
@@ -65,7 +65,7 @@ export function isTrustedLocalSource(req: Request): boolean {
     if (mode === 'loopback') return isLoopback(addr);
     if (mode === 'all') return isLoopback(addr) || isPrivate(addr);
     // Unknown value: fail-closed so a typo never silently opens the door.
-    console.warn('[Auth] TRUSTED_LOCAL_MODE invalid value=' + mode + ', treated as none (fail-closed)');
+    console.warn(`[Auth] TRUSTED_LOCAL_MODE invalid value=${mode}, treated as none (fail-closed)`);
     return false;
   };
 

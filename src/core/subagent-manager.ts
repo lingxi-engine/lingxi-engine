@@ -10,7 +10,7 @@
  */
 
 import { runToolsLoop } from "../tools/executor.js";
-import type { ToolRegistry } from "../tools/registry.js";
+
 
 export interface SubAgentTask {
   id: string;
@@ -171,7 +171,7 @@ export class SubAgentManager {
   // ═══════════════════════════════════════════════
 
   async spawn(opts: SpawnOptions): Promise<string> {
-    const taskId = 'subagent-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    const taskId = `subagent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     const task: SubAgentTask = {
       id: taskId,
@@ -235,7 +235,7 @@ export class SubAgentManager {
   steer(taskId: string, message: string): boolean {
     const task = this.tasks.get(taskId);
     if (!task || task.status !== 'running') return false;
-    task.objective += '\n\n补充指令: ' + message;
+    task.objective += `\n\n补充指令: ${message}`;
     return true;
   }
 
@@ -305,7 +305,7 @@ export class SubAgentManager {
     content: string,
     opts?: { type?: 'request' | 'response' | 'broadcast'; taskId?: string; replyTo?: string; timeoutMs?: number }
   ): Promise<{ ok: boolean; reply?: string; error?: string; messageId: string }> {
-    const msgId = 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    const msgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const msg: AgentMessage = {
       id: msgId,
       fromAgentId,
@@ -348,7 +348,7 @@ export class SubAgentManager {
 
       // 存入回复消息
       const replyMsg: AgentMessage = {
-        id: 'msg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         fromAgentId: toAgentId,
         toAgentId: fromAgentId,
         content: reply,
@@ -420,7 +420,7 @@ export class SubAgentManager {
     try {
       if (task.onProgress) task.onProgress('execute', 'running');
       const exec = this.resolveExecutionClient(task);
-      console.log('[SubAgent] ' + task.id + ' 执行模型: ' + exec.model);
+      console.log(`[SubAgent] ${task.id} 执行模型: ${exec.model}`);
 
       if (task.toolRegistry && task.agentIdForTools) {
         // v2.0.24: 子代理有独立技能集时优先使用，否则回落到父 Agent 技能
@@ -428,13 +428,13 @@ export class SubAgentManager {
           ? task.toolRegistry.listToolsForSkills(task.skills)
           : task.toolRegistry.listToolsForAgent(task.agentIdForTools);
         if (tools && tools.length > 0) {
-          if (task.onProgress) task.onProgress('execute', 'running', '使用 ' + tools.length + ' 个工具');
+          if (task.onProgress) task.onProgress('execute', 'running', `使用 ${tools.length} 个工具`);
 
-          const rolePrefix = task.role ? ('【角色】' + task.role + '\n') : '';
-          const toolPrompt = rolePrefix + '你是一个独立子任务执行器，拥有工具调用能力。请完成以下任务。\n\n任务目标：' + task.objective + '\n\n规则：\n- 主动调用工具完成任务（搜索、读写文件、执行代码等）\n- 如果需要其他 Agent 的协助，可以使用 request_agent_help 工具\n- 完成后给出简洁的结果总结\n- 不要有多余解释';
+          const rolePrefix = task.role ? (`【角色】${task.role}\n`) : '';
+          const toolPrompt = `${rolePrefix}你是一个独立子任务执行器，拥有工具调用能力。请完成以下任务。\n\n任务目标：${task.objective}\n\n规则：\n- 主动调用工具完成任务（搜索、读写文件、执行代码等）\n- 如果需要其他 Agent 的协助，可以使用 request_agent_help 工具\n- 完成后给出简洁的结果总结\n- 不要有多余解释`;
 
           const systemPrompt = task.role
-            ? ('你是灵犀引擎的子任务执行器，当前角色：' + task.role + '。拥有工具调用能力，可以通过 request_agent_help 工具请求其他 Agent 协助。')
+            ? (`你是灵犀引擎的子任务执行器，当前角色：${task.role}。拥有工具调用能力，可以通过 request_agent_help 工具请求其他 Agent 协助。`)
             : '你是灵犀引擎的子任务执行器，拥有工具调用能力。你可以通过 request_agent_help 工具请求其他 Agent 协助。';
 
           const result = await runToolsLoop({
@@ -456,15 +456,29 @@ export class SubAgentManager {
           });
 
           task.result = result.finalContent || '(无结果)';
-          task.status = 'completed';
-          task.completedAt = Date.now();
-          if (task.onProgress) task.onProgress('execute', 'done', (task.result || '').slice(0, 200));
+          // 2026-12-08 FIX-SUBAGENT-STATUS：只在仍是 running 时落终态。
+          //   · 超时 / 手动取消已经写过 timeout / failed，旧实现无条件覆盖成 completed（实测误报）
+          //   · 工具循环以「AI 调用失败」收场（stopReason='ai_errors'）时不能算 completed，
+          //     否则父 Agent 会把「AI 调用失败：400 …」当成子代理的正式结论（实测 3 个子代理都这样误报）
+          if (task.status === 'running') {
+            const loopFailed = result.stopReason === 'ai_errors' || result.aborted === true;
+            if (loopFailed) {
+              task.status = 'failed';
+              task.error = String(result.finalContent || 'AI 调用失败').slice(0, 500);
+            } else {
+              task.status = 'completed';
+            }
+            task.completedAt = Date.now();
+          }
+          if (task.onProgress) {
+            task.onProgress('execute', task.status === 'completed' ? 'done' : 'failed', (task.result || '').slice(0, 200));
+          }
           return;
         }
       }
 
       // 无工具时走纯文本模式
-      const roleLine = task.role ? ('当前角色：' + task.role + '\n\n') : '';
+      const roleLine = task.role ? (`当前角色：${task.role}\n\n`) : '';
       const prompt = `你是一个独立子任务执行器。${roleLine}请完成以下任务，直接给出结果，不要有多余解释。
 
 任务目标：${task.objective}
@@ -517,7 +531,7 @@ export class SubAgentManager {
 
   /** 创建协作会话（异步执行，立即返回 sessionId） */
   async collab(opts: CollabOptions): Promise<string> {
-    const id = 'collab-' + Date.now() + '-' + (++this.collabCounter);
+    const id = `collab-${Date.now()}-${++this.collabCounter}`;
     const models = (opts.models || []).filter((m: string) => typeof m === 'string' && m.trim());
     const finalModels = models.length > 0 ? models : [this.aiModel];
     const session: CollabSession = {
@@ -580,7 +594,7 @@ export class SubAgentManager {
   }
 
   private buildJudgePrompt(q: string, items: { model: string; content: string }[] | CollabTurn[], kind: 'vote' | 'conclude'): string {
-    const text = items.map(t => t.model + ': ' + t.content).join('\n\n');
+    const text = items.map(t => `${t.model}: ${t.content}`).join('\n\n');
     return kind === 'vote'
       ? `问题：${q}\n\n以下为各模型的观点：\n${text}\n\n请作为裁判：投票选出最优观点，说明理由，并给出最终结论。`
       : `问题：${q}\n\n辩论记录：\n${text}\n\n请作为裁判：梳理各方立场、指出最有说服力的论点，给出最终结论。`;
@@ -680,7 +694,7 @@ export class SubAgentManager {
         for (let r = 1; r <= session.rounds && !overall.signal.aborted; r++) {
           const speeches = await Promise.all(models.map(async (m) => {
             const mine = this.collabLastOfModel(session, m);
-            const others = session.transcript.filter(t => t.model !== m).map(t => t.model + ': ' + t.content).join('\n\n');
+            const others = session.transcript.filter(t => t.model !== m).map(t => `${t.model}: ${t.content}`).join('\n\n');
             const p = `问题：${q}\n\n你的上一轮观点：\n${mine || '(无)'}\n\n其他模型的发言：\n${others || '(无)'}\n\n请反驳或修订你的观点，给出更严谨的结论。`;
             const c = await this.collabSpeak(m, this.collabSystem(m), p, maxSpeakMs, overall.signal);
             return { model: m, content: c };
@@ -690,7 +704,7 @@ export class SubAgentManager {
           round++;
         }
         const verdict = await this.collabSpeak(models[0], this.collabSystem(models[0]), this.buildJudgePrompt(q, session.transcript, 'conclude'), maxSpeakMs, overall.signal);
-        session.transcript.push({ round: round, model: models[0], role: 'judge', content: verdict, ts: Date.now() });
+        session.transcript.push({ round, model: models[0], role: 'judge', content: verdict, ts: Date.now() });
         session.conclusion = verdict;
       } else if (mode === 'roundtable') {
         // 圆桌：全员可见轮流发言 + 主持人总结
@@ -738,7 +752,7 @@ export class SubAgentManager {
             return { model: m, content: c };
           }));
           for (const rv of reviews) session.transcript.push({ round: roundNo, model: rv.model, role: 'speak', content: rv.content, ts: Date.now() });
-          const reviewText = reviews.map(rv => rv.model + ': ' + rv.content).join('\n\n');
+          const reviewText = reviews.map(rv => `${rv.model}: ${rv.content}`).join('\n\n');
           const revised = await this.collabSpeak(author, this.collabSystem(author),
             `方案：\n${current}\n\n评审意见：\n${reviewText}\n\n请根据评审意见修订方案，输出最终版。`, maxSpeakMs, overall.signal);
           session.transcript.push({ round: roundNo, model: author, role: 'speak', content: revised, ts: Date.now() });
@@ -759,7 +773,7 @@ export class SubAgentManager {
           return { model: m, task: t, content: c };
         }));
         for (const r of results) session.transcript.push({ round: 2, model: r.model, role: 'speak', content: r.content, ts: Date.now() });
-        const summaryPrompt = `问题：${q}\n\n拆解计划：\n${plan}\n\n各子任务结果：\n${results.map(r => r.model + '(' + r.task + '): ' + r.content).join('\n\n')}\n\n请整合为最终完整结论。`;
+        const summaryPrompt = `问题：${q}\n\n拆解计划：\n${plan}\n\n各子任务结果：\n${results.map(r => `${r.model}(${r.task}): ${r.content}`).join('\n\n')}\n\n请整合为最终完整结论。`;
         const final = await this.collabSpeak(boss, this.collabSystem(boss), summaryPrompt, maxSpeakMs, overall.signal);
         session.transcript.push({ round: 3, model: boss, role: 'summary', content: final, ts: Date.now() });
         session.conclusion = final;

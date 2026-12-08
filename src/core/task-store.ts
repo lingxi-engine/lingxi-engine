@@ -15,7 +15,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync, readdirSync } from 'fs';
 import * as path from 'path';
-import { getDB } from '../storage/db.js';
+import '../storage/db.js';
 
 // ── 类型定义 ──────────────────────────────────────────────
 
@@ -109,7 +109,7 @@ export class TaskStore {
   static save(cp: TaskCheckpoint): void {
     cp.updatedAt = Date.now();
     const p = checkpointPath(cp.goalId);
-    const tmp = p + '.tmp';
+    const tmp = `${p}.tmp`;
     try {
       writeFileSync(tmp, JSON.stringify(cp, null, 2), 'utf8');
       renameSync(tmp, p);

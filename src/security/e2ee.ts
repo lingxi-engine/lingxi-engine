@@ -70,7 +70,7 @@ export function setPeerPublicKey(db: any, peerId: string, pubB64: string): void 
   try {
     db.run(
       "INSERT OR REPLACE INTO e2ee_keys (id, public_key, created_at) VALUES (?, ?, ?)",
-      ['peer:' + peerId, pubB64, Date.now()]
+      [`peer:${peerId}`, pubB64, Date.now()]
     );
     _sessions.delete(peerId); // 换公钥后会话失效，清缓存
   } catch (e: any) { console.warn('[E2EE] 保存 peer 公钥失败:', e.message); }
@@ -79,7 +79,7 @@ export function setPeerPublicKey(db: any, peerId: string, pubB64: string): void 
 export function getPeerPublicKey(db: any, peerId: string): string | null {
   try {
     const stmt = db.prepare("SELECT public_key FROM e2ee_keys WHERE id = ?");
-    stmt.bind(['peer:' + peerId]);
+    stmt.bind([`peer:${peerId}`]);
     let val: string | null = null;
     if (stmt.step()) {
       const row = stmt.getAsObject();
@@ -107,7 +107,7 @@ function deriveSession(db: any, peerId: string): { root: Buffer; pairInfo: strin
     const shared = crypto.diffieHellman({ privateKey: id.privateKey, publicKey: peerPub });
     // S7: info 双侧对称——双方公钥排序拼接。旧版拼 peerId 导致两侧根密钥不同，解密必失败。
     const pairInfo = [id.publicKeyB64, pubB64].sort().join('|');
-    const root = Buffer.from(crypto.hkdfSync('sha256', shared, Buffer.alloc(0), Buffer.from('lingxi-e2ee-root:' + pairInfo), 32) as unknown as Buffer);
+    const root = Buffer.from(crypto.hkdfSync('sha256', shared, Buffer.alloc(0), Buffer.from(`lingxi-e2ee-root:${pairInfo}`), 32) as unknown as Buffer);
     const sess = { root, pairInfo };
     _sessions.set(peerId, sess);
     return sess;
@@ -167,7 +167,7 @@ export function e2eeStatus(db: any): { enabled: boolean; identityPublicKey: stri
     const id = ensureIdentityKey(db);
     const r = db.exec("SELECT COUNT(*) AS c FROM e2ee_keys WHERE id LIKE 'peer:%'");
     const n = r[0] ? Number(r[0].values[0][0]) : 0;
-    return { enabled: true, identityPublicKey: id.publicKeyB64.slice(0, 16) + '…', knownPeers: n };
+    return { enabled: true, identityPublicKey: `${id.publicKeyB64.slice(0, 16)}…`, knownPeers: n };
   } catch {
     return { enabled: false, identityPublicKey: '', knownPeers: 0 };
   }

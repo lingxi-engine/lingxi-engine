@@ -8,11 +8,11 @@
  *  - 文件操作始终用 safePath
  */
 
-import type { Skill } from "./types.js";
+import type { Skill, ToolDefinition } from "./types.js";
 import { execSync, execFileSync } from "child_process";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, rmSync, renameSync } from "fs";
-import { join, resolve, extname, isAbsolute } from "path";
-import { readOfficeDocument } from "./office-reader.js";
+import { join, resolve, extname } from "path";
+import { guardToolPath } from '../core/path-guard.js';
 
 // ═══════════════════════════════════════════════
 // 安全修复 P0#7 / 架构建议 #1：统一 SSRF 防护函数
@@ -47,10 +47,9 @@ function saveSandboxConfig(enabled: boolean) {
 // Docker 沙箱导入 — 默认启用，自动检测 Docker
 // ═══════════════════════════════════════════════
 let dockerAvailable = false;
-let dockerReady: Promise<void>;
 let runJsInDockerFn: ((code: string, timeout?: number) => Promise<any>) | null = null;
 let runShellInDockerFn: ((command: string, timeout?: number, cwd?: string) => Promise<any>) | null = null;
-dockerReady = import('../core/docker-sandbox.js').then(mod => {
+const dockerReady: Promise<void> = import('../core/docker-sandbox.js').then(mod => {
   if (mod.isDockerAvailable()) {
     dockerAvailable = true;
     runJsInDockerFn = mod.runJsInDocker;
@@ -106,29 +105,12 @@ function sessionRoot(): string {
 }
 
 function safePath(relativePath: string): string {
-  const base = sessionRoot();
-  if (!WORKSPACE_SANDBOX_ENABLED) {
-    if (!isAbsolute(relativePath)) {
-      const resolved = resolve(base, relativePath);
-      return resolved;
-    }
-    // v30: 会话子目录隔离时，绝对路径也约束在 base 内，防止逃逸到共享 workspace
-    if (_sessionSubdir) {
-      const resolved = resolve(base, relativePath);
-      if (!resolved.startsWith(base)) throw new Error(`安全限制：会话沙箱内禁止访问外部目录 (${base})`);
-      return resolved;
-    }
-    // v1.9.2: 沙箱关闭时，绝对路径只保护系统核心目录，其余全部放开（对标 OpenClaw 默认全开）
-    const normalized = relativePath.replace(/\\/g, '/').toLowerCase();
-    const blocked = ['c:/windows/', 'c:/windows/system32', '/etc/shadow', '/etc/passwd', '/proc/kcore', '/sys/firmware'];
-    for (const b of blocked) { if (normalized.includes(b)) throw new Error(`安全限制：禁止访问系统目录 (${b}...)`); }
-    return relativePath;
-  }
-  const resolved = resolve(base, relativePath);
-  if (!resolved.startsWith(base)) {
-    throw new Error(`安全沙箱已开启：禁止访问工作区外部。当前 workspace: ${base}。如需访问其他目录，请切换到个人模式。`);
-  }
-  return resolved;
+  // 2026-12-03 P0-2: 统一走 path-guard（分隔符边界 + realpath 复核），不再用 startsWith 前缀判断
+  return guardToolPath(relativePath, {
+    base: sessionRoot(),
+    sandboxEnabled: WORKSPACE_SANDBOX_ENABLED,
+    sessionIsolated: !!_sessionSubdir,
+  });
 }
 
 let _sandboxUnlockToken: string | null = null;
@@ -169,11 +151,12 @@ export function leaveCollabMode() {
 // 导入其他模块
 // ═══════════════════════════════════════════════
 
-import type { ToolDefinition } from "./types.js";
 
 // 搜索管理器实例（通过 setter 注入单例，避免多实例问题）
-import { SearchManager } from './search-providers.js';
 import { dataPath } from '../core/paths.js';
+import { findDangerousCommand } from '../core/shell-guard.js';
+import { readOfficeDocument } from "./office-reader.js";
+import { SearchManager } from './search-providers.js';
 let searchManager = new SearchManager();
 export function setSearchManager(instance: SearchManager) { searchManager = instance; }
 
@@ -273,7 +256,7 @@ async function handleCalculate(args: Record<string, any>) {
       max: Math.max, min: Math.min, random: Math.random, sign: Math.sign, cbrt: Math.cbrt, hypot: Math.hypot,
     });
     const safeExpr = expression.replace(/\^/g, '**');
-    const script = new vm.Script('(function(){ "use strict"; return (' + safeExpr + '); })()');
+    const script = new vm.Script(`(function(){ "use strict"; return (${safeExpr}); })()`);
     const result = script.runInNewContext(ctx, { timeout: 3000 });
     if (typeof result !== 'number' || !Number.isFinite(result)) return { expression, error: '无法计算: 结果不是有效数字' };
     return { expression, result: Number(result.toFixed(10)) };
@@ -460,7 +443,7 @@ function fuzzyFind(haystack: string, needle: string): { found: boolean; start: n
   let idx = haystack.indexOf(needle); if (idx !== -1) return { found: true, start: idx, end: idx + needle.length, strategy: 'exact' };
   const t = needle.trim(); idx = haystack.indexOf(t); if (idx !== -1) return { found: true, start: idx, end: idx + t.length, strategy: 'trim' };
   const col = (s: string) => s.replace(/\s+/g, ' ');
-  let ci = col(haystack).indexOf(col(needle));
+  const ci = col(haystack).indexOf(col(needle));
   if (ci !== -1) { let oi=0,cn=0; while(cn<ci&&oi<haystack.length){if(/\s/.test(haystack[oi])){while(oi<haystack.length&&/\s/.test(haystack[oi]))oi++;cn++}else{oi++;cn++}} return { found: true, start: oi, end: oi+needle.length, strategy: 'collapse' }; }
   const ni = (s: string) => s.replace(/\t/g, '    '); idx = ni(haystack).indexOf(ni(needle));
   if (idx !== -1) return { found: true, start: idx, end: idx+ni(needle).length, strategy: 'indent' };
@@ -478,9 +461,9 @@ function fuzzyFind(haystack: string, needle: string): { found: boolean; start: n
   if (needle.length > 20) { idx = haystack.indexOf(needle.slice(0,20)); if (idx !== -1) return { found: true, start: idx, end: idx+needle.length, strategy: 'first20' };
     idx = haystack.indexOf(needle.slice(-20)); if (idx !== -1) return { found: true, start: idx-(needle.length-20), end: idx+20, strategy: 'last20' }; }
   // Strategy 9: CRLF -> LF normalization via char codes
-  var cr = String.fromCharCode(13);
-  idx = haystack.replace(new RegExp(cr+'\\n','g'),'\n').replace(new RegExp(cr,'g'),'\n')
-    .indexOf(needle.replace(new RegExp(cr+'\\n','g'),'\n').replace(new RegExp(cr,'g'),'\n'));
+  const cr = String.fromCharCode(13);
+  idx = haystack.replace(new RegExp(`${cr}\\n`,'g'),'\n').replace(new RegExp(cr,'g'),'\n')
+    .indexOf(needle.replace(new RegExp(`${cr}\\n`,'g'),'\n').replace(new RegExp(cr,'g'),'\n'));
   if (idx !== -1) return { found: true, start: idx, end: idx+needle.length, strategy: 'crlf' };
   return { found: false, start: 0, end: 0, strategy: 'none' };
 }
@@ -488,9 +471,9 @@ function fuzzyFind(haystack: string, needle: string): { found: boolean; start: n
 function generateUnifiedDiff(oldText: string, newText: string, filePath: string): string {
   const oL = oldText.split('\n'), nL = newText.split('\n'), maxL = Math.max(oL.length, nL.length), lines: string[] = [];
   for (let i = 0; i < maxL; i++) { const o = i < oL.length ? oL[i] : null, n = i < nL.length ? nL[i] : null;
-    if (o !== n) { if (o !== null) lines.push('-' + o); if (n !== null) lines.push('+' + n); } else lines.push(' ' + o); }
-  if (lines.length === 0) return '--- a/' + filePath + '\n+++ b/' + filePath + '\n@@ -1,1 +1,1 @@\n (no changes)';
-  return '--- a/' + filePath + '\n+++ b/' + filePath + '\n@@ -1,' + oL.length + ' +1,' + nL.length + ' @@\n' + lines.join('\n');
+    if (o !== n) { if (o !== null) lines.push(`-${o}`); if (n !== null) lines.push(`+${n}`); } else lines.push(` ${o}`); }
+  if (lines.length === 0) return `--- a/${filePath}\n+++ b/${filePath}\n@@ -1,1 +1,1 @@\n (no changes)`;
+  return `--- a/${filePath}\n+++ b/${filePath}\n@@ -1,${oL.length} +1,${nL.length} @@\n${lines.join('\n')}`;
 }
 
 async function handlePatchFile(args: Record<string, any>) {
@@ -526,7 +509,7 @@ async function handleGitDiff(args: Record<string, any>) { const { staged=false, 
 
 const TOOL_GIT_LOG: ToolDefinition = { name: "git_log", description: "Show commit history. Read-only.", parameters: { type: "object", properties: { count: { type: "number", default: 10 }, file: { type: "string" }, path: { type: "string" } }, required: [] } };
 async function handleGitLog(args: Record<string, any>) { const { count=10, file, path: rp=process.cwd() } = args;
-  try { const p = ['git','log','-'+Math.min(count,50),'--oneline','--decorate']; if (file) p.push('--',file);
+  try { const p = ['git','log',`-${Math.min(count,50)}`,'--oneline','--decorate']; if (file) p.push('--',file);
     const out = execFileSync(p[0], p.slice(1), { cwd: rp, encoding: 'utf8', timeout: 10000 }); return { log: out||'(no commits)', count, repoPath: rp, ok: true }; }
   catch (e: any) { return { error: `git log: ${e.stderr||e.message}`, repoPath: rp, ok: false }; } }
 
@@ -594,8 +577,8 @@ async function handleCodeExecute(args: Record<string, any>) {
     const logs: string[] = [];
     const fakeConsole = {
       log: (...args: any[]) => logs.push(args.map(String).join(" ")),
-      error: (...args: any[]) => logs.push("[ERROR] " + args.map(String).join(" ")),
-      warn: (...args: any[]) => logs.push("[WARN] " + args.map(String).join(" ")),
+      error: (...args: any[]) => logs.push(`[ERROR] ${args.map(String).join(" ")}`),
+      warn: (...args: any[]) => logs.push(`[WARN] ${args.map(String).join(" ")}`),
     };
     const vm = await import("vm");
     const script = new vm.Script(code);
@@ -737,41 +720,31 @@ async function handleShellExec(args: Record<string, any>) {
       const validatedCwd = cwd ? safePath(cwd) : undefined;
       const result = await runShellInDockerFn(command, timeout, validatedCwd);
       return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode ?? 1, sandbox: 'docker' };
-    } catch (err: any) { return { error: 'Docker 沙箱执行失败: ' + err.message, exitCode: -1 }; }
+    } catch (err: any) { return { error: `Docker 沙箱执行失败: ${err.message}`, exitCode: -1 }; }
   }
 
-  // v2.0: 降级模式——宽松策略，仅拦截真正破坏性的命令
-  // Agent 运行在用户本机，需要完整的 shell 能力来干活
-  // 使用黑名单而非白名单，避免误杀正常操作
-  const dangerousCmdPatterns: Array<{ pattern: RegExp; reason: string }> = [
-    { pattern: /rm\s+-rf\s+\//, reason: 'rm -rf /  根目录递归删除' },
-    { pattern: /rm\s+-rf\s+\*/, reason: 'rm -rf *  通配符递归删除' },
-    { pattern: /mkfs\./, reason: 'mkfs 格式化文件系统' },
-    { pattern: /\bdd\s+if=.*of=\/dev\//, reason: 'dd 写裸设备' },
-    { pattern: /:\(\)\s*\{\s*:\|:&\s*\}\s*;/, reason: 'fork bomb' },
-    { pattern: /shutdown|reboot|halt|poweroff|init\s+[06]/, reason: '关机/重启' },
-    { pattern: /format\s+[a-z]:/i, reason: 'Windows format' },
-    { pattern: /diskpart/i, reason: 'diskpart' },
-    { pattern: /regedit/i, reason: 'regedit' },
-  ];
-  const cmdLower = command.toLowerCase();
-  for (const { pattern, reason } of dangerousCmdPatterns) {
-    if (pattern.test(cmdLower)) {
-      return { error: `命令被安全策略阻止：${reason}`, exitCode: -1 };
-    }
+  // 降级模式（Docker 不可用）安全闸 —— 2026-12-08 审查加固 P0
+  // 规则与绕过用例见 src/core/shell-guard.ts + src/tests/shell-guard.test.ts。
+  // 仍是黑名单（Agent 需要完整 shell 能力），但先归一化再匹配，堵住空格/引号/
+  // 参数顺序变形，并补齐 Windows / PowerShell 递归删除与「下载内容管道给解释器」
+  // 这类远程代码执行入口。
+  const _guardHit = findDangerousCommand(command);
+  if (_guardHit) {
+    console.warn(`[Security] shell_exec 拦截 (${_guardHit.id}): ${command.slice(0, 80)}`);
+    return { error: `命令被安全策略阻止：${_guardHit.reason}`, exitCode: -1 };
   }
 
   try {
     const opts: any = { timeout, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, shell: true };
     if (cwd) { const sc = safePath(cwd); if (existsSync(sc)) opts.cwd = sc; }
     const { exec } = await import('child_process');
-    const stdout = await new Promise<string>((resolve, reject) => {
+    const stdout = await new Promise<string>((resolve, _reject) => {
       exec(command, opts, (err: any, stdout: string | Buffer, stderr: string | Buffer) => {
         if (err) {
           // 命令执行返回非零退出码时，仍然返回输出（而非抛异常）
           const _out = stdout ? stdout.toString().trim() : '';
           const _err = stderr ? stderr.toString().trim() : '';
-          resolve(_out + (_err ? '\n[stderr] ' + _err : ''));
+          resolve(_out + (_err ? `\n[stderr] ${_err}` : ''));
         } else {
           resolve(stdout ? stdout.toString().trim() : '');
         }
@@ -806,8 +779,8 @@ async function handleListDir(args: Record<string, any>) {
   const { path: dirPath, recursive = false } = args;
   try {
     const absPath = safePath(dirPath);
-    if (!existsSync(absPath)) return { error: 'dir not found: ' + dirPath };
-    if (!statSync(absPath).isDirectory()) return { error: 'not a directory: ' + dirPath };
+    if (!existsSync(absPath)) return { error: `dir not found: ${dirPath}` };
+    if (!statSync(absPath).isDirectory()) return { error: `not a directory: ${dirPath}` };
     const items: any[] = [];
     const MAX_DEPTH = 20;
     let depth = 0;
@@ -824,7 +797,7 @@ async function handleListDir(args: Record<string, any>) {
     walk(absPath);
     return { path: absPath, items, count: items.length };
   } catch (err: any) {
-    return { error: 'list_dir failed: ' + err.message };
+    return { error: `list_dir failed: ${err.message}` };
   }
 }
 
@@ -849,10 +822,10 @@ async function handleDeleteFile(args: Record<string, any>) {
   const { path: targetPath, recursive = false } = args;
   try {
     const absPath = safePath(targetPath);
-    if (!existsSync(absPath)) return { error: 'path not found: ' + targetPath };
+    if (!existsSync(absPath)) return { error: `path not found: ${targetPath}` };
     const normTarget = absPath.replace(/\\/g, '/').replace(/\/+$/, '');
     const normRoot = _workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '');
-    if (recursive && (normTarget === normRoot || normTarget === normRoot + '/.')) {
+    if (recursive && (normTarget === normRoot || normTarget === `${normRoot}/.`)) {
       return { error: '不允许递归删除工作区根目录' };
     }
     if (recursive) rmSync(absPath, { recursive: true, force: true });
@@ -860,7 +833,7 @@ async function handleDeleteFile(args: Record<string, any>) {
     else rmSync(absPath, { force: true });
     return { deleted: targetPath, ok: true };
   } catch (err: any) {
-    return { error: 'delete failed: ' + err.message, path: targetPath };
+    return { error: `delete failed: ${err.message}`, path: targetPath };
   }
 }
 
@@ -886,11 +859,11 @@ async function handleRenameFile(args: Record<string, any>) {
   try {
     const absOld = safePath(oldPath);
     const absNew = safePath(newPath);
-    if (!existsSync(absOld)) return { error: 'path not found: ' + oldPath };
+    if (!existsSync(absOld)) return { error: `path not found: ${oldPath}` };
     renameSync(absOld, absNew);
     return { from: oldPath, to: newPath, ok: true };
   } catch (err: any) {
-    return { error: 'rename failed: ' + err.message };
+    return { error: `rename failed: ${err.message}` };
   }
 }
 
@@ -917,7 +890,7 @@ function extractHtmlMainText(raw: string, preferRaw = false): string {
   }
 
   // 3. 块级标签转换行，再剥标签
-  let text = h
+  const text = h
     .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/section|\/article)\b[^>]*>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
@@ -1001,7 +974,7 @@ async function handleWebFetch(args: Record<string, any>) {
     // 2) 错误分类：403/429 等可被上层区分，便于决定「重试 / 换源 / 放弃」
     if (!finalResp.ok) {
       const code = finalResp.status;
-      const error_type = code === 403 ? 'http_403' : code === 429 ? 'http_429' : (/^5/.test(String(code)) ? 'http_5xx' : 'http_' + code);
+      const error_type = code === 403 ? 'http_403' : code === 429 ? 'http_429' : (/^5/.test(String(code)) ? 'http_5xx' : `http_${code}`);
       return { error: `HTTP ${code} ${finalResp.statusText}`, url, status: code, error_type, retryable: code === 429 || code >= 500 };
     }
 
@@ -1146,7 +1119,7 @@ async function handleDelegateTask(args: Record<string, any>) {
     const result = await _subAgentManager.awaitResult(taskId, Math.min(timeout, 180) * 1000);
     if (!result) return { error: '子任务未返回结果' };
     if (result.status === 'completed') {
-      return { taskId, status: 'completed', result: result.result, duration: (result.completedAt - result.createdAt) + 'ms' };
+      return { taskId, status: 'completed', result: result.result, duration: `${result.completedAt - result.createdAt}ms` };
     }
     return { taskId, status: result.status, error: result.error || '未知错误' };
   } catch (err: any) {
@@ -1177,7 +1150,7 @@ async function handleGetSubagentResult(args: Record<string, any>) {
     const task = _subAgentManager.getTask ? _subAgentManager.getTask(task_id) : null;
     if (!task) return { error: `找不到子代理任务: ${task_id}` };
     if (task.status === 'completed') {
-      return { taskId: task_id, status: 'completed', result: task.result, duration: (task.completedAt - task.createdAt) + 'ms' };
+      return { taskId: task_id, status: 'completed', result: task.result, duration: `${task.completedAt - task.createdAt}ms` };
     }
     if (task.status === 'failed' || task.status === 'timeout') {
       return { taskId: task_id, status: task.status, error: task.error || '未知错误' };
@@ -1224,7 +1197,7 @@ async function handleRequestAgentHelp(args: Record<string, any>) {
     }
     return { ok: false, error: result.error || '目标 Agent 未响应', messageId: result.messageId };
   } catch (err: any) {
-    return { error: 'request_agent_help 失败: ' + err.message };
+    return { error: `request_agent_help 失败: ${err.message}` };
   }
 }
 
@@ -1255,7 +1228,7 @@ async function handleCollabTask(args: Record<string, any>) {
   const { mode, question, models, rounds, max_speak_seconds } = args;
   if (!question || typeof question !== 'string' || !question.trim()) return { error: 'question 必填' };
   const validModes = ['voting', 'debate', 'roundtable', 'pipeline', 'review', 'orchestrator'];
-  if (!validModes.includes(mode)) return { error: 'mode 必须是 ' + validModes.join('/') };
+  if (!validModes.includes(mode)) return { error: `mode 必须是 ${validModes.join('/')}` };
   try {
     const sessionId = await _subAgentManager.collab({
       mode,
@@ -1266,9 +1239,9 @@ async function handleCollabTask(args: Record<string, any>) {
       chatId: _currentChatId,
       maxSpeakSeconds: typeof max_speak_seconds === 'number' ? max_speak_seconds : undefined,
     });
-    return { ok: true, sessionId, mode, status: 'running', note: 'GET /api/subagents/collab/' + sessionId + ' 可查进度' };
+    return { ok: true, sessionId, mode, status: 'running', note: `GET /api/subagents/collab/${sessionId} 可查进度` };
   } catch (err: any) {
-    return { error: 'collab_task 失败: ' + err.message };
+    return { error: `collab_task 失败: ${err.message}` };
   }
 }
 
@@ -1361,7 +1334,7 @@ async function handleJsonParse(args: Record<string, any>) {
     };
   } catch (err: any) {
     // 返回部分信息帮助调试
-    const preview = cleaned.length > 500 ? cleaned.slice(0, 500) + '...' : cleaned;
+    const preview = cleaned.length > 500 ? `${cleaned.slice(0, 500)}...` : cleaned;
     return {
       error: `JSON parse failed: ${err.message}`,
       preview,
@@ -1525,7 +1498,7 @@ async function handleHashVerify(args: Record<string, any>) {
 // ═══ v1.7.1 批量工具 (25个) ═══
 
 const TOOL_DIFF: ToolDefinition={name:"diff_text",description:"Compare two text strings and show differences.",parameters:{type:"object",properties:{text1:{type:"string"},text2:{type:"string"}},required:["text1","text2"]}};
-async function handleDiff(args:Record<string,any>){const a=args.text1||"",b=args.text2||"";const al=a.split("\n"),bl=b.split("\n");const out:string[]=[];for(let i=0;i<Math.max(al.length,bl.length);i++){if(i<al.length&&i<bl.length&&al[i]===bl[i])out.push(" "+al[i]);else{if(i<al.length)out.push("-"+al[i]);if(i<bl.length)out.push("+"+bl[i]);}}return{diff:out.join("\n")};}
+async function handleDiff(args:Record<string,any>){const a=args.text1||"",b=args.text2||"";const al=a.split("\n"),bl=b.split("\n");const out:string[]=[];for(let i=0;i<Math.max(al.length,bl.length);i++){if(i<al.length&&i<bl.length&&al[i]===bl[i])out.push(` ${al[i]}`);else{if(i<al.length)out.push(`-${al[i]}`);if(i<bl.length)out.push(`+${bl[i]}`);}}return{diff:out.join("\n")};}
 
 const TOOL_TEMPLATE_RENDER: ToolDefinition={name:"template_render",description:"Render a template string with variables like {{name}}.",parameters:{type:"object",properties:{template:{type:"string"},vars:{type:"string",description:"JSON object of variables"}},required:["template"]}};
 async function handleTemplateRender(args:Record<string,any>){try{const vars=args.vars?JSON.parse(args.vars):{};const result=args.template.replace(/\{\{(\w+)\}\}/g,(_:any,k:string)=>vars[k]??`{{${k}}}`);return{result};}catch(e:any){return{error:e.message}};}
@@ -1549,10 +1522,10 @@ const TOOL_DNS_LOOKUP: ToolDefinition={name:"dns_lookup",description:"Resolve a 
 async function handleDnsLookup(args:Record<string,any>){try{const dns=await import("dns");const {promisify}=await import("util");const lookup=promisify(dns.lookup);const addr=await lookup(args.hostname);return{address:addr.address,family:addr.family};}catch(e:any){return{error:e.message}};}
 
 const TOOL_PORT_CHECK: ToolDefinition={name:"port_check",description:"Check if a local port is in use.",parameters:{type:"object",properties:{port:{type:"number"}},required:["port"]}};
-async function handlePortCheck(args:Record<string,any>){const port=parseInt(args.port);if(isNaN(port)||port<1||port>65535)return{inUse:false,error:"端口必须是1-65535整数"};try{const {execFileSync}=await import("child_process");const isWin=process.platform==="win32";const out=isWin?execFileSync("netstat",["-ano"],{encoding:"utf8",timeout:5000}).split("\n").filter((ln:string)=>ln.includes(":"+port+" ")).join("\n"):(process.platform==="darwin"?execFileSync("sh",["-c",`lsof -iTCP:${port} -sTCP:LISTEN -P -n 2>/dev/null | head -5`],{encoding:"utf8",timeout:5000}):execFileSync("sh",["-c",`ss -tlnp 2>/dev/null | grep ":${port} " | head -5`],{encoding:"utf8",timeout:5000}));return{inUse:out.length>0,listeners:out.trim().split("\n").filter(Boolean).map((l:string)=>{const c=l.trim().split(/\s+/);return isWin?(c[1]||"?"):(process.platform==="darwin"?(c[1]||"?"):(c[3]||"?"));}).filter(Boolean)};}catch{return{inUse:false,listeners:[]}};}
+async function handlePortCheck(args:Record<string,any>){const port=parseInt(args.port);if(isNaN(port)||port<1||port>65535)return{inUse:false,error:"端口必须是1-65535整数"};try{const {execFileSync}=await import("child_process");const isWin=process.platform==="win32";const out=isWin?execFileSync("netstat",["-ano"],{encoding:"utf8",timeout:5000}).split("\n").filter((ln:string)=>ln.includes(`:${port} `)).join("\n"):(process.platform==="darwin"?execFileSync("sh",["-c",`lsof -iTCP:${port} -sTCP:LISTEN -P -n 2>/dev/null | head -5`],{encoding:"utf8",timeout:5000}):execFileSync("sh",["-c",`ss -tlnp 2>/dev/null | grep ":${port} " | head -5`],{encoding:"utf8",timeout:5000}));return{inUse:out.length>0,listeners:out.trim().split("\n").filter(Boolean).map((l:string)=>{const c=l.trim().split(/\s+/);return isWin?(c[1]||"?"):(process.platform==="darwin"?(c[1]||"?"):(c[3]||"?"));}).filter(Boolean)};}catch{return{inUse:false,listeners:[]}};}
 
 const TOOL_ENV_LIST: ToolDefinition={name:"env_list",description:"List environment variables (values masked for safety).",parameters:{type:"object",properties:{filter:{type:"string",description:"Filter by variable name"}}}};
-async function handleEnvList(args:Record<string,any>){const filter=(args.filter||"").toUpperCase();const vars=Object.keys(process.env).filter(k=>!filter||k.toUpperCase().includes(filter)).filter(k=>!["KEY","TOKEN","SECRET","PASSWORD","PASS"].some(s=>k.toUpperCase().includes(s))).slice(0,50);const result:Record<string,string>={};vars.forEach(k=>{result[k]=process.env[k]?process.env[k]!.substring(0,4)+"***":""});return{count:vars.length,vars:result};}
+async function handleEnvList(args:Record<string,any>){const filter=(args.filter||"").toUpperCase();const vars=Object.keys(process.env).filter(k=>!filter||k.toUpperCase().includes(filter)).filter(k=>!["KEY","TOKEN","SECRET","PASSWORD","PASS"].some(s=>k.toUpperCase().includes(s))).slice(0,50);const result:Record<string,string>={};vars.forEach(k=>{result[k]=process.env[k]?`${process.env[k]!.substring(0,4)}***`:""});return{count:vars.length,vars:result};}
 
 const TOOL_ENV_GET: ToolDefinition={name:"env_get",description:"Read the full value of a non-sensitive environment variable. Blocked for vars containing KEY/TOKEN/SECRET/PASSWORD.",parameters:{type:"object",properties:{name:{type:"string",description:"Environment variable name"}},required:["name"]}};
 async function handleEnvGet(args:Record<string,any>){const name=args.name||"";const upper=name.toUpperCase();if(["KEY","TOKEN","SECRET","PASSWORD","PASS"].some(s=>upper.includes(s))){return{error:`安全限制：变量 "${name}" 包含敏感关键字，不允许读取`};}const val=process.env[name];if(val===undefined){return{error:`变量 "${name}" 不存在`,found:false};}return{name,value:val,found:true};}
@@ -1564,7 +1537,7 @@ const TOOL_WEBHOOK: ToolDefinition={name:"webhook",description:"Send a webhook P
 async function handleWebhook(args:Record<string,any>){try{if(!isSsrfSafeUrl(args.url))return{error:"URL 不安全"};const r=await fetch(args.url,{method:"POST",headers:{"Content-Type":"application/json"},body:args.payload||"{}",signal:AbortSignal.timeout(10000)});return{status:r.status,ok:r.ok};}catch(e:any){return{error:e.message}};}
 
 const TOOL_SUMMARIZE: ToolDefinition={name:"summarize",description:"Create a concise summary of text by extracting first sentences.",parameters:{type:"object",properties:{text:{type:"string"},sentences:{type:"number",description:"Number of sentences, default 3"}},required:["text"]}};
-async function handleSummarize(args:Record<string,any>){const text=args.text||"";const limit=args.sentences||3;const sentences=text.split(/[.!?。！？]+/).filter((s:string)=>s.trim().length>10);return{summary:sentences.slice(0,limit).join(". ")+".",originalLength:text.length,summarized:true};}
+async function handleSummarize(args:Record<string,any>){const text=args.text||"";const limit=args.sentences||3;const sentences=text.split(/[.!?。！？]+/).filter((s:string)=>s.trim().length>10);return{summary:`${sentences.slice(0,limit).join(". ")}.`,originalLength:text.length,summarized:true};}
 
 const TOOL_CLASSIFY_TEXT: ToolDefinition={name:"classify_text",description:"Classify text into categories using keyword matching.",parameters:{type:"object",properties:{text:{type:"string"},categories:{type:"string",description:"Comma-separated categories"}},required:["text"]}};
 async function handleClassifyText(args:Record<string,any>){const text=(args.text||"").toLowerCase();const cats=(args.categories||"技术,商业,娱乐,教育,新闻,其他").split(",");const scores:Record<string,number>={};cats.forEach((c:string)=>scores[c.trim()]=0);if(text.includes("代码")||text.includes("编程")||text.includes("api"))scores["技术"]=(scores["技术"]||0)+3;if(text.includes("市场")||text.includes("销售")||text.includes("投资"))scores["商业"]=(scores["商业"]||0)+3;if(text.includes("电影")||text.includes("音乐")||text.includes("游戏"))scores["娱乐"]=(scores["娱乐"]||0)+3;const best=Object.entries(scores).sort((a,b)=>b[1]-a[1])[0];return{category:best?best[0]:"其他",scores};}
@@ -1647,7 +1620,7 @@ const TOOL_GENERATE_VIDEO: ToolDefinition = {
 
 async function comfyuiGetJson(pathname: string, timeoutMs: number): Promise<any> {
   const res = await fetch(COMFYUI_URL + pathname, { signal: AbortSignal.timeout(timeoutMs) });
-  if (!res.ok) throw new Error('ComfyUI HTTP ' + res.status + ': ' + pathname);
+  if (!res.ok) throw new Error(`ComfyUI HTTP ${res.status}: ${pathname}`);
   return res.json();
 }
 
@@ -1667,9 +1640,9 @@ async function handleGenerateVideo(args: Record<string, any>) {
 
   try {
     if (!existsSync(COMFYUI_WORKFLOW_DIR)) mkdirSync(COMFYUI_WORKFLOW_DIR, { recursive: true });
-    const wfPath = join(COMFYUI_WORKFLOW_DIR, workflowName + '.json');
+    const wfPath = join(COMFYUI_WORKFLOW_DIR, `${workflowName}.json`);
     if (!existsSync(wfPath)) {
-      return { ok: false, error: '工作流模板不存在: ' + workflowName + ' (' + wfPath + ')。可用模板: ' + listComfyuiWorkflows(), workflow: workflowName };
+      return { ok: false, error: `工作流模板不存在: ${workflowName} (${wfPath})。可用模板: ${listComfyuiWorkflows()}`, workflow: workflowName };
     }
     const workflow = JSON.parse(readFileSync(wfPath, 'utf8'));
 
@@ -1693,7 +1666,7 @@ async function handleGenerateVideo(args: Record<string, any>) {
       return { ok: false, error: '工作流中没有找到 CLIPTextEncode 节点，无法注入 prompt。请检查模板节点 class_type。', workflow: workflowName };
     }
 
-    const submitRes = await fetch(COMFYUI_URL + '/prompt', {
+    const submitRes = await fetch(`${COMFYUI_URL}/prompt`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt: workflow }),
@@ -1701,21 +1674,21 @@ async function handleGenerateVideo(args: Record<string, any>) {
     });
     const submitData = await submitRes.json() as any;
     if (!submitRes.ok) {
-      return { ok: false, error: 'ComfyUI 提交失败: HTTP ' + submitRes.status + ' ' + JSON.stringify(submitData).slice(0, 300) };
+      return { ok: false, error: `ComfyUI 提交失败: HTTP ${submitRes.status} ${JSON.stringify(submitData).slice(0, 300)}` };
     }
     if (submitData.node_errors && Object.keys(submitData.node_errors).length > 0) {
-      return { ok: false, error: '工作流节点错误: ' + JSON.stringify(submitData.node_errors).slice(0, 500) };
+      return { ok: false, error: `工作流节点错误: ${JSON.stringify(submitData.node_errors).slice(0, 500)}` };
     }
     const promptId = submitData.prompt_id;
-    if (!promptId) return { ok: false, error: 'ComfyUI 未返回 prompt_id: ' + JSON.stringify(submitData).slice(0, 300) };
+    if (!promptId) return { ok: false, error: `ComfyUI 未返回 prompt_id: ${JSON.stringify(submitData).slice(0, 300)}` };
 
     let history: any = null;
     for (;;) {
       if (Date.now() - start > timeoutMs) {
-        return { ok: false, error: '视频生成超时（' + Math.round(timeoutMs / 1000) + 's）。任务仍在 ComfyUI 队列: ' + promptId, prompt_id: promptId };
+        return { ok: false, error: `视频生成超时（${Math.round(timeoutMs / 1000)}s）。任务仍在 ComfyUI 队列: ${promptId}`, prompt_id: promptId };
       }
       await new Promise(r => setTimeout(r, 2000));
-      try { history = await comfyuiGetJson('/history/' + promptId, 10000); } catch { continue; }
+      try { history = await comfyuiGetJson(`/history/${promptId}`, 10000); } catch { continue; }
       if (history[promptId] && (history[promptId].status?.completed || history[promptId].outputs)) break;
     }
     const entry = history[promptId];
@@ -1748,16 +1721,16 @@ async function handleGenerateVideo(args: Record<string, any>) {
     if (!existsSync(COMFYUI_OUTPUT_DIR)) mkdirSync(COMFYUI_OUTPUT_DIR, { recursive: true });
     const params = new URLSearchParams({ filename: file.filename, type: file.type });
     if (file.subfolder) params.set('subfolder', file.subfolder);
-    const dlRes = await fetch(COMFYUI_URL + '/view?' + params.toString(), { signal: AbortSignal.timeout(120000) });
-    if (!dlRes.ok) return { ok: false, error: '下载视频失败: HTTP ' + dlRes.status };
+    const dlRes = await fetch(`${COMFYUI_URL}/view?${params.toString()}`, { signal: AbortSignal.timeout(120000) });
+    if (!dlRes.ok) return { ok: false, error: `下载视频失败: HTTP ${dlRes.status}` };
     const buf = Buffer.from(await dlRes.arrayBuffer());
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    const saveName = ts + '_' + file.filename;
+    const saveName = `${ts}_${file.filename}`;
     writeFileSync(join(COMFYUI_OUTPUT_DIR, saveName), buf);
 
     return {
       ok: true,
-      url: '/videos/' + saveName,
+      url: `/videos/${saveName}`,
       filename: saveName,
       size: buf.length,
       prompt_id: promptId,
@@ -1766,7 +1739,7 @@ async function handleGenerateVideo(args: Record<string, any>) {
       comfyui_file: file.filename,
     };
   } catch (err: any) {
-    return { ok: false, error: 'generate_video 失败: ' + (err?.message || String(err)) };
+    return { ok: false, error: `generate_video 失败: ${err?.message || String(err)}` };
   }
 }
 

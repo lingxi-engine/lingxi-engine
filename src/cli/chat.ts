@@ -214,7 +214,7 @@ async function approve(id: string) {
 function handleCommand(text: string, ws: WebSocket, rl: readline.Interface) {
   const parts = text.slice(1).split(' ');
   const cmd = parts[0];
-  const rest = parts.slice(1).join(' ');
+  void (parts.slice(1).join(' '));
 
   switch (cmd) {
     case 'exit':
@@ -224,15 +224,15 @@ function handleCommand(text: string, ws: WebSocket, rl: readline.Interface) {
       break;
       
     case 'inbox':
-      inbox();
+      void inbox().catch((e: any) => console.error('读取收件箱失败:', e?.message || e));
       break;
       
     case 'skills':
-      skills();
+      void skills().catch((e: any) => console.error('读取技能列表失败:', e?.message || e));
       break;
       
     case 'approve':
-      if (parts[1]) approve(parts[1]);
+      if (parts[1]) void approve(parts[1]).catch((e: any) => console.error('批准失败:', e?.message || e));
       else console.log('用法: /approve <id>');
       rl.prompt();
       break;
@@ -263,16 +263,16 @@ function getArg(flag: string): string | undefined {
 
 switch (command) {
   case 'chat':
-    chat();
+    void chat().catch((e: any) => { console.error('chat 失败:', e?.message || e); process.exit(1); });
     break;
   case 'inbox':
-    inbox();
+    void inbox().catch((e: any) => { console.error('读取收件箱失败:', e?.message || e); process.exit(1); });
     break;
   case 'skills':
-    skills();
+    void skills().catch((e: any) => { console.error('读取技能列表失败:', e?.message || e); process.exit(1); });
     break;
   case 'approve':
-    if (args[1]) approve(args[1]);
+    if (args[1]) void approve(args[1]).catch((e: any) => { console.error('批准失败:', e?.message || e); process.exit(1); });
     else console.log('用法: lingxi approve <id>');
     break;
   case 'help':

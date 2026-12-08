@@ -3,9 +3,9 @@
  * Slack Bot，支持频道和私聊，Socket Mode
  */
 
-import { MessageRouter } from '../core/router.js';
-import { AgentManager } from '../agents/manager.js';
-import { DB } from '../storage/db.js';
+import type { AgentManager } from '../agents/manager.js';
+import type { MessageRouter } from '../core/router.js';
+import type { DB } from '../storage/db.js';
 
 export interface SlackConfig {
   botToken: string;      // xoxb-...
@@ -46,7 +46,7 @@ export class SlackAdapter {
         console.error('[Slack] Token 验证失败:', data.error);
         return false;
       }
-      console.log('[Slack] 已认证: ' + data.user);
+      console.log(`[Slack] 已认证: ${data.user}`);
       this.running = true;
       
       // 如果有 appToken，用 Socket Mode（需要 WebSocket）
@@ -96,7 +96,7 @@ export class SlackAdapter {
       if (!agent) return { ok: true };
       
       try {
-        const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, 'slack-' + msg.ts);
+        const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, `slack-${msg.ts}`);
         if (reply) {
           await this.sendReply(msg.channel, reply);
         }

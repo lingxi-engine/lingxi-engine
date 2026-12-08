@@ -1,14 +1,15 @@
 /**
  * 灵犀引擎 V7 — 持久身份模块
- * 
+ *
  * 功能：邮箱+密码注册、数字ID登录、JWT签发、密码重置
  * 邮件发送暂用日志输出（mock），后续接 SMTP 适配器
  */
 
-import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
+import jwt, { type Algorithm } from 'jsonwebtoken';
 import * as db from '../storage/db.js';
+import { ensureSessionKeySchema, findSessionByRefreshToken, hashRefreshTokenKey } from '../storage/session-key.js';
 
 // ── 配置（从 .env 读取）──
 
@@ -56,6 +57,16 @@ export interface JwtPayload {
   roles: string[];
 }
 
+/**
+ * 2026-12-03 审查 P2-12：显式限制 JWT 算法，杜绝 alg:none / 算法混淆。
+ * 默认只接受 HS256（与 jwt.sign 默认一致）；若云平台用其它 HMAC 算法签发回退 token，
+ * 用 JWT_ALGORITHMS=HS256,HS384,HS512 放宽。非对称算法（RS/ES）一律不接受，因为密钥是字符串。
+ */
+const JWT_ALGORITHMS = (process.env.JWT_ALGORITHMS || 'HS256')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean) as Algorithm[];
+
 export function signAccessToken(payload: { sub: string; numeric_id: number; sid: string; roles?: string[] }): string {
   return jwt.sign(
     {
@@ -65,15 +76,16 @@ export function signAccessToken(payload: { sub: string; numeric_id: number; sid:
       roles: payload.roles || ['user'],
     },
     getJwtSecret(),
-    { expiresIn: JWT_EXPIRES_IN }
+    { expiresIn: JWT_EXPIRES_IN, algorithm: JWT_ALGORITHMS[0] }
   );
 }
 
 let _fallbackWarned = false;
+
 export function verifyAccessToken(token: string): JwtPayload | null {
   // 1. 优先用主密钥验证
   try {
-    return jwt.verify(token, getJwtSecret()) as JwtPayload;
+    return jwt.verify(token, getJwtSecret(), { algorithms: JWT_ALGORITHMS }) as JwtPayload;
   } catch { /* 主密钥不匹配，再尝试回退密钥 */ }
 
   // 2. 回退密钥（JWT_SECRET_FALLBACKS 逗号分隔，用于接受云平台签发的 token）。仅在显式配置时启用。
@@ -81,13 +93,13 @@ export function verifyAccessToken(token: string): JwtPayload | null {
   if (fallbacks.length === 0) return null;
   if (!_fallbackWarned) {
     _fallbackWarned = true;
-    console.warn('[auth] 警告：已配置 ' + fallbacks.length + ' 个 JWT 回退密钥，回退密钥签发的 token 将被接受。请确保来源可信，生产环境建议尽快轮换并清空 JWT_SECRET_FALLBACKS。');
+    console.warn(`[auth] 警告：已配置 ${fallbacks.length} 个 JWT 回退密钥，回退密钥签发的 token 将被接受。请确保来源可信，生产环境建议尽快轮换并清空 JWT_SECRET_FALLBACKS。`);
   }
   // 可选：要求回退 token 携带指定 issuer，防止主密钥格式的 token 被回退密钥误放行（默认不强制，保持兼容）
   const expectedIssuer = process.env.JWT_FALLBACK_ISSUER || '';
   for (const secret of fallbacks) {
     try {
-      const payload = jwt.verify(token, secret) as JwtPayload & { iss?: string };
+      const payload = jwt.verify(token, secret, { algorithms: JWT_ALGORITHMS }) as JwtPayload & { iss?: string };
       if (expectedIssuer && payload.iss !== expectedIssuer) continue; // issuer 不符 → 拒绝
       return payload;
     } catch { /* 尝试下一个密钥 */ }
@@ -97,7 +109,7 @@ export function verifyAccessToken(token: string): JwtPayload | null {
 
 // ── 注册 ──
 
-export function register(input: RegisterInput): { user: any; agent?: any; verificationToken: string } {
+export async function register(input: RegisterInput): Promise<{ user: any; agent?: any; verificationToken: string }> {
   const { email, password, displayName, inviteCode, agentBinding } = input;
 
   // 1. 校验
@@ -123,7 +135,7 @@ export function register(input: RegisterInput): { user: any; agent?: any; verifi
   // 4. 分配 ID
   const numericId = db.nextNumericId();
   const userId = String(numericId);
-  const passwordHash = bcrypt.hashSync(password, BCRYPT_ROUNDS);
+  const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS); // 2026-12-05: async hash, cost=12 sync blocked the event loop 200-400ms
 
   // 5. 创建用户
   const user = db.createFullUser({
@@ -149,7 +161,7 @@ export function register(input: RegisterInput): { user: any; agent?: any; verifi
   console.log(`[AUTH] 验证邮件 → ${email}，链接: /api/auth/verify-email?token=***（已脱敏）`);
 
   // 8. 灵犀引擎自动绑定（C 选项）
-  let agent: any = undefined;
+  const agent: any = undefined;
   if (agentBinding === 'auto_default') {
     // AgentManager 在 index.ts 路由层做绑定，这里只标记
   }
@@ -189,7 +201,7 @@ export async function loginWithEmail(email: string, password: string): Promise<L
       console.log('[Auth] DEV_AUTO_VERIFY: 自动验证邮箱', user.email, '(status 保持 online)');
     } catch (e) { console.warn('[Auth] 自动验证失败:', (e as Error).message); }
   }
-  if (!bcrypt.compareSync(password, user.password_hash)) throw new Error('邮箱或密码错误');
+  if (!(await bcrypt.compare(password, user.password_hash))) throw new Error('邮箱或密码错误'); // 2026-12-03 审查 P1-7：异步比对，不阻塞事件循环
   if (!user.email_verified && process.env.NODE_ENV === 'production') throw new Error('邮箱未验证，请先验证邮箱');
 
   return _createSession(user);
@@ -216,18 +228,19 @@ export async function loginWithUsernameOrEmail(identifier: string, password: str
       user.email_verified = 1;
     } catch (e) { console.warn('[Auth] 自动验证失败:', (e as Error).message); }
   }
-  if (!bcrypt.compareSync(password, user.password_hash)) throw new Error('邮箱或密码错误');
+  if (!(await bcrypt.compare(password, user.password_hash))) throw new Error('邮箱或密码错误'); // 2026-12-03 审查 P1-7：异步比对，不阻塞事件循环
   if (!user.email_verified && process.env.NODE_ENV === 'production') throw new Error('邮箱未验证，请先验证邮箱');
   return _createSession(user);
 }
 
 // ── 登录（数字 ID + 密码）──
+// 2026-12-04：改为异步 bcrypt.compare（原来是 compareSync，cost=12 单次会阻塞事件循环 200~400ms）
 
-export function loginWithNumericId(numericId: number, password: string): LoginResult {
+export async function loginWithNumericId(numericId: number, password: string): Promise<LoginResult> {
   const user = db.getUserByNumericId(numericId);
   if (!user) throw new Error('ID或密码错误');
   if (!user.password_hash) throw new Error('该账号未设置密码');
-  if (!bcrypt.compareSync(password, user.password_hash)) throw new Error('ID或密码错误');
+  if (!(await bcrypt.compare(password, user.password_hash))) throw new Error('ID或密码错误');
   if (!user.email_verified && process.env.NODE_ENV === 'production') throw new Error('邮箱未验证，请先验证邮箱');
 
   return _createSession(user);
@@ -260,7 +273,7 @@ export function forgotPassword(email: string): { sent: boolean } {
 
 // ── 重置密码 ──
 
-export function resetPassword(token: string, newPassword: string): void {
+export async function resetPassword(token: string, newPassword: string): Promise<void> {
   if (!newPassword || newPassword.length < 6) throw new Error('密码至少6位');
 
   const record = db.getVerificationToken(token);
@@ -268,7 +281,7 @@ export function resetPassword(token: string, newPassword: string): void {
   if (record.type !== 'password_reset') throw new Error('token 类型错误');
   if (record.expires_at < Date.now()) throw new Error('重置链接已过期');
 
-  const newHash = bcrypt.hashSync(newPassword, BCRYPT_ROUNDS);
+  const newHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS); // 2026-12-05: async hash
   db.updateUserPassword(record.user_id, newHash);
   // 改密时撤销该用户所有活跃会话，防止旧 refresh_token 继续使用
   db.revokeUserSessions(record.user_id);
@@ -277,11 +290,13 @@ export function resetPassword(token: string, newPassword: string): void {
 
 // ── 刷新 token ──
 // 修复 v2-P0-N2：用 refreshToken + bcrypt compare 找到 session
-export function refreshAccessToken(refreshToken: string): { accessToken: string; refreshToken: string } {
+// 2026-12-04：改异步 + SHA-256 查找键（见 storage/session-key.ts），
+//   原来是「最多 1000 条会话 × bcrypt.compareSync」，会话一多就同步阻塞事件循环。
+export async function refreshAccessToken(refreshToken: string): Promise<{ accessToken: string; refreshToken: string }> {
   if (!refreshToken || typeof refreshToken !== 'string') {
     throw new Error('缺少 refresh_token');
   }
-  const session = db.getActiveSessionByToken(refreshToken);
+  const session = await findSessionByRefreshToken(refreshToken);
   if (!session) throw new Error('会话无效或已过期');
 
   const user = db.getUser(session.user_id);
@@ -289,8 +304,9 @@ export function refreshAccessToken(refreshToken: string): { accessToken: string;
 
   // 滚动刷新：发一个新的 refresh token，撤销旧的（防止 token 泄漏后无限使用）
   const newRefreshToken = crypto.randomBytes(48).toString('base64url');
-  const newRefreshHash = bcrypt.hashSync(newRefreshToken, 4); // 这个 sync 调用只发生在 30 天一次的 refresh，频率极低，可接受
+  const newRefreshHash = await bcrypt.hash(newRefreshToken, 4); // 这个 sync 调用只发生在 30 天一次的 refresh，频率极低，可接受
   db.rotateUserSession(session.id, newRefreshHash);
+  _backfillSessionKey(session.id, newRefreshToken);
 
   return {
     accessToken: signAccessToken({
@@ -310,10 +326,10 @@ export function logout(sessionId: string): void {
 
 // ── 内部：创建会话 + 签 JWT ──
 
-function _createSession(user: any): LoginResult {
+async function _createSession(user: any): Promise<LoginResult> {
   const sessionId = `session-${crypto.randomUUID()}`;
   const refreshToken = crypto.randomBytes(48).toString('base64url');
-  const refreshTokenHash = bcrypt.hashSync(refreshToken, 4);
+  const refreshTokenHash = await bcrypt.hash(refreshToken, 4);
   const expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000; // 30 天
 
   db.createUserSession({
@@ -323,6 +339,7 @@ function _createSession(user: any): LoginResult {
     deviceInfo: '', // 前端传
     expiresAtMs: expiresAt,
   });
+  _backfillSessionKey(sessionId, refreshToken);
 
   db.updateUserStatus(user.id, 'online');
 
@@ -343,4 +360,19 @@ function _createSession(user: any): LoginResult {
       emailVerified: !!user.email_verified,
     },
   };
+}
+
+/**
+ * 内部：把 refresh_token 的 SHA-256 查找键写回会话行（O(1) 查找用）。
+ * 失败不影响登录：下次 refresh 会走 session-key 的兜底扫描并自动回填。
+ */
+function _backfillSessionKey(sessionId: string, refreshToken: string): void {
+  try {
+    if (!ensureSessionKeySchema()) return;
+    db.getDB()
+      .prepare('UPDATE user_sessions SET refresh_token_key = ? WHERE id = ?')
+      .run(hashRefreshTokenKey(refreshToken), sessionId);
+  } catch (e: any) {
+    console.warn('[auth] 写入 refresh_token_key 失败（下次 refresh 走兜底扫描）:', e?.message || e);
+  }
 }

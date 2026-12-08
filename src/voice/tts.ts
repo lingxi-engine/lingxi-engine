@@ -63,7 +63,7 @@ export class TTSManager {
     const tmpFile = join(tmpdir(), `tts_${Date.now()}.mp3`);
     try {
       return await new Promise((resolve) => {
-        execFile('edge-tts', ['--voice', this.edgeVoice, '--text', text, '--write-media', tmpFile], { timeout: 30000 }, async (err: any) => {
+        execFile('edge-tts', ['--voice', this.edgeVoice, '--text', text, '--write-media', tmpFile], { timeout: 30000 }, (err: any) => { void (async () => {
           if (err) {
             resolve({ ok: false, error: `edge-tts 错误: ${err.message}。请安装: pip install edge-tts` });
             return;
@@ -76,7 +76,7 @@ export class TTSManager {
           } catch (e: any) {
             resolve({ ok: false, error: `读取音频文件失败: ${e.message}` });
           }
-        });
+        })(); });
       });
     } catch (err: any) {
       return { ok: false, error: `Edge TTS 错误: ${err.message}` };

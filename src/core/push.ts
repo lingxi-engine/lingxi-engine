@@ -128,22 +128,18 @@ export class PushNotificationManager {
   private async sendFCM(sub: PushSubscription, title: string, body: string, data?: any) {
     if (!this.fcmServerKey) return;
     
-    try {
-      await fetch('https://fcm.googleapis.com/fcm/send', {
-        method: 'POST',
-        headers: {
-          'Authorization': `key=${this.fcmServerKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          to: sub.endpoint,
-          notification: { title, body, icon: 'ic_stat_icon', color: '#4a9eff' },
-          data: data || {},
-        }),
-      });
-    } catch (err: any) {
-      throw err;
-    }
+    await fetch('https://fcm.googleapis.com/fcm/send', {
+      method: 'POST',
+      headers: {
+        'Authorization': `key=${this.fcmServerKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        to: sub.endpoint,
+        notification: { title, body, icon: 'ic_stat_icon', color: '#4a9eff' },
+        data: data || {},
+      }),
+    });
   }
 
   /**
@@ -155,35 +151,31 @@ export class PushNotificationManager {
     const authKey = process.env.PUSH_APNS_KEY;
     if (!teamId || !keyId || !authKey) return;
 
-    try {
-      // 生成 APNs JWT（ES256 签名）
-      const jwtLib = await import('jsonwebtoken');
-      const signFn: any = jwtLib.default || jwtLib;
-      const now = Math.floor(Date.now() / 1000);
-      const jwt = signFn.sign(
-        { iss: teamId, iat: now },
-        authKey.replace(/\\n/g, '\n'),
-        { algorithm: 'ES256', keyid: keyId }
-      );
+    // 生成 APNs JWT（ES256 签名）
+    const jwtLib = await import('jsonwebtoken');
+    const signFn: any = jwtLib.default || jwtLib;
+    const now = Math.floor(Date.now() / 1000);
+    const jwt = signFn.sign(
+      { iss: teamId, iat: now },
+      authKey.replace(/\\n/g, '\n'),
+      { algorithm: 'ES256', keyid: keyId }
+    );
 
-      const payload = JSON.stringify({
-        aps: { alert: { title, body }, sound: 'default', badge: 1 },
-        data: data || {},
-      });
+    const payload = JSON.stringify({
+      aps: { alert: { title, body }, sound: 'default', badge: 1 },
+      data: data || {},
+    });
 
-      await fetch(`https://api.push.apple.com/3/device/${sub.endpoint}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'authorization': `bearer ${jwt}`,
-          'apns-topic': 'com.lingxi.engine',
-          'apns-push-type': 'alert',
-        },
-        body: payload,
-      });
-    } catch (err: any) {
-      throw err;
-    }
+    await fetch(`https://api.push.apple.com/3/device/${sub.endpoint}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'authorization': `bearer ${jwt}`,
+        'apns-topic': 'com.lingxi.engine',
+        'apns-push-type': 'alert',
+      },
+      body: payload,
+    });
   }
 
   /**

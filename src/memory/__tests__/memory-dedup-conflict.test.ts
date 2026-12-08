@@ -4,7 +4,6 @@
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
-import { MinHash, LSHIndex, SemanticDedup } from '../semantic-dedup.js';
 import { 
   RuleBasedConflictDetector, 
   FactConflictDetector, 
@@ -12,6 +11,7 @@ import {
   type FactEntry,
   type ConflictResult 
 } from '../fact-conflict-detector.js';
+import { MinHash, LSHIndex, SemanticDedup } from '../semantic-dedup.js';
 
 describe('MinHash', () => {
   it('相同文本签名一致', () => {

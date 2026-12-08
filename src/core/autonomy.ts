@@ -128,9 +128,9 @@ export function inferRemainingWork(lastText: string): string {
   if (pending.length > 0) {
     const list = pending.slice(-8);
     return (
-      '\n\n【上一轮汇报中列出的未完成项】\n' +
-      list.map((s, i) => (i + 1) + '. ' + s).join('\n') +
-      '\n请直接逐条执行，不要再列清单。'
+      `\n\n【上一轮汇报中列出的未完成项】\n${ 
+      list.map((s, i) => `${i + 1}. ${s}`).join('\n') 
+      }\n请直接逐条执行，不要再列清单。`
     );
   }
 
@@ -138,8 +138,8 @@ export function inferRemainingWork(lastText: string): string {
   const todoMatch = t.match(/(?:下一步|接下来|待办|剩余|尚未|还没|未完成|需要做)[：:\s]*([^\n]+)/);
   if (todoMatch && todoMatch[1]) {
     return (
-      '\n\n【上一轮列出的下一步】' + todoMatch[1].trim().slice(0, 300) +
-      '\n请直接执行。'
+      `\n\n【上一轮列出的下一步】${todoMatch[1].trim().slice(0, 300) 
+      }\n请直接执行。`
     );
   }
 

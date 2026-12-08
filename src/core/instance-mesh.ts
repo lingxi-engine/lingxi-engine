@@ -12,13 +12,14 @@
  *     断开自动回退 relay。开关 MESH_P2P=0 关闭。
  */
 
-import WebSocket from 'ws';
-import { hostname, networkInterfaces } from 'os';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { hostname, networkInterfaces } from 'os';
 import { join } from 'path';
-import { P2PManager, type P2PSignal } from '../net/p2p-link.js';
+import WebSocket from 'ws';
 import { setMeshInstanceIdProvider } from '../net/lan-discovery.js';
+import { P2PManager, type P2PSignal } from '../net/p2p-link.js';
 import { getDataDir } from '../storage/db.js';
+import { signMeshMessage } from './mesh-security.js';
 
 let wsSocket: WebSocket | null = null;
 let instanceId: string = '';
@@ -76,9 +77,9 @@ function generateInstanceId(): string {
     try {
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
       writeFileSync(file, JSON.stringify({ instanceId: id, createdAt: Date.now() }, null, 2));
-    } catch (_e) { /* 落盘失败则退化为进程内随机，不阻塞启动 */ }
+    } catch { /* 落盘失败则退化为进程内随机，不阻塞启动 */ }
     return id;
-  } catch (_e) {
+  } catch {
     const h = hostname().replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toLowerCase();
     const r = Math.random().toString(36).slice(2, 6);
     return `lingxi-${h}-${r}`;
@@ -175,7 +176,6 @@ export async function initP2P(opts: {
     p2p.getSignData = (payload: any) => {
       const privateKey = opts.getPrivateKey!();
       if (!privateKey) return null;
-      const { signMeshMessage } = require('../core/mesh-security.js');
       const signature = signMeshMessage(payload, privateKey);
       return { signature, publicKey: p2pKeyProvider ? p2pKeyProvider() : '' };
     };
@@ -255,7 +255,7 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
       console.log('[Mesh] 握手完成 ✅');
       // 握手成功后立即发一次心跳
       const platformUrl = platformWsUrl.replace('/mesh', '').replace('ws://', 'http://').replace('wss://', 'https://');
-      sendHeartbeat(platformUrl, token, port, agents);
+      void sendHeartbeat(platformUrl, token, port, agents);
       // P2P：握手完成后尝试广播公钥 + 向在线 peers 建 DataChannel
       if (p2p?.isReady()) bootstrapP2P();
     }
@@ -278,7 +278,7 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
       const rpcId = String((msg as any).rpcId || '');
       const rpcPath = String((msg as any).path || '');
       const from = String(msg.fromInstance || '');
-      (async () => {
+      void (async () => {
         let result: any;
         try {
           if (!onLanRpc) result = { error: '本引擎未启用 LAN-RPC' };
@@ -324,7 +324,7 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
     }
   });
 
-  wsSocket.on('close', (code, reason) => {
+  wsSocket.on('close', (code, _reason) => {
     reconnectAttempt++;
     const delay = Math.min(5000 * Math.pow(2, reconnectAttempt - 1), MAX_RECONNECT_DELAY);
     console.log(`[Mesh] WebSocket 断开 (${code}), ${delay / 1000}秒后重连 (第${reconnectAttempt}次)...`);
@@ -362,7 +362,7 @@ export function sendLanRpc(toMeshInstance: string, path: string, body: any, time
       reject(new Error('Mesh 未连接，无法跨公网调用'));
       return;
     }
-    const rpcId = 'rpc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    const rpcId = `rpc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const timer = setTimeout(() => {
       pendingLanRpc.delete(rpcId);
       reject(new Error(`Mesh RPC 超时 (${timeoutMs}ms): ${path}`));
@@ -389,8 +389,8 @@ export function sendLanRpc(toMeshInstance: string, path: string, body: any, time
 export async function findMeshUserByNumericId(numericId: number): Promise<{ instanceId: string; userId: string; numericId: number; displayName: string; lanIp?: string; port?: number } | null> {
   if (!meshPlatformUrl || !meshToken) return null;
   try {
-    const r = await fetch(meshPlatformUrl.replace(/\/$/, '') + '/api/instances/find-user?numericId=' + encodeURIComponent(String(numericId)), {
-      headers: { 'Authorization': 'Bearer ' + meshToken },
+    const r = await fetch(`${meshPlatformUrl.replace(/\/$/, '')}/api/instances/find-user?numericId=${encodeURIComponent(String(numericId))}`, {
+      headers: { 'Authorization': `Bearer ${meshToken}` },
       signal: AbortSignal.timeout(8000),
     });
     if (!r.ok) return null;
@@ -475,7 +475,7 @@ export function startInstanceMesh(
   instanceId = generateInstanceId();
   // 2026-11-30: 把 Mesh 实例 ID 注入 lan-discovery，供 LAN_DISCOVERY=off 时
   // getLanInstanceId() 兜底（否则跨实例好友/私聊/群组的实例命名空间全为空串）
-  try { setMeshInstanceIdProvider(() => instanceId); } catch (_e) {}
+  try { setMeshInstanceIdProvider(() => instanceId); } catch {}
   meshVersion = version || '0.0.0';
   meshPlatformUrl = platformUrl;
   meshToken = token;
@@ -484,17 +484,17 @@ export function startInstanceMesh(
   console.log(`[Mesh] AI agents: ${agents.join(', ') || '无'}`);
 
   // 平台 WebSocket mesh URL: http://... -> ws://... 的 /mesh 路径
-  const platformWsUrl = platformUrl
+  const platformWsUrl = `${platformUrl
     .replace('https://', 'ws://')
     .replace('http://', 'ws://')
-    .replace(/\/$/, '') + '/mesh';
+    .replace(/\/$/, '')}/mesh`;
 
   connectMesh(platformWsUrl, token, port, agents);
 
   // 每30秒发送心跳（带用户列表，解决 Mesh 重启后 userRegistry 清空问题）
   heartbeatTimer = setInterval(() => {
     const users = _getUsersForHeartbeat ? _getUsersForHeartbeat() : [];
-    sendHeartbeat(platformUrl, token, port, agents, users);
+    void sendHeartbeat(platformUrl, token, port, agents, users);
   }, 30000);
 }
 

@@ -8,7 +8,7 @@
  */
 
 import { readFileSync, writeFileSync, existsSync, renameSync, copyFileSync } from 'fs';
-import { join, resolve } from 'path';
+import { join } from 'path';
 
 export interface SessionInfo {
   id: string;           // 会话 ID
@@ -73,8 +73,8 @@ export class SessionManager {
   /** 保存到磁盘（P2-3: 原子写入 —— 先写临时文件再 rename 覆盖，覆盖前备份 .bak） */
   save(): void {
     try {
-      const tmpPath = this.storePath + '.tmp';
-      const bakPath = this.storePath + '.bak';
+      const tmpPath = `${this.storePath}.tmp`;
+      const bakPath = `${this.storePath}.bak`;
       writeFileSync(tmpPath, JSON.stringify(this.store, null, 2), 'utf8');
       if (existsSync(this.storePath)) {
         try { copyFileSync(this.storePath, bakPath); } catch { /* 备份失败不影响主保存 */ }
@@ -87,7 +87,7 @@ export class SessionManager {
 
   /** 从磁盘加载（P2-3: 主文件损坏时回退 .bak 备份） */
   private load(): SessionStore {
-    const bakPath = this.storePath + '.bak';
+    const bakPath = `${this.storePath}.bak`;
     if (existsSync(this.storePath)) {
       try {
         const raw = readFileSync(this.storePath, 'utf8');
@@ -207,7 +207,7 @@ export class SessionManager {
     if (!session) {
       // 自动创建
       session = this.create({
-        id: 'sess-' + chatId,
+        id: `sess-${chatId}`,
         label: label || chatId.replace(/^(chat-|team-)/, ''),
         chatId,
         userId,

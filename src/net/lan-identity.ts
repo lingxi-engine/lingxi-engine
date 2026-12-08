@@ -15,7 +15,7 @@ export const XLAN_PREFIX = 'xlan:';
 
 /** 远端用户在本机的命名空间别名 */
 export function xlanAlias(instanceId: string, rawUserId: string): string {
-  return XLAN_PREFIX + instanceId + ':' + rawUserId;
+  return `${XLAN_PREFIX + instanceId}:${rawUserId}`;
 }
 
 /** 解析别名；非别名返回 null */
@@ -33,6 +33,6 @@ export function isXlanAlias(id: string): boolean {
  * 排序后拼接 → 两侧必然相同。与本机-本机私聊的 makePrivateChatId 互不冲突。
  */
 export function makeCrossEnginePrivateChatId(instA: string, userA: string, instB: string, userB: string): string {
-  const pair = [instA + ':' + userA, instB + ':' + userB].sort();
-  return 'chat-xlan-' + pair[0] + '-' + pair[1];
+  const pair = [`${instA}:${userA}`, `${instB}:${userB}`].sort();
+  return `chat-xlan-${pair[0]}-${pair[1]}`;
 }

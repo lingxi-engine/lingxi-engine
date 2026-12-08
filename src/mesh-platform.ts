@@ -9,10 +9,10 @@
  *   - 提供实例列表 API
  */
 
-import express from 'express';
-import { createServer } from 'http';
-import { WebSocketServer, WebSocket } from 'ws';
 import { randomBytes } from 'crypto';
+import { createServer } from 'http';
+import express from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 const MESH_TOKEN = process.env.MESH_TOKEN || randomBytes(16).toString('hex');
@@ -123,7 +123,7 @@ app.post('/api/users/register', (req, res) => {
 const server = createServer(app);
 const wss = new WebSocketServer({ server, path: '/mesh' });
 
-wss.on('connection', (ws: WebSocket, req) => {
+wss.on('connection', (ws: WebSocket, _req) => {
   let instanceId: string | null = null;
 
   ws.on('message', (raw) => {

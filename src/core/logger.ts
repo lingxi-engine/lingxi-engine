@@ -9,9 +9,9 @@
  */
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, unlinkSync, statSync, readFileSync, renameSync } from 'fs';
-import * as fs from 'fs';
+
 import { join } from 'path';
-import { stdout as _stdout, stderr as _stderr } from 'process';
+import 'process';
 
 // ─── 配置 ───
 
@@ -32,7 +32,7 @@ let _currentLogSize = 0;
 
 function flushBuffer() {
   if (_logBuffer.length === 0) return;
-  const lines = _logBuffer.join('\n') + '\n';
+  const lines = `${_logBuffer.join('\n')}\n`;
   _logBuffer = [];
   try {
     const file = getLogFile();
@@ -79,7 +79,7 @@ function getLogFile(): string {
 // P0-2: 敏感字段脱敏
 const SENSITIVE_KEYS = /(?:password|passwd|token|secret|apiKey|api_key|adminToken|admin_token|verifyCode|verify_code|resetToken|reset_token|credential)/gi;
 function redactMessage(msg: string): string {
-  return msg.replace(SENSITIVE_KEYS, (match) => match + '=***');
+  return msg.replace(SENSITIVE_KEYS, (match) => `${match}=***`);
 }
 
 // ─── 核心 ───

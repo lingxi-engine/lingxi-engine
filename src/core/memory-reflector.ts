@@ -47,7 +47,7 @@ export class MemoryReflector {
     }
 
     const factsStr = existingFacts.length > 0
-      ? '\n\n已有事实（请合并更新，不丢失重要信息）：\n' + existingFacts.map(f => `- ${f.key}: ${f.value}`).join('\n')
+      ? `\n\n已有事实（请合并更新，不丢失重要信息）：\n${existingFacts.map(f => `- ${f.key}: ${f.value}`).join('\n')}`
       : '';
 
     const prompt = `你是一个记忆整理助手。请把下面的聊天记忆整理为：
@@ -88,7 +88,7 @@ ${rawSummary}
 
       // P2-3 修复：首尾兼顾截断，保留最早和最近的记忆
       const truncated = rawSummary.length > 500 
-        ? rawSummary.slice(0, 250) + '\n...[中间部分已省略]...\n' + rawSummary.slice(-250) 
+        ? `${rawSummary.slice(0, 250)}\n...[中间部分已省略]...\n${rawSummary.slice(-250)}` 
         : rawSummary;
       return {
         summary: truncated,
@@ -100,7 +100,7 @@ ${rawSummary}
       console.error('[MemoryReflector] 反思失败:', err.message);
       // P2-3 修复：首尾兼顾截断
       const truncated = rawSummary.length > 500 
-        ? rawSummary.slice(0, 250) + '\n...[中间部分已省略]...\n' + rawSummary.slice(-250) 
+        ? `${rawSummary.slice(0, 250)}\n...[中间部分已省略]...\n${rawSummary.slice(-250)}` 
         : rawSummary;
       return {
         summary: truncated,

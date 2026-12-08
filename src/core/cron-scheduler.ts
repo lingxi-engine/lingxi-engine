@@ -40,9 +40,9 @@
  *           修复：日期进位改用 Date.UTC + 目标时区重建。
  */
 
-import { getZonedParts, zonedTimeToUtc, isValidTimezone } from './timezone.js';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
+import { getZonedParts, zonedTimeToUtc, isValidTimezone } from './timezone.js';
 
 export type ScheduleKind = 'at' | 'every' | 'cron';
 
@@ -685,7 +685,7 @@ export class CronScheduler {
     const slice = Math.min(delay, SLICE_MS);
     const needsReslice = delay > SLICE_MS;
 
-    const timer = setTimeout(async () => {
+    const timer = setTimeout(() => { void (async () => {
       if (!this.running || !job.enabled) return;
 
       if (needsReslice) {
@@ -721,7 +721,7 @@ export class CronScheduler {
       if (this.running && job.enabled) {
         this.scheduleJob(job);
       }
-    }, slice);
+    })(); }, slice);
 
     this.timers.set(job.id, timer);
     if (timer && typeof timer === 'object' && 'unref' in timer) (timer as any).unref();
@@ -776,7 +776,7 @@ export function createCronJob(opts: {
   payload: JobPayload;
   enabled?: boolean;
 }): CronJob {
-  const id = 'cron-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+  const id = `cron-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   return {
     id,
     name: opts.name,

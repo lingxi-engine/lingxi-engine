@@ -274,7 +274,7 @@ export function verifyMeshSignature(getPublicKey: (instanceId: string) => Buffer
     }
 
     // 移除签名字段后验证
-    const { signature: _, ...msgWithoutSig } = msg;
+    const { ...msgWithoutSig } = msg;
     const valid = verifyMeshMessage(msgWithoutSig, signature, publicKey);
 
     if (!valid) {

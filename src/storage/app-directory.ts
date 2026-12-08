@@ -159,7 +159,7 @@ export class AppDirectoryStore {
       const row = stmt.step() ? stmt.getAsObject() : null;
       stmt.free();
       return row ? String(row.secret || '') : null;
-    } catch (e: any) {
+    } catch {
       return null;
     }
   }
@@ -280,7 +280,7 @@ export class AppDirectoryStore {
       while (stmt.step()) out.push(rowToRecord(stmt.getAsObject()));
       stmt.free();
       return out;
-    } catch (e: any) {
+    } catch {
       return [];
     }
   }

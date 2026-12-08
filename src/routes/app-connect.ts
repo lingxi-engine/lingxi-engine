@@ -32,18 +32,18 @@
  *  - 云端灵犀（Hub）：既是普通引擎，也是「设备在线目录」。手机默认先登录它。
  *  - 电脑灵犀（Node）：在电脑端登录账号时自动把自己登记到 Hub，并每 60s 心跳。
  */
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
-import { join } from 'path';
-import { hostname, networkInterfaces } from 'node:os';
 import { randomBytes, randomUUID, timingSafeEqual } from 'crypto';
-import { signAccessToken } from '../auth/index.js';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { hostname, networkInterfaces } from 'node:os';
+import { join } from 'path';
 import { WebSocket as WsClient } from 'ws';
+import { signAccessToken } from '../auth/index.js';
 import {
-  AppDirectoryStore,
   ONLINE_WINDOW_MS,
   RETENTION_WINDOW_MS,
   generateInstanceSecret,
   type AppInstanceRecord,
+  type AppDirectoryStore,
 } from '../storage/app-directory.js';
 import { getRuntimeState, setRuntimeState, deleteRuntimeState } from '../storage/db.js';
 
@@ -189,7 +189,7 @@ export class AppConnectService {
         if (d && typeof d.instanceId === 'string' && d.instanceId) return d.instanceId;
       }
     } catch { /* ignore */ }
-    const id = 'lingxi-app-' + randomUUID().slice(0, 12);
+    const id = `lingxi-app-${randomUUID().slice(0, 12)}`;
     try {
       if (!existsSync(this.deps.dataDir)) mkdirSync(this.deps.dataDir, { recursive: true });
       writeFileSync(f, JSON.stringify({ instanceId: id, createdAt: Date.now() }, null, 2));
@@ -300,9 +300,9 @@ export class AppConnectService {
       const sub = String(user?.sub || user?.id || '');
       const u = sub ? this.deps.db.getUser(sub) : null;
       if (u?.email) return String(u.email).trim().toLowerCase();
-      return 'uid:' + (user?.numeric_id ?? user?.numericId ?? sub ?? '');
+      return `uid:${user?.numeric_id ?? user?.numericId ?? sub ?? ''}`;
     } catch {
-      return 'uid:' + (user?.numeric_id ?? '');
+      return `uid:${user?.numeric_id ?? ''}`;
     }
   }
 
@@ -375,8 +375,8 @@ export class AppConnectService {
     const acct = this.link?.accounts?.[0];
     if (!acct?.accessToken) return local;
     try {
-      const r = await fetch(hub + '/api/app/instances', {
-        headers: { Authorization: 'Bearer ' + acct.accessToken },
+      const r = await fetch(`${hub}/api/app/instances`, {
+        headers: { Authorization: `Bearer ${acct.accessToken}` },
         signal: AbortSignal.timeout(6000),
       });
       const d: any = await r.json();
@@ -519,7 +519,7 @@ export class AppConnectService {
       try { nid = this.deps.nextNumericId(); } catch { nid = Date.now() % 100000; }
     }
     const name = info.displayName || info.email || 'User';
-    const id = (info.id && !db.getUser(info.id)) ? info.id : ('ext-' + randomUUID().slice(0, 8));
+    const id = (info.id && !db.getUser(info.id)) ? info.id : (`ext-${randomUUID().slice(0, 8)}`);
     // users.numeric_id 是 NOT NULL：必须 INSERT 时就带上。
     // 旧代码「先 createUser 再 UPDATE」在建表为 NOT NULL 的库上第一步就失败，
     // 手机端表现为：点「接管」→ redeem 500 → 提示连不上电脑。
@@ -569,7 +569,7 @@ export class AppConnectService {
     if (!hub) return { ok: false, error: 'no_hub' };
     if (hub === this.publicEndpoint()) return { ok: true }; // 自己就是云端
     try {
-      const r = await fetch(hub + '/api/auth/login', {
+      const r = await fetch(`${hub}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
@@ -586,9 +586,9 @@ export class AppConnectService {
       self.endpoint = this.publicEndpoint();
       self.relayCapable = true;
 
-      const reg = await fetch(hub + '/api/app/register', {
+      const reg = await fetch(`${hub}/api/app/register`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           instanceId: this.instanceId,
           name: self.name,
@@ -654,9 +654,9 @@ export class AppConnectService {
     this.lastRecoveryAt = now;
 
     const doRegister = async (tk: string) => {
-      const r = await fetch(hub + '/api/app/register', {
+      const r = await fetch(`${hub}/api/app/register`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tk },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tk}` },
         body: JSON.stringify({
           instanceId: this.instanceId,
           name: this.deviceName(),
@@ -677,7 +677,7 @@ export class AppConnectService {
       let token = acct.accessToken || '';
       let { status, d } = await doRegister(token);
       if ((status === 401 || status === 403) && acct.refreshToken) {
-        const rr = await fetch(hub + '/api/auth/refresh', {
+        const rr = await fetch(`${hub}/api/auth/refresh`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ refresh_token: acct.refreshToken }),
@@ -697,18 +697,18 @@ export class AppConnectService {
         }
       }
       if (status !== 200 || !d?.ok || !d?.secret) {
-        this.lastHeartbeatError = 'reregister_' + status;
-        console.warn('[AppConnect] 重登记失败 · HTTP ' + status + ' · ' + (d?.error || ''));
+        this.lastHeartbeatError = `reregister_${status}`;
+        console.warn(`[AppConnect] 重登记失败 · HTTP ${status} · ${d?.error || ''}`);
         return false;
       }
       this.link.secret = String(d.secret);
       this.saveLink();
       this.lastHeartbeatError = '';
-      console.log('[AppConnect] 实例密钥已重新登记 · ' + this.instanceId + ' · 重建反向中继');
+      console.log(`[AppConnect] 实例密钥已重新登记 · ${this.instanceId} · 重建反向中继`);
       this.restartRelay();
       return true;
     } catch (e: any) {
-      this.lastHeartbeatError = 'reregister_error:' + (e?.message || e);
+      this.lastHeartbeatError = `reregister_error:${e?.message || e}`;
       return false;
     }
   }
@@ -731,7 +731,7 @@ export class AppConnectService {
         if (!hub || !this.link?.accounts?.length) return;
         if (hub === this.publicEndpoint()) return;
         const acct = this.link.accounts[0];
-        const r = await fetch(hub + '/api/app/heartbeat', {
+        const r = await fetch(`${hub}/api/app/heartbeat`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -752,7 +752,7 @@ export class AppConnectService {
         if (r.status === 401) { try { await this.recoverInstance(hub); } catch { /* ignore */ } }
         if (r.status === 401 && acct.refreshToken) {
           // 尝试刷新
-          const rr = await fetch(hub + '/api/auth/refresh', {
+          const rr = await fetch(`${hub}/api/auth/refresh`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ refresh_token: acct.refreshToken }),
@@ -768,7 +768,7 @@ export class AppConnectService {
       } catch { /* 网络抖动忽略，下一轮再试 */ }
     };
     void tick();
-    this.heartbeatTimer = setInterval(tick, 60_000);
+    this.heartbeatTimer = setInterval(() => { void tick(); }, 60_000);
     if (typeof this.heartbeatTimer?.unref === 'function') this.heartbeatTimer.unref();
   }
 
@@ -981,14 +981,14 @@ export class AppConnectService {
   private openRelayBridge(msg: any): void {
     const sid = String(msg?.sid || '');
     const rawPath = String(msg?.path || '/ws');
-    const path = rawPath.startsWith('/') ? rawPath : '/' + rawPath;
+    const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
     const sendFrame = (frame: any) => {
       const ws = this.relaySocket;
       if (!ws) return;
       try { ws.send(JSON.stringify(frame)); } catch { /* ignore */ }
     };
     try {
-      const conn = new WsClient('ws://127.0.0.1:' + this.deps.port + path, { handshakeTimeout: 15000 });
+      const conn = new WsClient(`ws://127.0.0.1:${this.deps.port}${path}`, { handshakeTimeout: 15000 });
       this.localBridges.set(sid, conn);
       conn.on('open', () => sendFrame({ type: 'ws-ack', sid, ok: true }));
       conn.on('message', (d: any) => {
@@ -1045,20 +1045,19 @@ export class AppConnectService {
     if (!hub || !this.link?.secret) return;
     if (hub === this.publicEndpoint()) return; // 自己就是 Hub，不需要中继
 
-    const wsUrl = hub.replace(/^http/i, 'ws') + '/api/app/relay?instanceId=' + encodeURIComponent(this.instanceId);
+    const wsUrl = `${hub.replace(/^http/i, 'ws')}/api/app/relay?instanceId=${encodeURIComponent(this.instanceId)}`;
     const gen = ++this.relayGen;
     let ws: any = null;
     let closed = false;
     let attempt = 0;
-    let authFatal = false;
-
+    
     const connect = () => {
       if (closed || gen !== this.relayGen) return;
       try {
         const headers: any = {
           'X-Instance-Id': this.instanceId,
           'X-Instance-Secret': this.link?.secret || '',
-          'Authorization': 'Bearer ' + (this.link?.accounts?.[0]?.accessToken || ''),
+          'Authorization': `Bearer ${this.link?.accounts?.[0]?.accessToken || ''}`,
         };
         // 【必须用 ws 包】Node 内置的 globalThis.WebSocket 不支持自定义握手头：
         // 第二个参数只认 subprotocol，传 { headers } 会被静默丢弃 →
@@ -1067,16 +1066,16 @@ export class AppConnectService {
         if (!WsClient) { console.warn('[AppConnect] 缺少 ws 包，无法建立反向中继'); closed = true; return; }
         ws = new WsClient(wsUrl, { headers, handshakeTimeout: 15000 });
         this.relaySocket = ws;
-      } catch (e: any) {
+      } catch {
         attempt = Math.min(attempt + 1, 10);
         const d = Math.round(Math.min(60000, 1000 * Math.pow(2, attempt)) * (0.5 + Math.random() * 0.5));
-        console.warn('[AppConnect] relay connect error; retry in ' + d + 'ms');
+        console.warn(`[AppConnect] relay connect error; retry in ${d}ms`);
         setTimeout(connect, d);
         return; // 必须返回：否则会继续执行下面的 ws.onopen 赋值，ws 为 null 直接抛 TypeError
       }
 
       ws.onopen = () => {
-        attempt = 0; authFatal = false;
+        attempt = 0;
         console.log('[AppConnect] relay established');
       };
       ws.onmessage = async (ev: any) => {
@@ -1112,14 +1111,13 @@ export class AppConnectService {
         const fatal = (code === 4001 || code === 4003 || code === 1008);
         let delay: number;
         if (fatal) {
-          authFatal = true;
           delay = 300000;
-          console.error('[AppConnect] relay auth rejected (code ' + code + '); back off 5min. Re-link account to fix.');
+          console.error(`[AppConnect] relay auth rejected (code ${code}); back off 5min. Re-link account to fix.`);
         } else {
           attempt = Math.min(attempt + 1, 10);
           const base = Math.min(60000, 1000 * Math.pow(2, attempt));
           delay = Math.round(base * (0.5 + Math.random() * 0.5));
-          console.warn('[AppConnect] relay closed (code ' + code + '); reconnect in ' + delay + 'ms');
+          console.warn(`[AppConnect] relay closed (code ${code}); reconnect in ${delay}ms`);
         }
         setTimeout(connect, delay);
       };
@@ -1258,15 +1256,15 @@ export class AppConnectService {
           const acct = self.link?.accounts?.[0];
           if (hub && acct?.accessToken && hub !== self.publicEndpoint()) {
             try {
-              const r = await fetch(hub + '/api/app/ticket', {
+              const r = await fetch(`${hub}/api/app/ticket`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + acct.accessToken },
+                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${acct.accessToken}` },
                 body: JSON.stringify({ instanceId }),
                 signal: AbortSignal.timeout(8000),
               });
               const d: any = await r.json();
               return res.status(r.status).json(d);
-            } catch (e: any) {
+            } catch {
               return res.status(502).json({ ok: false, error: 'hub_unreachable' });
             }
           }
@@ -1290,11 +1288,11 @@ export class AppConnectService {
           // 有中继通道：手机留在 Hub 上，所有请求经 /api/app/relay/x/<id>/ 转发到电脑
           const rk = self.issueRelayKey(instanceId, String(req.user?.sub || req.user?.id || ''));
           relayKey = rk.key;
-          connectUrl = hubBase + '/app/relay.html?instanceId=' + encodeURIComponent(instanceId)
-            + '&rt=' + encodeURIComponent(rk.key)
-            + '&t=' + encodeURIComponent(t.ticket);
+          connectUrl = `${hubBase}/app/relay.html?instanceId=${encodeURIComponent(instanceId)
+             }&rt=${encodeURIComponent(rk.key)
+             }&t=${encodeURIComponent(t.ticket)}`;
         } else {
-          connectUrl = it.endpoint.replace(/\/+$/, '') + '/app/connect?ticket=' + encodeURIComponent(t.ticket) + '&hub=' + encodeURIComponent(hubBase);
+          connectUrl = `${it.endpoint.replace(/\/+$/, '')}/app/connect?ticket=${encodeURIComponent(t.ticket)}&hub=${encodeURIComponent(hubBase)}`;
         }
         res.json({
           ok: true,
@@ -1324,7 +1322,7 @@ export class AppConnectService {
           const hub = (self.hubUrl || String(req.body?.hub || '')).replace(/\/+$/, '');
           const linkSecret = self.link?.secret || '';
           if (hub && linkSecret) {
-            const r = await fetch(hub + '/api/app/ticket/verify', {
+            const r = await fetch(`${hub}/api/app/ticket/verify`, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -1346,7 +1344,7 @@ export class AppConnectService {
         const token = signAccessToken({
           sub: String(user.id),
           numeric_id: Number(user.numeric_id || info.user.numericId || 0),
-          sid: 'mobile-' + randomUUID().slice(0, 8),
+          sid: `mobile-${randomUUID().slice(0, 8)}`,
         });
         res.json({
           ok: true,
@@ -1377,7 +1375,7 @@ export class AppConnectService {
     // ── 反向中继：Hub 侧入口 ──
 
     // 电脑 → Hub：建立中继通道（WebSocket 升级）
-    app.get('/api/app/relay', self.deps.requireAuth, (req: any, res: any, next: any) => {
+    app.get('/api/app/relay', self.deps.requireAuth, (req: any, res: any, _next: any) => {
       try {
         const instanceId = String(req.query?.instanceId || req.headers['x-instance-id'] || '').trim();
         const secret = String(req.headers['x-instance-secret'] || '').trim();
@@ -1442,7 +1440,7 @@ export class AppConnectService {
       if (query) {
         query = query.split('&').filter((p: string) => p && !/^rt(=|$)/.test(p)).join('&');
       }
-      const target = '/' + rest + (query ? '?' + query : '');
+      const target = `/${rest}${query ? `?${query}` : ''}`;
       try {
         const body = ['GET', 'HEAD'].includes(req.method) ? null : req.body;
         // keepAuth：转发用户自己的 token（电脑端签发的），否则每个接口都会 401
@@ -1455,8 +1453,8 @@ export class AppConnectService {
         if (passthrough['location']) {
           const loc = String(passthrough['location']);
           if (loc.startsWith('/')) {
-            passthrough['location'] = '/api/app/relay/x/' + encodeURIComponent(instanceId) + loc
-              + (loc.includes('?') ? '&' : '?') + 'rt=' + encodeURIComponent(key);
+            passthrough['location'] = `/api/app/relay/x/${encodeURIComponent(instanceId)}${loc
+               }${loc.includes('?') ? '&' : '?'}rt=${encodeURIComponent(key)}`;
           }
         }
         res.status(Number(out?.status || 502));

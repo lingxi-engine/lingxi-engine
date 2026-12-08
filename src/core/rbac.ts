@@ -9,7 +9,7 @@
  */
 
 import type { DB } from '../storage/db.js';
-import { InboxManager, addAuditLog } from './inbox.js';
+import { addAuditLog, type InboxManager } from './inbox.js';
 
 export type ChatRole = 'owner' | 'admin' | 'member' | 'viewer';
 export type FriendshipRole = 'owner' | 'admin' | 'member';
@@ -32,6 +32,25 @@ export function hasRoleLevel(currentRole: string, requiredRole: string, hierarch
   const currentLevel = hierarchy[currentRole] ?? 0;
   const requiredLevel = hierarchy[requiredRole] ?? 0;
   return currentLevel >= requiredLevel;
+}
+
+/**
+ * 按角色层级解析动作权限（fail-closed）
+ * - 显式列出的角色：以配置为准（true 放行 / false 拒绝），不因层级被放大
+ * - 未列出的角色：继承所有「层级不高于自己且显式为 true」的角色权限
+ *   例：chat.send 只列 { member: true, viewer: false }，则 owner/admin 继承 member 的 true
+ * - 未知角色（不在层级表里）：一律拒绝
+ */
+function resolvePerm(actionPerms: Record<string, boolean>, role: string, hierarchy: Record<string, number>): boolean {
+  const myLevel = hierarchy[role];
+  if (myLevel === undefined) return false;
+  if (Object.prototype.hasOwnProperty.call(actionPerms, role)) return actionPerms[role] === true;
+  for (const [r, allowed] of Object.entries(actionPerms)) {
+    if (allowed !== true) continue;
+    const lvl = hierarchy[r];
+    if (lvl !== undefined && lvl <= myLevel) return true;
+  }
+  return false;
 }
 
 /** 群聊动作权限定义 */
@@ -97,7 +116,7 @@ export function checkChatPermission(db: DB, chatId: string, userId: string, acti
   const actionPerms = CHAT_ACTIONS[action];
   if (!actionPerms) return { allowed: false, reason: '未知动作' };
   
-  const hasPerm = actionPerms[role as keyof typeof actionPerms] ?? false;
+  const hasPerm = resolvePerm(actionPerms as unknown as Record<string, boolean>, role, CHAT_ROLE_HIERARCHY);
   if (!hasPerm) {
     // 记录审计日志：权限拒绝
     if (inbox) addAuditLog(inbox, 'chat_permission_denied', { chatId, userId, action, role }, undefined);
@@ -118,7 +137,7 @@ export function checkFriendshipPermission(db: DB, userId: string, friendId: stri
   const actionPerms = FRIENDSHIP_ACTIONS[action];
   if (!actionPerms) return { allowed: false, reason: '未知动作' };
   
-  const hasPerm = actionPerms[role as keyof typeof actionPerms] ?? false;
+  const hasPerm = resolvePerm(actionPerms as unknown as Record<string, boolean>, role, FRIENDSHIP_ROLE_HIERARCHY);
   if (!hasPerm) {
     // 记录审计日志：权限拒绝
     if (inbox) addAuditLog(inbox, 'friendship_permission_denied', { userId, friendId, action, role }, undefined);

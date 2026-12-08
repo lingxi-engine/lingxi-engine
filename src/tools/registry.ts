@@ -2,10 +2,10 @@
  * 工具调用系统 - 工具注册中心
  * 负责注册、查找、执行工具
  */
-import type { ToolDefinition, ToolCallRequest, ToolCallResult, Skill } from "./types.js";
-import type { ITool } from "./tool-base.js";
-// 架构建议 #3: 接线 ApprovalManager
 import type { ApprovalManager } from "../core/approval.js";
+import type { ITool } from "./tool-base.js";
+import type { ToolDefinition, ToolCallRequest, ToolCallResult, Skill } from "./types.js";
+// 架构建议 #3: 接线 ApprovalManager
 
 export class ToolRegistry {
   private tools = new Map<string, ToolDefinition>();

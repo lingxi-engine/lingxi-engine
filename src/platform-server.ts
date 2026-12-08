@@ -15,17 +15,17 @@
  * 部署: 自部署可选组件，单独启动，默认端口 3001；主引擎不依赖它（FEATURE_PLATFORM 默认关闭）
  */
 
-import express from 'express';
+import { randomBytes, createHash, timingSafeEqual } from 'crypto';
 import { createServer } from 'http';
-import { WebSocketServer, WebSocket } from 'ws';
-import { randomBytes, createHash } from 'crypto';
 import bcrypt from 'bcryptjs';
+import Database from 'better-sqlite3';
+import { config as dotenvConfig } from 'dotenv';
+import express from 'express';
 import jwt from 'jsonwebtoken';
+import { WebSocketServer, WebSocket } from 'ws';
 // 2026-11-11 FIX：sql.js 已从依赖里移除（package.json 无此包），platform-server 一启动就
 // TS2307 编译失败 / 运行时 MODULE_NOT_FOUND。改为与主引擎一致的 better-sqlite3。
-import Database from 'better-sqlite3';
-import { isDevMode } from './security/token-compare.js';
-import { config as dotenvConfig } from 'dotenv';
+import { isDevMode, timingSafeTokenEqual } from './security/token-compare.js';
 // 2026-09-09 v2.0.15: PM2 环境下加载 .env.platform（平台专属配置；不读主引擎 .env，避免误吞 PORT=3456）
 dotenvConfig({ path: process.env.PLATFORM_ENV_FILE || '.env.platform' });
 
@@ -35,17 +35,38 @@ const MESH_TOKEN = process.env.MESH_TOKEN || randomBytes(16).toString('hex');
 // 2026-09-02 v4: MESH_TOKEN 弱值守卫（与主引擎 index.ts 保持一致）
 const MESH_TOKEN_WEAK = ['change-me-to-a-strong-secret', 'changeme', 'change-me'];
 if (MESH_TOKEN_WEAK.includes(MESH_TOKEN) || (process.env.MESH_PLATFORM_URL && !process.env.MESH_TOKEN)) {
-  const msg = 'MESH_TOKEN 为默认弱值' + (process.env.MESH_PLATFORM_URL ? '（且已配置 MESH_PLATFORM_URL）' : '');
+  const msg = `MESH_TOKEN 为默认弱值${process.env.MESH_PLATFORM_URL ? '（且已配置 MESH_PLATFORM_URL）' : ''}`;
   if (!isDevMode()) {
-    console.error('[FATAL] ' + msg + '，生产环境（NODE_ENV=production）拒绝启动，请设置强随机 MESH_TOKEN');
+    console.error(`[FATAL] ${msg}，生产环境（NODE_ENV=production）拒绝启动，请设置强随机 MESH_TOKEN`);
     process.exit(1);
   }
-  console.warn('[WARN] ' + msg + '，仅限开发环境继续运行');
+  console.warn(`[WARN] ${msg}，仅限开发环境继续运行`);
 }
 
 const SECRET = process.env.PLATFORM_SECRET || 'lingxi-platform-dev-secret';
 // P0-3 修复: JWT_SECRET 固定，不再每次重启随机生成
-const JWT_SECRET = process.env.PLATFORM_JWT_SECRET || SECRET;
+// 2026-12-09 P0 安全修复：原先 JWT_SECRET 兜底到公开的硬编码 'lingxi-platform-dev-secret'，
+// 任何人都能用它伪造任意用户的 JWT（parseJwt 只验签名、不查库）→ 全站账号可被冒充。
+// 现在只接受显式配置的强密钥；未配置时开发环境用一次性随机密钥，生产环境拒绝启动。
+// SECRET 保持原样：它只用于兼容旧 sha256 密码哈希，不再参与 JWT 签名。
+const JWT_SECRET_WEAK = ['lingxi-platform-dev-secret', 'change-me', 'changeme', 'secret'];
+const _jwtFromEnv = process.env.PLATFORM_JWT_SECRET || '';
+const _jwtFromSecret = process.env.PLATFORM_SECRET || '';
+const JWT_SECRET_SOURCE = (_jwtFromEnv && !JWT_SECRET_WEAK.includes(_jwtFromEnv))
+  ? 'PLATFORM_JWT_SECRET'
+  : (!_jwtFromEnv && _jwtFromSecret && !JWT_SECRET_WEAK.includes(_jwtFromSecret) ? 'PLATFORM_SECRET' : '');
+if (!JWT_SECRET_SOURCE) {
+  const jwtMsg = 'PLATFORM_JWT_SECRET / PLATFORM_SECRET 均未配置（或仍是弱默认值）';
+  if (!isDevMode()) {
+    console.error(`[FATAL] ${jwtMsg}，生产环境拒绝启动：用公开默认密钥签名等于没有鉴权。`);
+    console.error('[FATAL] 请执行 openssl rand -hex 32，把结果写入 .env.platform 的 PLATFORM_JWT_SECRET');
+    process.exit(1);
+  }
+  console.warn(`[WARN] ${jwtMsg}，本次启动改用一次性随机密钥：重启后已签发的 token 全部失效。`);
+}
+const JWT_SECRET = JWT_SECRET_SOURCE === 'PLATFORM_JWT_SECRET' ? _jwtFromEnv
+  : JWT_SECRET_SOURCE === 'PLATFORM_SECRET' ? _jwtFromSecret
+  : randomBytes(32).toString('hex');
 const JWT_EXPIRES = '30d';
 const HEARTBEAT_TIMEOUT = 90_000; // 90秒没心跳 → offline
 
@@ -59,7 +80,7 @@ if (!PLATFORM_ADMIN_TOKEN) {
 }
 
 // ============ SQLite 初始化 ============
-import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 
 const DATA_DIR = process.env.DATA_DIR || join(process.cwd(), 'data-platform');
@@ -244,11 +265,6 @@ function saveDB() {
 }
 
 // 定时保存（每10秒 + 关键操作后立即保存）
-let _saveTimer: ReturnType<typeof setTimeout> | null = null;
-function scheduleSave() {
-  if (_saveTimer) return;
-  _saveTimer = setTimeout(() => { _saveTimer = null; saveDB(); }, 10_000);
-}
 
 // [平台统一] users 表补资料列（老库平滑迁移；新库 CREATE TABLE 已含）
 function migrateUsersTable() {
@@ -311,17 +327,17 @@ function migrateFromJson() {
 
 // ============ 工具函数 ============
 // P0-2 修复: bcrypt 密码哈希，替代 sha256+SECRET
-function hashPw(pw: string): string {
-  return bcrypt.hashSync(pw, 10);
+async function hashPw(pw: string): Promise<string> {
+  return bcrypt.hash(pw, 10); // 2026-12-05: async, cost=10 sync blocked the event loop
 }
-function verifyPw(pw: string, hash: string): boolean {
+async function verifyPw(pw: string, hash: string): Promise<boolean> {
   // 兼容旧 sha256 哈希（平滑迁移）
   if (hash.startsWith('$2a$') || hash.startsWith('$2b$')) {
-    return bcrypt.compareSync(pw, hash);
+    return bcrypt.compare(pw, hash);
   }
   // 旧哈希格式
   const oldHash = createHash('sha256').update(pw + SECRET).digest('hex');
-  return hash === oldHash;
+  const a = Buffer.from(oldHash, 'utf8'); const b = Buffer.from(String(hash || ''), 'utf8'); return a.length === b.length && timingSafeEqual(a, b); // 2026-12-05: constant-time
 }
 function genJwt(userId: string): string {
   return jwt.sign({ sub: userId, iat: Math.floor(Date.now() / 1000) }, JWT_SECRET, { expiresIn: JWT_EXPIRES });
@@ -329,7 +345,8 @@ function genJwt(userId: string): string {
 function parseJwt(token: string | undefined): string | null {
   if (!token) return null;
   try {
-    const d = jwt.verify(token, JWT_SECRET) as any;
+    // 2026-12-08: 显式锁定 HS256，防止算法混淆（alg=none / RS256 公钥当 HMAC 密钥）
+    const d = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as any;
     return d.sub || null;
   } catch { return null; }
 }
@@ -355,13 +372,18 @@ const PUBLIC_ACCESS_TOKEN = MESH_TOKEN;
 app.use((req, res, next) => {
   const p = req.path;
   if (p === '/api/health' || p === '/health') return next();
-  const h = req.headers['x-mesh-token'] || req.headers['x-admin-token'] || (req.headers.authorization || '').replace('Bearer ', '') || (req.query.token as string) || '';
-  if (h === PUBLIC_ACCESS_TOKEN || h === PLATFORM_ADMIN_TOKEN) return next();
+  const h = String(req.headers['x-mesh-token'] || req.headers['x-admin-token'] || (req.headers.authorization || '').replace('Bearer ', '') || (req.query.token as string) || '');
+  // 2026-12-08 安全修复：原来是 `h === PUBLIC_ACCESS_TOKEN || h === PLATFORM_ADMIN_TOKEN`，两个问题：
+  //   1) 非常量时间比较，可被计时侧信道逐字节爆破；
+  //   2) 未配置 PLATFORM_ADMIN_TOKEN 时它是 ''，无 token 的请求 h 也是 '' → `'' === ''` 命中，
+  //      全局访问网关被完全绕过（除 /api/health 外所有接口裸奔）。
+  //   timingSafeTokenEqual 对空值一律返回 false，同时解决 1) 和 2)。
+  if (timingSafeTokenEqual(h, PUBLIC_ACCESS_TOKEN) || timingSafeTokenEqual(h, PLATFORM_ADMIN_TOKEN)) return next();
   return res.status(403).json({ ok: false, error: 'Platform closed to public access (403). MESH_TOKEN or PLATFORM_ADMIN_TOKEN required.' });
 });
 
 // ============ 用户账号 ============
-app.post('/api/user/register', (req, res) => {
+app.post('/api/user/register', async (req, res) => {
   const { email, password, displayName } = req.body || {};
   if (!email || !password || password.length < 6)
     return res.status(400).json({ error: '邮箱和密码(至少6位)必填' });
@@ -375,12 +397,12 @@ app.post('/api/user/register', (req, res) => {
 
   const maxR = sqlDb.exec("SELECT COALESCE(MAX(numeric_id), 9999) FROM users");
   const numericId = (maxR[0]?.values[0]?.[0] as number || 9999) + 1;
-  const userId = 'ouid-' + numericId;
-  const dn = displayName || '用户' + numericId;
+  const userId = `ouid-${numericId}`;
+  const dn = displayName || `用户${numericId}`;
   const now = Date.now();
 
   sqlDb.run(`INSERT INTO users (id, numeric_id, email, password_hash, display_name, created_at) VALUES ($id,$nid,$em,$ph,$dn,$now)`,
-    { $id: userId, $nid: numericId, $em: em, $ph: hashPw(String(password)), $dn: dn, $now: now });
+    { $id: userId, $nid: numericId, $em: em, $ph: await hashPw(String(password)), $dn: dn, $now: now });
   sqlDb.run(`INSERT INTO credits (user_id, balance) VALUES ($u, 1000)`, { $u: userId });
   saveDB();  // P1-8: 关键操作立即保存，不依赖 scheduleSave 的 10 秒延迟
 
@@ -391,7 +413,7 @@ app.post('/api/user/register', (req, res) => {
   }, token: genJwt(userId) });
 });
 
-app.post('/api/user/login', (req, res) => {
+app.post('/api/user/login', async (req, res) => {
   const { email, password } = req.body || {};
   if (!email || !password) return res.status(400).json({ error: '邮箱和密码必填' });
   const em = String(email).trim().toLowerCase();
@@ -402,7 +424,7 @@ app.post('/api/user/login', (req, res) => {
   const row = stmt.getAsObject();
   stmt.free();
   const { id, numeric_id: nid, email: em2, display_name: dn, password_hash: ph } = row as any;
-  if (!verifyPw(String(password), ph)) return res.status(401).json({ error: '邮箱或密码错误' });
+  if (!(await verifyPw(String(password), ph))) return res.status(401).json({ error: '邮箱或密码错误' });
   // P0-1 修复: 参数化查询
   const crStmt = sqlDb.prepare("SELECT balance FROM credits WHERE user_id = $u");
   crStmt.bind({ $u: id });
@@ -527,7 +549,7 @@ app.post('/api/friend/request', (req, res) => {
   f2Stmt.free();
   if (f1 || f2) return res.json({ ok: true, already: true });
 
-  const frId = 'fr-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+  const frId = `fr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   sqlDb.run(`INSERT INTO friend_requests (id, from_id, to_id, status, message, created_at) VALUES ($id,$f,$t,'pending',$m,$c)`,
     { $id: frId, $f: uid, $t: toId, $m: message || '', $c: Date.now() });
   saveDB();
@@ -616,7 +638,7 @@ app.post('/api/hire/list', (req, res) => {
   const uid = authUser(req);
   if (!uid) return res.status(401).json({ error: '未登录' });
   const { agentId, name, desc, pricePerTask, instanceId } = req.body || {};
-  const id = 'hire-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+  const id = `hire-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   sqlDb.run(`INSERT INTO hires (id, owner_id, agent_id, name, description, price_per_task, instance_id, status, created_at) VALUES ($id,$o,$a,$n,$d,$p,$i,'active',$c)`,
     { $id: id, $o: uid, $a: agentId || '', $n: name || '灵犀员工', $d: desc || '', $p: pricePerTask || 0, $i: instanceId || '', $c: Date.now() });
   saveDB();
@@ -654,7 +676,7 @@ app.post('/api/hire/order', (req, res) => {
   crStmt.bind({ $u: uid });
   const bal = crStmt.step() ? (crStmt.getAsObject().balance as number) : 0;
   crStmt.free();
-  if (bal < price) return res.status(402).json({ error: '积分不足，需 ' + price + ' 积分' });
+  if (bal < price) return res.status(402).json({ error: `积分不足，需 ${price} 积分` });
 
   sqlDb.run(`UPDATE credits SET balance = balance - $p WHERE user_id = $u`, { $p: price, $u: uid });
   sqlDb.run(`INSERT INTO credits (user_id, balance) VALUES ($u, $p) ON CONFLICT(user_id) DO UPDATE SET balance = balance + $p2`,
@@ -687,7 +709,8 @@ app.get('/api/hire/my-orders', (req, res) => {
 // ============ 实例信令 ============
 app.post('/api/instances/heartbeat', (req, res) => {
   const auth = req.headers.authorization?.replace('Bearer ', '');
-  if (auth !== MESH_TOKEN) return res.status(403).json({ error: '鉴权失败' });
+  // 2026-12-08: 恒定时间比较（统一走 timingSafeTokenEqual）
+  if (!timingSafeTokenEqual(auth, MESH_TOKEN)) return res.status(403).json({ error: '鉴权失败' });
   const { instanceId, hostname: hn, lanIp, port, agents, version, users } = req.body;
   if (!instanceId) return res.status(400).json({ error: '缺 instanceId' });
 
@@ -738,7 +761,8 @@ app.post('/api/instances/heartbeat', (req, res) => {
 
 app.get('/api/instances/list', (req, res) => {
   const auth = req.headers.authorization?.replace('Bearer ', '');
-  if (auth !== MESH_TOKEN) return res.status(403).json({ error: '鉴权失败' });
+  // 2026-12-08: 恒定时间比较（统一走 timingSafeTokenEqual）
+  if (!timingSafeTokenEqual(auth, MESH_TOKEN)) return res.status(403).json({ error: '鉴权失败' });
   cleanExpiredInstances();
   const stmt = sqlDb.prepare(`SELECT id, hostname, lan_ip, port, version, last_heartbeat FROM instances WHERE online = 1`);
   stmt.bind();
@@ -753,7 +777,8 @@ app.get('/api/instances/list', (req, res) => {
 // P3: 按数字 ID 跨实例查找用户（供引擎 Mesh 好友/群组兜底路由）
 app.get('/api/instances/find-user', (req, res) => {
   const auth = req.headers.authorization?.replace('Bearer ', '');
-  if (auth !== MESH_TOKEN) return res.status(403).json({ error: '鉴权失败' });
+  // 2026-12-08: 恒定时间比较（统一走 timingSafeTokenEqual）
+  if (!timingSafeTokenEqual(auth, MESH_TOKEN)) return res.status(403).json({ error: '鉴权失败' });
   const nid = parseInt(String(req.query.numericId || ''), 10);
   if (!Number.isFinite(nid)) return res.status(400).json({ ok: false, error: 'numericId 必填' });
   cleanExpiredInstances();
@@ -780,7 +805,8 @@ app.get('/api/instances/find-user', (req, res) => {
 // MESH_TOKEN 鉴权；同号多实例时优先在线实例。
 app.get('/api/users/find', (req, res) => {
   const auth = req.headers.authorization?.replace('Bearer ', '');
-  if (auth !== MESH_TOKEN) return res.status(403).json({ error: '鉴权失败' });
+  // 2026-12-08: 恒定时间比较（统一走 timingSafeTokenEqual）
+  if (!timingSafeTokenEqual(auth, MESH_TOKEN)) return res.status(403).json({ error: '鉴权失败' });
   const nid = parseInt(String(req.query.numericId || ''), 10);
   if (!Number.isFinite(nid)) return res.status(400).json({ found: false, error: 'numericId 必填且为数字' });
   cleanExpiredInstances();
@@ -824,7 +850,8 @@ setInterval(cleanExpiredInstances, 30_000);
 function platformAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
   if (!PLATFORM_ADMIN_TOKEN) return res.status(503).json({ ok: false, error: '管理后台未配置 PLATFORM_ADMIN_TOKEN，接口已锁定' });
   const provided = (req.headers['x-admin-token'] as string) || (req.headers.authorization?.replace('Bearer ', '') || '') || (req.query.token as string) || '';
-  if (provided !== PLATFORM_ADMIN_TOKEN) return res.status(401).json({ ok: false, error: '管理员令牌错误' });
+  // 2026-12-08: 恒定时间比较（与全局网关、adminAuth 统一口径）
+  if (!timingSafeTokenEqual(provided, PLATFORM_ADMIN_TOKEN)) return res.status(401).json({ ok: false, error: '管理员令牌错误' });
   next();
 }
 
@@ -990,7 +1017,8 @@ wss.on('connection', (ws: WebSocket) => {
 
       // 握手: 兼容 mesh.handshake (instance-mesh.ts) 和 auth (旧版)
       if (msg.type === 'mesh.handshake' || msg.type === 'auth') {
-        if (msg.token !== MESH_TOKEN) {
+        // 2026-12-08: 恒定时间比较；非字符串 token 直接判失败
+        if (!timingSafeTokenEqual(msg.token, MESH_TOKEN)) {
           ws.send(JSON.stringify({ type: 'error', message: '鉴权失败' }));
           ws.close(4001, 'auth failed');
           return;
@@ -1096,8 +1124,8 @@ wss.on('connection', (ws: WebSocket) => {
 initDB().then(() => {
   server.listen(PORT, () => {
     console.log(`[Platform] v2 已启动, 端口 ${PORT}, SQLite 存储`);
-    console.log(`[Platform] JWT 签名: ${JWT_SECRET.slice(0, 8)}***`);
-    console.log(`[Platform] MESH_TOKEN: ${MESH_TOKEN.slice(0, 8)}***`);
+    console.log(`[Platform] JWT 签名密钥来源: ${JWT_SECRET_SOURCE || '临时随机（重启后已签发的 token 全部失效）'}（${JWT_SECRET.length} 字符）`);
+    console.log(`[Platform] MESH_TOKEN: ${MESH_TOKEN_WEAK.includes(MESH_TOKEN) ? '弱默认值（仅限开发环境）' : '已配置'}（${MESH_TOKEN.length} 字符）`);
   });
 }).catch(err => {
   console.error('[Platform] 启动失败:', err);

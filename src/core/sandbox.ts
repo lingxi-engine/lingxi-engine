@@ -4,7 +4,7 @@
  * 文件操作、工具调用在沙箱内进行，互不影响
  */
 
-import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, statSync, copyFileSync, realpathSync } from 'fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, realpathSync } from 'fs';
 import { join, resolve } from 'path';
 
 export interface Sandbox {
@@ -38,7 +38,7 @@ export class SandboxManager {
       deniedPaths: process.platform === 'win32' ? [
         'C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)',
         'C:\\ProgramData', 'C:\\System Volume Information',
-        (process.env.USERPROFILE || 'C:\\Users') + '\\AppData',
+        `${process.env.USERPROFILE || 'C:\\Users'}\\AppData`,
         'C:\\Users\\Default',
       ] : [
         '/etc', '/usr', '/bin', '/opt', '/root', '/var', '/sys', '/proc',
@@ -76,15 +76,15 @@ export class SandboxManager {
     for (const denied of sb.deniedPaths) {
       const deniedLower = denied.toLowerCase();
       if (resolvedLower.startsWith(deniedLower) && !resolvedLower.startsWith(workDirLower)) {
-        return { ok: false, error: '禁止访问系统目录: ' + resolved };
+        return { ok: false, error: `禁止访问系统目录: ${resolved}` };
       }
     }
     // 额外检查：禁止 ../ 路径逃逸
     if (resolved.includes('..') && !resolvedLower.startsWith(workDirLower)) {
-      return { ok: false, error: '路径逃逸被阻止: ' + resolved };
+      return { ok: false, error: `路径逃逸被阻止: ${resolved}` };
     }
     // 安全修复 P2#21：精确路径前缀匹配，防止 /sandbox/agent1evil 误匹配 /sandbox/agent1
-    const allowed = sb.allowedPaths.some(p => resolved === p || resolved.startsWith(p + '/') || resolved.startsWith(p + '\\'));
+    const allowed = sb.allowedPaths.some(p => resolved === p || resolved.startsWith(`${p}/`) || resolved.startsWith(`${p}\\`));
     if (!allowed) return { ok: false, error: '路径超出允许范围' };
     return { ok: true, resolvedPath: resolved };
   }

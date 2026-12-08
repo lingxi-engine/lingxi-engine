@@ -4,7 +4,7 @@
  * 每个收件一个 JSON 文件 + DB 记录索引
  */
 
-import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync, unlinkSync, statSync } from 'fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync, unlinkSync } from 'fs';
 import { join } from 'path';
 
 export type InboxType = 'cron' | 'subagent' | 'hook' | 'system' | 'webhook' | 'audit';
@@ -76,7 +76,7 @@ export class InboxManager {
       id,
       type,
       title,
-      content: content.length > 500 ? content.slice(0, 500) + '...' : content,
+      content: content.length > 500 ? `${content.slice(0, 500)}...` : content,
       filePath,
       agentId,
       read: false,

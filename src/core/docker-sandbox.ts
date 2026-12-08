@@ -18,18 +18,7 @@ function detectDocker(): boolean {
   }
 }
 
-let _dockerDetected: boolean | null = null;
-function dockerReallyAvailable(): boolean {
-  if (_dockerDetected === null) {
-    _dockerDetected = detectDocker();
-    if (_dockerDetected) {
-      console.log('[Docker] Docker 已检测到，沙箱默认启用');
-    } else {
-      console.log('[Docker] Docker 未检测到，将降级到内置沙箱');
-    }
-  }
-  return _dockerDetected;
-}
+
 
 // v2.0: 仅在显式设置 USE_DOCKER_SANDBOX=true 时才启用 Docker 沙箱
 // 防止自动检测到 Docker 就把用户命令关进隔离容器（看不到宿主机文件）
@@ -47,13 +36,7 @@ const SANDBOX_CPUS = process.env.SANDBOX_CPUS || '0.5';
 export const DOCKER_FALLBACK = !detectDocker() && process.env.USE_DOCKER_SANDBOX === 'true';
 
 // 多语言镜像映射
-const LANGUAGE_IMAGES: Record<string, string> = {
-  javascript: 'node:20-alpine',
-  typescript: 'node:20-alpine',
-  python: 'python:3.12-alpine',
-  go: 'golang:1.23-alpine',
-  shell: 'node:20-alpine', // alpine 自带 sh
-};
+
 
 export interface DockerRunOptions {
   command: string[]; // 容器内执行的命令（数组形式）
@@ -79,7 +62,7 @@ export function isDockerAvailable(): boolean {
 
 async function execDocker(args: string[], options: { timeout: number; input?: string }): Promise<DockerRunResult> {
   return new Promise((resolve) => {
-    const start = Date.now();
+    void (Date.now());
     const child = spawn('docker', args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       timeout: options.timeout + 2000, // 多给 2s 让 docker 自己清理
@@ -227,7 +210,7 @@ process.stdout.write(JSON.stringify({ output: logs.join('\\n'), returnValue: typ
   } finally {
     try { rmSync(hostPath); } catch {}
     // 清理可能残留的容器
-    try { execSync('docker rm -f $(docker ps -aq --filter "ancestor=' + SAFE_SANDBOX_IMAGE + '") 2>/dev/null', { timeout: 5000, stdio: 'pipe' }); } catch {}
+    try { execSync(`docker rm -f $(docker ps -aq --filter "ancestor=${SAFE_SANDBOX_IMAGE}") 2>/dev/null`, { timeout: 5000, stdio: 'pipe' }); } catch {}
   }
 }
 

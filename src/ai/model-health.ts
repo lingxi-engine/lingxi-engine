@@ -17,6 +17,11 @@
  *  - 标记默认 10 分钟过期，过期自动放行重试。
  */
 import type OpenAI from "openai";
+// 2026-12-04：AI 调用统一观测（耗时/token/失败率）。
+// ai-metrics 只依赖 openai SDK + storage/ai-calls（无副作用、不会循环引用），
+// 挂在 AI 层最上游（hub 必引本模块）可以保证任何入口都在首次 getClient() 之前完成安装，
+// 且与 hub 的 kimi temperature 兼容包装顺序无关。AI_METRICS=0 可关闭。
+import './ai-metrics.js';
 
 export interface ProbeResult {
   healthy: boolean;

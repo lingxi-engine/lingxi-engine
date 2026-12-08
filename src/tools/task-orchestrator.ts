@@ -4,8 +4,8 @@
  * 从「原子工具」进化成「任务级 Agent」
  */
 
-import type { ToolDefinition } from "./types.js";
 import { callModel } from "./model-caller.js";
+import type { ToolDefinition } from "./types.js";
 
 // ═══════════════════════════════════════════════
 // 工具定义
@@ -223,7 +223,7 @@ Return ONLY valid JSON:
       for (const step of plan.steps) {
         step.retryable = step.retryable !== false;
         step.maxRetries = step.maxRetries ?? 2;
-        if (!step.id) step.id = 'step' + (plan.steps.indexOf(step) + 1);
+        if (!step.id) step.id = `step${plan.steps.indexOf(step) + 1}`;
         if (!step.args || typeof step.args !== 'object') step.args = {};
         if (!step.successCriteria) step.successCriteria = '工具返回成功且结果非空';
         if (this.toolRegistry && typeof this.toolRegistry.getTool === 'function' && !this.toolRegistry.getTool(step.tool)) {

@@ -69,7 +69,7 @@ export function ensureAgentGrantsSchema(): void {
     db.run(`CREATE INDEX IF NOT EXISTS idx_grant_lookup ON agent_grants(agent_id, grantee_id, status)`);
     db.run(`CREATE INDEX IF NOT EXISTS idx_grant_owner ON agent_grants(owner_id, status)`);
     db.run(`CREATE INDEX IF NOT EXISTS idx_grant_chat ON agent_grants(chat_id)`);
-  } catch (_e) { /* 索引已存在 */ }
+  } catch { /* 索引已存在 */ }
 
   // ── v1.2 增量列（幂等） ──
   try {
@@ -81,7 +81,7 @@ export function ensureAgentGrantsSchema(): void {
     addIf('reminded_at', 'INTEGER');          // 续期提醒已发出时间（去重）
     addIf('batch_id', 'TEXT');                // 批量授权批次号
   } catch (e: any) {
-    console.warn('[grants] column migration skipped: ' + e?.message);
+    console.warn(`[grants] column migration skipped: ${e?.message}`);
   }
 
   db.run(`
@@ -94,8 +94,8 @@ export function ensureAgentGrantsSchema(): void {
       created_at INTEGER NOT NULL
     )
   `);
-  try { db.run(`CREATE INDEX IF NOT EXISTS idx_grant_events ON agent_grant_events(grant_id, created_at)`); } catch (_e) {}
-  console.log('[grants] schema ready, feature=' + (grantsEnabled() ? 'on' : 'off'));
+  try { db.run(`CREATE INDEX IF NOT EXISTS idx_grant_events ON agent_grant_events(grant_id, created_at)`); } catch {}
+  console.log(`[grants] schema ready, feature=${grantsEnabled() ? 'on' : 'off'}`);
 }
 
 function q(sql: string, params: any[] = []): any[] {
@@ -134,7 +134,7 @@ export function parseSkillList(raw: any): string[] {
   try {
     const arr = JSON.parse(s);
     if (Array.isArray(arr)) return arr.map(String).filter(Boolean);
-  } catch (_e) { /* 逗号分隔 */ }
+  } catch { /* 逗号分隔 */ }
   return s.split(',').map(x => x.trim()).filter(Boolean);
 }
 
@@ -168,7 +168,7 @@ function isOwnAgent(agent: any, userId: string): boolean {
         if (owner && String(owner.numeric_id) === String(u.numeric_id)) return true;
       }
     }
-  } catch (_e) { /* ignore */ }
+  } catch { /* ignore */ }
   return false;
 }
 
@@ -180,7 +180,7 @@ function areFriends(a: string, b: string): boolean {
       "SELECT id FROM friendships WHERE status='accepted' AND ((from_user_id=? AND to_user_id=?) OR (from_user_id=? AND to_user_id=?)) LIMIT 1",
       [a, b, b, a]
     );
-  } catch (_e) { return false; }
+  } catch { return false; }
 }
 
 /** 统一的拒绝文案：把内部 reason 翻译成用户看得懂的话 */
@@ -229,7 +229,7 @@ export function canUseAgent(
     if (ctx.chatId) {
       try {
         alreadyIn = !!one('SELECT 1 AS x FROM participants WHERE chat_id=? AND agent_id=? LIMIT 1', [String(ctx.chatId), String(agentId)]);
-      } catch (_e) { alreadyIn = false; }
+      } catch { alreadyIn = false; }
     }
     if (alreadyIn) return { allowed: true, reason: 'already_participant' };
     return { allowed: false, reason: 'not_friend_agent' };
@@ -325,10 +325,10 @@ export function migrateLegacyAgentParticipants(): number {
       }
       if (!seeded) continue;
     }
-    if (created > 0) console.log('[grants] legacy participants migrated: ' + created);
+    if (created > 0) console.log(`[grants] legacy participants migrated: ${created}`);
     return created;
   } catch (e: any) {
-    console.warn('[grants] legacy migration skipped: ' + e?.message);
+    console.warn(`[grants] legacy migration skipped: ${e?.message}`);
     return 0;
   }
 }
@@ -367,13 +367,13 @@ export function runGrantReminders(): number {
         expiresAt: r.expires_at,
         hoursLeft: Math.max(1, Math.round((Number(r.expires_at) - t) / 3600_000)),
       };
-      try { _pushRef?.(String(r.grantee_id), { ...base, toUserId: r.grantee_id, forRole: 'grantee' }); } catch (_e) {}
-      try { _pushRef?.(String(r.owner_id), { ...base, toUserId: r.owner_id, forRole: 'owner' }); } catch (_e) {}
+      try { _pushRef?.(String(r.grantee_id), { ...base, toUserId: r.grantee_id, forRole: 'grantee' }); } catch {}
+      try { _pushRef?.(String(r.owner_id), { ...base, toUserId: r.owner_id, forRole: 'owner' }); } catch {}
     }
-    if (rows.length) console.log('[grants] expiry reminders sent: ' + rows.length);
+    if (rows.length) console.log(`[grants] expiry reminders sent: ${rows.length}`);
     return rows.length;
   } catch (e: any) {
-    console.warn('[grants] reminder sweep failed: ' + e?.message);
+    console.warn(`[grants] reminder sweep failed: ${e?.message}`);
     return 0;
   }
 }
@@ -385,9 +385,9 @@ export function startGrantReminders(intervalMs = 30 * 60 * 1000): () => number {
     sweep(); // 启动即扫一次，重启后立刻补发漏掉的提醒
     const timer = setInterval(sweep, Math.max(60_000, intervalMs));
     if (typeof (timer as any).unref === 'function') (timer as any).unref();
-    console.log('[grants] reminder scheduler started, interval=' + Math.round(Math.max(60_000, intervalMs) / 60000) + 'min');
+    console.log(`[grants] reminder scheduler started, interval=${Math.round(Math.max(60_000, intervalMs) / 60000)}min`);
   } catch (e: any) {
-    console.warn('[grants] reminder scheduler skipped: ' + e?.message);
+    console.warn(`[grants] reminder scheduler skipped: ${e?.message}`);
   }
   return sweep;
 }
@@ -397,8 +397,8 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
   const push = (userId: string, event: any) => {
     try {
       if (deps.sendToUser && userId) { deps.sendToUser(String(userId), event); return; }
-    } catch (_e) { /* fallthrough */ }
-    try { broadcast(event); } catch (_e2) { /* ignore */ }
+    } catch { /* fallthrough */ }
+    try { broadcast(event); } catch { /* ignore */ }
   };
   _pushRef = push;
   const me = (req: any) => String(req.user?.sub || req.user?.id || req.user?.numeric_id || '');
@@ -412,7 +412,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
           WHERE chat_id=? AND user_id IS NOT NULL AND user_id != '' AND user_id != ?`,
         [chatId, ownerId]
       ).map((r: any) => String(r.user_id));
-    } catch (_e) { return []; }
+    } catch { return []; }
   };
 
   // ── 1. 我可见的 AI 及授权状态（供成员面板使用） ──
@@ -692,7 +692,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
         const g = one('SELECT * FROM agent_grants WHERE id=?', [id]);
         if (!g) { failed.push({ id, reason: 'not_found' }); continue; }
         if (String(g.owner_id) !== uidMe) { failed.push({ id, reason: 'not_owner' }); continue; }
-        if (g.status !== 'pending') { failed.push({ id, reason: 'status_' + g.status }); continue; }
+        if (g.status !== 'pending') { failed.push({ id, reason: `status_${g.status}` }); continue; }
 
         const status = action === 'accept' ? 'accepted' : 'rejected';
         const expiresAt = action === 'accept' && ttlHours > 0 ? now() + ttlHours * 3600_000 : g.expires_at;
@@ -748,8 +748,8 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
                       LEFT JOIN chats c  ON c.id = g.chat_id
                      WHERE g.status='accepted' AND g.expires_at IS NOT NULL AND g.expires_at > 0
                        AND g.expires_at > ? AND g.expires_at <= ?`;
-      const asOwner = q(base + ` AND g.owner_id=? ORDER BY g.expires_at ASC`, [t, limit, uidMe]);
-      const asGrantee = q(base + ` AND g.grantee_id=? ORDER BY g.expires_at ASC`, [t, limit, uidMe]);
+      const asOwner = q(`${base} AND g.owner_id=? ORDER BY g.expires_at ASC`, [t, limit, uidMe]);
+      const asGrantee = q(`${base} AND g.grantee_id=? ORDER BY g.expires_at ASC`, [t, limit, uidMe]);
       const shape = (r: any, role: string) => ({
         ...r, role, skills: parseSkillList(r.skills),
         hoursLeft: Math.max(1, Math.round((Number(r.expires_at) - t) / 3600_000)),
@@ -820,7 +820,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
       const g = one('SELECT * FROM agent_grants WHERE id=?', [req.params.id]);
       if (!g) return res.status(404).json({ error: '授权申请不存在' });
       if (String(g.owner_id) !== uidMe) return res.status(403).json({ error: '只有该 AI 的主人可以处理此申请' });
-      if (g.status !== 'pending') return res.status(409).json({ error: '该申请已处理（当前状态：' + g.status + '）' });
+      if (g.status !== 'pending') return res.status(409).json({ error: `该申请已处理（当前状态：${g.status}）` });
 
       const status = action === 'accept' ? 'accepted' : 'rejected';
       const ttlHours = Number(req.body?.ttlHours || 0);
@@ -847,7 +847,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
       const g = one('SELECT * FROM agent_grants WHERE id=?', [req.params.id]);
       if (!g) return res.status(404).json({ error: '授权不存在' });
       if (String(g.owner_id) !== uidMe) return res.status(403).json({ error: '只有该 AI 的主人可以续期' });
-      if (!['accepted', 'expired'].includes(g.status)) return res.status(409).json({ error: '当前状态不可续期：' + g.status });
+      if (!['accepted', 'expired'].includes(g.status)) return res.status(409).json({ error: `当前状态不可续期：${g.status}` });
 
       const ttlHours = Number(req.body?.ttlHours || 0);
       const base = g.status === 'accepted' && Number(g.expires_at) > now() ? Number(g.expires_at) : now();
@@ -878,7 +878,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
       const isOwner = String(g.owner_id) === uidMe;
       const isGrantee = String(g.grantee_id) === uidMe;
       if (!isOwner && !isGrantee) return res.status(403).json({ error: '无权操作此授权' });
-      if (!['accepted', 'pending', 'expired'].includes(g.status)) return res.status(409).json({ error: '当前状态不可撤销：' + g.status });
+      if (!['accepted', 'pending', 'expired'].includes(g.status)) return res.status(409).json({ error: `当前状态不可撤销：${g.status}` });
 
       exec(`UPDATE agent_grants SET status='revoked', revoke_reason=?, decided_at=? WHERE id=?`,
         [req.body?.reason || (isOwner ? 'owner_revoked' : 'grantee_released'), now(), g.id]);
@@ -888,7 +888,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
       if (g.chat_id) {
         try {
           getDB().run('DELETE FROM participants WHERE chat_id=? AND agent_id=?', [g.chat_id, g.agent_id]);
-        } catch (_e) {}
+        } catch {}
       }
       push(isOwner ? g.grantee_id : g.owner_id, {
         type: 'agent_grant.revoked', grantId: g.id,

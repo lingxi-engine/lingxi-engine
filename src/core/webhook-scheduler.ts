@@ -26,9 +26,9 @@
  *        -d '{"token":"xxx","payload":"GitHub PR #123 已合并"}'
  */
 
+import { randomBytes } from 'crypto';
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import { randomBytes } from 'crypto';
 
 export interface WebhookJob {
   id: string;
@@ -113,7 +113,7 @@ export class WebhookScheduler {
   }
 
   createHook(opts: { name: string; promptTemplate: string; chatId?: string; agentId?: string; enabled?: boolean; allowedIps?: string[] }): WebhookJob {
-    const id = 'wh-' + Date.now().toString(36) + '-' + randomBytes(3).toString('hex');
+    const id = `wh-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
     const hook: WebhookJob = {
       id, name: opts.name,
       secret: randomBytes(16).toString('hex'),
@@ -191,7 +191,7 @@ export function isIpAllowed(ip: string, allowList: string[]): boolean {
         .map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
         .join('.*');
       try {
-        if (new RegExp('^' + pattern + '$').test(target)) return true;
+        if (new RegExp(`^${pattern}$`).test(target)) return true;
       } catch { /* 非法 pattern 跳过 */ }
       continue;
     }
@@ -256,5 +256,5 @@ export function registerWebhookRoutes(app: any, scheduler: WebhookScheduler, req
 
 /** express.json() 的懒加载包装（避免顶层 import 依赖顺序问题） */
 function express_json(req: any, res: any, next: any) {
-  import('express').then(m => m.json()(req, res, next)).catch(next);
+  void import('express').then((m) => { m.json()(req, res, next); }).catch((err: any) => { if (typeof next === 'function') next(err); });
 }

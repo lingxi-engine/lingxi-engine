@@ -180,14 +180,14 @@ export class MCPClient {
       // 一次性 set，避免重复覆盖
       this.pendingRequests.set(id, { resolve: wrappedResolve, reject: wrappedReject });
 
-      const data = JSON.stringify(msg) + '\n';
+      const data = `${JSON.stringify(msg)}\n`;
       this.process.stdin?.write(data);
     });
   }
 
   private sendNotification(method: string, params: any): void {
     const msg: MCPMessage = { jsonrpc: '2.0', method, params };
-    const data = JSON.stringify(msg) + '\n';
+    const data = `${JSON.stringify(msg)}\n`;
     this.process.stdin?.write(data);
   }
 

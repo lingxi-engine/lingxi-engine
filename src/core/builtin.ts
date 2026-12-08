@@ -8,10 +8,10 @@
  *  - 文件操作始终用 safePath
  */
 
-import type { Skill } from "../tools/types.js";
 import { execSync, execFileSync } from "child_process";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, readdirSync, rmSync, renameSync } from "fs";
-import { join, resolve, extname, isAbsolute } from "path";
+import { join, resolve, isAbsolute } from "path";
+import type { Skill, ToolDefinition } from "../tools/types.js";
 
 // ═══════════════════════════════════════════════
 // Docker 沙箱导入 — 默认启用，自动检测 Docker
@@ -94,7 +94,6 @@ export function leaveCollabMode() {
 // 导入其他模块
 // ═══════════════════════════════════════════════
 
-import type { ToolDefinition } from "../tools/types.js";
 
 // 搜索管理器实例（通过 setter 注入单例，避免多实例问题）
 import { SearchManager } from './search-providers.js';
@@ -204,7 +203,7 @@ async function handleCalculate(args: Record<string, any>) {
       .replace(/\bceil\b/g, "Math.ceil")
       .replace(/\bround\b/g, "Math.round")
       .replace(/\^/g, "**");
-    const result = Function('"use strict"; return (' + safeExpr + ")")();
+    const result = Function(`"use strict"; return (${safeExpr})`)();
     if (typeof result !== 'number' || !Number.isFinite(result)) {
       return { expression, error: '无法计算: 结果不是有效数字' };
     }
@@ -393,7 +392,7 @@ function fuzzyFind(haystack: string, needle: string): { found: boolean; start: n
   let idx = haystack.indexOf(needle); if (idx !== -1) return { found: true, start: idx, end: idx + needle.length, strategy: 'exact' };
   const t = needle.trim(); idx = haystack.indexOf(t); if (idx !== -1) return { found: true, start: idx, end: idx + t.length, strategy: 'trim' };
   const col = (s: string) => s.replace(/\s+/g, ' ');
-  let ci = col(haystack).indexOf(col(needle));
+  const ci = col(haystack).indexOf(col(needle));
   if (ci !== -1) { let oi=0,cn=0; while(cn<ci&&oi<haystack.length){if(/\s/.test(haystack[oi])){while(oi<haystack.length&&/\s/.test(haystack[oi]))oi++;cn++}else{oi++;cn++}} return { found: true, start: oi, end: oi+needle.length, strategy: 'collapse' }; }
   const ni = (s: string) => s.replace(/\t/g, '    '); idx = ni(haystack).indexOf(ni(needle));
   if (idx !== -1) return { found: true, start: idx, end: idx+ni(needle).length, strategy: 'indent' };
@@ -411,9 +410,9 @@ function fuzzyFind(haystack: string, needle: string): { found: boolean; start: n
   if (needle.length > 20) { idx = haystack.indexOf(needle.slice(0,20)); if (idx !== -1) return { found: true, start: idx, end: idx+needle.length, strategy: 'first20' };
     idx = haystack.indexOf(needle.slice(-20)); if (idx !== -1) return { found: true, start: idx-(needle.length-20), end: idx+20, strategy: 'last20' }; }
   // Strategy 9: CRLF -> LF normalization via char codes
-  var cr = String.fromCharCode(13);
-  idx = haystack.replace(new RegExp(cr+'\\n','g'),'\n').replace(new RegExp(cr,'g'),'\n')
-    .indexOf(needle.replace(new RegExp(cr+'\\n','g'),'\n').replace(new RegExp(cr,'g'),'\n'));
+  const cr = String.fromCharCode(13);
+  idx = haystack.replace(new RegExp(`${cr}\\n`,'g'),'\n').replace(new RegExp(cr,'g'),'\n')
+    .indexOf(needle.replace(new RegExp(`${cr}\\n`,'g'),'\n').replace(new RegExp(cr,'g'),'\n'));
   if (idx !== -1) return { found: true, start: idx, end: idx+needle.length, strategy: 'crlf' };
   return { found: false, start: 0, end: 0, strategy: 'none' };
 }
@@ -421,9 +420,9 @@ function fuzzyFind(haystack: string, needle: string): { found: boolean; start: n
 function generateUnifiedDiff(oldText: string, newText: string, filePath: string): string {
   const oL = oldText.split('\n'), nL = newText.split('\n'), maxL = Math.max(oL.length, nL.length), lines: string[] = [];
   for (let i = 0; i < maxL; i++) { const o = i < oL.length ? oL[i] : null, n = i < nL.length ? nL[i] : null;
-    if (o !== n) { if (o !== null) lines.push('-' + o); if (n !== null) lines.push('+' + n); } else lines.push(' ' + o); }
-  if (lines.length === 0) return '--- a/' + filePath + '\n+++ b/' + filePath + '\n@@ -1,1 +1,1 @@\n (no changes)';
-  return '--- a/' + filePath + '\n+++ b/' + filePath + '\n@@ -1,' + oL.length + ' +1,' + nL.length + ' @@\n' + lines.join('\n');
+    if (o !== n) { if (o !== null) lines.push(`-${o}`); if (n !== null) lines.push(`+${n}`); } else lines.push(` ${o}`); }
+  if (lines.length === 0) return `--- a/${filePath}\n+++ b/${filePath}\n@@ -1,1 +1,1 @@\n (no changes)`;
+  return `--- a/${filePath}\n+++ b/${filePath}\n@@ -1,${oL.length} +1,${nL.length} @@\n${lines.join('\n')}`;
 }
 
 async function handlePatchFile(args: Record<string, any>) {
@@ -456,7 +455,7 @@ async function handleGitDiff(args: Record<string, any>) { const { staged=false, 
 
 const TOOL_GIT_LOG: ToolDefinition = { name: "git_log", description: "Show commit history. Read-only.", parameters: { type: "object", properties: { count: { type: "number", default: 10 }, file: { type: "string" }, path: { type: "string" } }, required: [] } };
 async function handleGitLog(args: Record<string, any>) { const { count=10, file, path: rp=process.cwd() } = args;
-  try { const p = ['git','log','-'+Math.min(count,50),'--oneline','--decorate']; if (file) p.push('--',file);
+  try { const p = ['git','log',`-${Math.min(count,50)}`,'--oneline','--decorate']; if (file) p.push('--',file);
     const out = execFileSync(p[0], p.slice(1), { cwd: rp, encoding: 'utf8', timeout: 10000 }); return { log: out||'(no commits)', count, repoPath: rp, ok: true }; }
   catch (e: any) { return { error: `git log: ${e.stderr||e.message}`, repoPath: rp, ok: false }; } }
 
@@ -516,8 +515,8 @@ async function handleCodeExecute(args: Record<string, any>) {
     const logs: string[] = [];
     const fakeConsole = {
       log: (...args: any[]) => logs.push(args.map(String).join(" ")),
-      error: (...args: any[]) => logs.push("[ERROR] " + args.map(String).join(" ")),
-      warn: (...args: any[]) => logs.push("[WARN] " + args.map(String).join(" ")),
+      error: (...args: any[]) => logs.push(`[ERROR] ${args.map(String).join(" ")}`),
+      warn: (...args: any[]) => logs.push(`[WARN] ${args.map(String).join(" ")}`),
     };
     const vm = await import("vm");
     const script = new vm.Script(code);
@@ -628,7 +627,7 @@ async function handleShellExec(args: Record<string, any>) {
       const result = await runShellInDockerFn(fullCmd, timeout);
       return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode ?? 1, sandbox: 'docker' };
     } catch (err: any) {
-      return { error: 'Docker 沙箱执行失败: ' + err.message, exitCode: -1 };
+      return { error: `Docker 沙箱执行失败: ${err.message}`, exitCode: -1 };
     }
   }
 
@@ -671,8 +670,8 @@ async function handleListDir(args: Record<string, any>) {
   const { path: dirPath, recursive = false } = args;
   try {
     const absPath = safePath(dirPath);
-    if (!existsSync(absPath)) return { error: 'dir not found: ' + dirPath };
-    if (!statSync(absPath).isDirectory()) return { error: 'not a directory: ' + dirPath };
+    if (!existsSync(absPath)) return { error: `dir not found: ${dirPath}` };
+    if (!statSync(absPath).isDirectory()) return { error: `not a directory: ${dirPath}` };
     const items: any[] = [];
     const walk = (dir: string) => {
       for (const name of readdirSync(dir)) {
@@ -685,7 +684,7 @@ async function handleListDir(args: Record<string, any>) {
     walk(absPath);
     return { path: absPath, items, count: items.length };
   } catch (err: any) {
-    return { error: 'list_dir failed: ' + err.message };
+    return { error: `list_dir failed: ${err.message}` };
   }
 }
 
@@ -710,13 +709,13 @@ async function handleDeleteFile(args: Record<string, any>) {
   const { path: targetPath, recursive = false } = args;
   try {
     const absPath = safePath(targetPath);
-    if (!existsSync(absPath)) return { error: 'path not found: ' + targetPath };
+    if (!existsSync(absPath)) return { error: `path not found: ${targetPath}` };
     if (recursive) rmSync(absPath, { recursive: true, force: true });
     else if (statSync(absPath).isDirectory()) rmSync(absPath, { recursive: false });
     else rmSync(absPath, { force: true });
     return { deleted: targetPath, ok: true };
   } catch (err: any) {
-    return { error: 'delete failed: ' + err.message, path: targetPath };
+    return { error: `delete failed: ${err.message}`, path: targetPath };
   }
 }
 
@@ -742,11 +741,11 @@ async function handleRenameFile(args: Record<string, any>) {
   try {
     const absOld = safePath(oldPath);
     const absNew = safePath(newPath);
-    if (!existsSync(absOld)) return { error: 'path not found: ' + oldPath };
+    if (!existsSync(absOld)) return { error: `path not found: ${oldPath}` };
     renameSync(absOld, absNew);
     return { from: oldPath, to: newPath, ok: true };
   } catch (err: any) {
-    return { error: 'rename failed: ' + err.message };
+    return { error: `rename failed: ${err.message}` };
   }
 }
 
@@ -841,7 +840,7 @@ async function handleWebFetch(args: Record<string, any>) {
       const titleMatch = raw.match(/<title[^>]*>([^<]*)<\/title>/i);
       const title = titleMatch ? titleMatch[1].trim() : null;
 
-      const truncated = text.length > max_length ? text.slice(0, max_length) + '\n...[truncated]' : text;
+      const truncated = text.length > max_length ? `${text.slice(0, max_length)}\n...[truncated]` : text;
 
       return {
         url,
@@ -872,7 +871,7 @@ async function handleWebFetch(args: Record<string, any>) {
     // 纯文本
     if (contentType.includes('text/') || contentType.includes('application/xml') || contentType.includes('application/javascript')) {
       const raw = new TextDecoder().decode(buffer);
-      const truncated = raw.length > max_length ? raw.slice(0, max_length) + '\n...[truncated]' : raw;
+      const truncated = raw.length > max_length ? `${raw.slice(0, max_length)}\n...[truncated]` : raw;
       return { url, content_type: contentType.split(';')[0], bytes, text_length: raw.length, content: truncated };
     }
 
@@ -891,7 +890,7 @@ async function handleWebFetch(args: Record<string, any>) {
 
     // 其他
     const raw = new TextDecoder().decode(buffer);
-    const truncated = raw.length > max_length ? raw.slice(0, max_length) + '\n...[truncated]' : raw;
+    const truncated = raw.length > max_length ? `${raw.slice(0, max_length)}\n...[truncated]` : raw;
     return {
       url,
       content_type: contentType.split(';')[0] || 'unknown',
@@ -951,7 +950,7 @@ async function handleDelegateTask(args: Record<string, any>) {
     const result = await _subAgentManager.awaitResult(taskId, Math.min(timeout, 180) * 1000);
     if (!result) return { error: '子任务未返回结果' };
     if (result.status === 'completed') {
-      return { taskId, status: 'completed', result: result.result, duration: (result.completedAt - result.createdAt) + 'ms' };
+      return { taskId, status: 'completed', result: result.result, duration: `${result.completedAt - result.createdAt}ms` };
     }
     return { taskId, status: result.status, error: result.error || '未知错误' };
   } catch (err: any) {
@@ -1048,7 +1047,7 @@ async function handleJsonParse(args: Record<string, any>) {
     };
   } catch (err: any) {
     // 返回部分信息帮助调试
-    const preview = cleaned.length > 500 ? cleaned.slice(0, 500) + '...' : cleaned;
+    const preview = cleaned.length > 500 ? `${cleaned.slice(0, 500)}...` : cleaned;
     return {
       error: `JSON parse failed: ${err.message}`,
       preview,

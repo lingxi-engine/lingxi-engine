@@ -39,7 +39,7 @@ function okResponse(model: string) {
 let passed = 0, failed = 0;
 function assert(name: string, cond: boolean, detail?: string) {
   if (cond) { passed++; console.log(`  PASS ${name}`); }
-  else { failed++; console.log(`  FAIL ${name} ${detail ? '— ' + detail : ''}`); }
+  else { failed++; console.log(`  FAIL ${name} ${detail ? `— ${detail}` : ''}`); }
 }
 
 async function main() {
@@ -97,7 +97,7 @@ async function main() {
     let threw = false;
     try {
       await hub.generate({ model: 'model-alpha', messages: [{ role: 'user', content: 'hi' }] });
-    } catch (e: any) {
+    } catch {
       threw = true;
     }
     assert('跳过熔断中的备胎并抛错', threw);

@@ -288,7 +288,7 @@ export class BrowserManager {
           if (!newTabRes.ok) newTabRes = await fetch(newTabUrl); // 旧版兼容 GET
           const newTab = await newTabRes.json() as any;
           if (!newTab || !newTab.webSocketDebuggerUrl) {
-            return { error: '创建新标签页失败：' + JSON.stringify(newTab).slice(0, 200) };
+            return { error: `创建新标签页失败：${JSON.stringify(newTab).slice(0, 200)}` };
           }
           createdTabId = newTab.id || '';
           connectUrl = newTab.webSocketDebuggerUrl;
@@ -392,17 +392,17 @@ export class BrowserManager {
           const name = el.getAttribute('aria-label') || el.getAttribute('name') || el.getAttribute('placeholder') || (el.textContent || '').trim().slice(0, 50) || '';
           // 生成唯一选择器
           let selector = '';
-          if (el.id) selector = '#' + el.id;
-          else if (el.getAttribute('name')) selector = el.tagName.toLowerCase() + '[name="' + el.getAttribute('name') + '"]';
+          if (el.id) selector = `#${el.id}`;
+          else if (el.getAttribute('name')) selector = `${el.tagName.toLowerCase()}[name="${el.getAttribute('name')}"]`;
           else {
             const path: string[] = [];
             for (let current: HTMLElement | null = el; current && current !== document.body; current = current.parentElement) {
               let seg = current.tagName.toLowerCase();
-              if (current.id) { seg += '#' + current.id; path.unshift(seg); break; }
+              if (current.id) { seg += `#${current.id}`; path.unshift(seg); break; }
               const parent: HTMLElement | null = current.parentElement;
               if (parent) {
                 const siblings = Array.from(parent.children).filter((c: Element) => c.tagName === current!.tagName);
-                if (siblings.length > 1) seg += ':nth-of-type(' + (siblings.indexOf(current) + 1) + ')';
+                if (siblings.length > 1) seg += `:nth-of-type(${siblings.indexOf(current) + 1})`;
               }
               path.unshift(seg);
             }

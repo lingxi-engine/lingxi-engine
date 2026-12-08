@@ -4,8 +4,8 @@
  * 依赖：轻量规则 + 可选 LLM 判断
  */
 
-import { globalDedup } from './semantic-dedup.js';
 import { extractJsonObject } from './json-extract.js';
+import './semantic-dedup.js';
 
 export interface FactEntry {
   key: string;
@@ -156,7 +156,7 @@ export class RuleBasedConflictDetector {
     if (!isPref) return null;
 
     // 同类别偏好反转
-    for (const [category, values] of Object.entries(this.mutuallyExclusive)) {
+    for (const [, values] of Object.entries(this.mutuallyExclusive)) {
       const eVal = exist.value;
       const nVal = newer.value;
       const eHas = values.some(v => eVal.includes(v));
@@ -195,7 +195,7 @@ export class RuleBasedConflictDetector {
     );
   }
 
-  private assessSeverity(key: string, oldVal: string, newVal: string): 'low' | 'medium' | 'high' {
+  private assessSeverity(key: string, _oldVal: string, _newVal: string): 'low' | 'medium' | 'high' {
     const highSeverityKeys = ['姓名', '名字', '身份证', '手机', '邮箱', '地址', '过敏'];
     if (highSeverityKeys.some(k => key.includes(k))) return 'high';
     if (key.includes('偏好') || key.includes('喜欢') || key.includes('讨厌') || key.includes('爱吃') || key.includes('不吃')) return 'low';

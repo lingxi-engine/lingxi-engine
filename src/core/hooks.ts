@@ -3,8 +3,8 @@
  * 在关键事件触发时执行绑定的回调
  */
 
+import { execFile } from 'child_process';
 import { existsSync, writeFileSync, readFileSync } from 'fs';
-import { exec, execFile } from 'child_process';
 
 export type HookEvent =
   | 'messageReceived'

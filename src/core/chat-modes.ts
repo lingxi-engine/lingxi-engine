@@ -12,7 +12,7 @@
  */
 
 import { getChatMode as dbGetChatMode, setChatMode as dbSetChatMode } from '../storage/db.js';
-import { renderPrompt, type TemplateVariables } from './chat-mode-templates.js';
+import { renderPrompt } from './chat-mode-templates.js';
 
 export type ChatMode = 'free' | 'route' | 'debate' | 'chain' | 'roundtable' | 'vote' | 'brainstorm';
 
@@ -86,7 +86,7 @@ export async function dispatchByMode(
 // ─── 自由模式 ───────────────────────────────────────
 function dispatchFree(
   _chatId: string, senderId: string, senderType: 'user' | 'agent',
-  content: string, agents: any[], agentManager: any
+  content: string, agents: any[], _agentManager: any
 ): ModeDispatchResult {
   const responses: ModeDispatchResult['responses'] = [];
   for (const agent of agents) {
@@ -113,7 +113,7 @@ function dispatchFree(
 }
 
 function shouldAgentRespond(agent: any, content: string, senderType: 'user' | 'agent'): boolean {
-  const mentioned = content.includes('@' + agent.displayName) || content.includes('@' + agent.id);
+  const mentioned = content.includes(`@${agent.displayName}`) || content.includes(`@${agent.id}`);
   if (mentioned) return true;
   switch (agent.autonomy) {
     case 'passive': return false;
@@ -145,7 +145,7 @@ async function dispatchRoute(
       const agentNames = otherAgents.map(a => a.displayName).join(', ');
       
       // 使用模板系统渲染路由分析 prompt
-      const { prompt: routePrompt, forceJson, jsonSchema } = renderPrompt('route', 'analyze', {
+      const { prompt: routePrompt, forceJson } = renderPrompt('route', 'analyze', {
         chatId,
         content,
         senderId,
@@ -196,7 +196,7 @@ async function dispatchRoute(
           const responses: ModeDispatchResult['responses'] = selectedAgents.map((agent, i) => ({
             chatId,
             agentId: agent.id,
-            triggerMessage: { id: 'route-' + Date.now(), content, senderId },
+            triggerMessage: { id: `route-${Date.now()}`, content, senderId },
             delayMs: i * 1500,
           }));
           return { responses };
@@ -222,7 +222,7 @@ async function dispatchRoute(
   responses.push({
     chatId,
     agentId: routerAgent.id,
-    triggerMessage: { id: 'route-' + Date.now(), content, senderId },
+    triggerMessage: { id: `route-${Date.now()}`, content, senderId },
     customPrompt: fallbackPrompt,
   });
 
@@ -231,7 +231,7 @@ async function dispatchRoute(
       responses.push({
         chatId,
         agentId: agent.id,
-        triggerMessage: { id: 'route-' + Date.now(), content, senderId },
+        triggerMessage: { id: `route-${Date.now()}`, content, senderId },
         delayMs: 2000,
       });
     }
@@ -260,7 +260,7 @@ function dispatchDebate(
     const stance = debateTopics[i];
     
     // 使用模板系统渲染辩论立场 prompt
-    const { prompt: stancePrompt, forceJson, jsonSchema } = renderPrompt('debate', 'stance', {
+    const { prompt: stancePrompt } = renderPrompt('debate', 'stance', {
       chatId,
       content,
       senderId,
@@ -270,7 +270,7 @@ function dispatchDebate(
     responses.push({
       chatId,
       agentId: agent.id,
-      triggerMessage: { id: 'debate-' + Date.now(), content, senderId },
+      triggerMessage: { id: `debate-${Date.now()}`, content, senderId },
       customPrompt: stancePrompt,
       stage: stance,
     });
@@ -286,7 +286,7 @@ function dispatchDebate(
 // ─── 链式 ───────────────────────────────────────────
 function dispatchChain(
   chatId: string, senderId: string, content: string,
-  agents: any[], db: any
+  agents: any[], _db: any
 ): ModeDispatchResult {
   // 按加入顺序串行：上一个输出是下一个输入
   const activeAgents = agents.filter((a: any) => a.autonomy !== 'passive');
@@ -306,7 +306,7 @@ function dispatchChain(
     responses.push({
       chatId,
       agentId: agent.id,
-      triggerMessage: { id: 'chain-' + Date.now(), content, senderId },
+      triggerMessage: { id: `chain-${Date.now()}`, content, senderId },
       customPrompt: isFirst
         ? `【链式协作 - 第 ${i + 1} 步：${stage}】
 
@@ -332,7 +332,7 @@ function dispatchChain(
 // ─── 圆桌式 ─────────────────────────────────────────
 function dispatchRoundtable(
   chatId: string, senderId: string, content: string,
-  agents: any[], db: any
+  agents: any[], _db: any
 ): ModeDispatchResult {
   const activeAgents = agents.filter((a: any) => a.autonomy !== 'passive');
   if (activeAgents.length < 2) {
@@ -350,7 +350,7 @@ function dispatchRoundtable(
     responses.push({
       chatId,
       agentId: agent.id,
-      triggerMessage: { id: 'round-' + Date.now(), content, senderId },
+      triggerMessage: { id: `round-${Date.now()}`, content, senderId },
       customPrompt: `【圆桌讨论 - 第 1 轮 / 共 ${maxRounds} 轮】
 
 议题：${content}
@@ -388,7 +388,7 @@ function dispatchVote(
   const responses: ModeDispatchResult['responses'] = [];
     for (const agent of activeAgents) {
       // 使用模板系统渲染投票 prompt
-      const { prompt: votePrompt, forceJson, jsonSchema } = renderPrompt('vote', 'vote', {
+      const { prompt: votePrompt } = renderPrompt('vote', 'vote', {
         chatId,
         content,
         senderId,
@@ -398,7 +398,7 @@ function dispatchVote(
       responses.push({
         chatId,
         agentId: agent.id,
-        triggerMessage: { id: 'vote-' + Date.now(), content, senderId },
+        triggerMessage: { id: `vote-${Date.now()}`, content, senderId },
         customPrompt: votePrompt,
       });
     }
@@ -419,7 +419,7 @@ export function dispatchDebateSummary(
   if (!firstAgent) return null;
 
   // 使用模板系统渲染辩论总结 prompt
-  const { prompt: summaryPrompt, forceJson, jsonSchema } = renderPrompt('debate', 'summary', {
+  const { prompt: summaryPrompt } = renderPrompt('debate', 'summary', {
     chatId,
     content: allReplies,
     senderId: 'system',
@@ -449,7 +449,7 @@ export function dispatchRoundtableNext(
     if (!firstAgent) return null;
 
     // 使用模板系统渲染圆桌总结 prompt
-    const { prompt: summaryPrompt, forceJson, jsonSchema } = renderPrompt('roundtable', 'summary', {
+    const { prompt: summaryPrompt } = renderPrompt('roundtable', 'summary', {
       chatId,
       content: `圆桌讨论第 ${round} 轮结束`,
       senderId: 'system',
@@ -480,7 +480,7 @@ export function dispatchRoundtableNext(
     responses.push({
       chatId,
       agentId: agents[i].id,
-      triggerMessage: { id: 'round-next-' + round, content: '', senderId: 'system' },
+      triggerMessage: { id: `round-next-${round}`, content: '', senderId: 'system' },
       customPrompt: roundPrompt,
       delayMs: i * 3000,
       stage: `第${round + 1}轮`,
@@ -506,7 +506,7 @@ export function dispatchVoteSummary(
   if (!firstAgent) return null;
 
   // 使用模板系统渲染投票开票 prompt
-  const { prompt: summaryPrompt, forceJson, jsonSchema } = renderPrompt('vote', 'summary', {
+  const { prompt: summaryPrompt } = renderPrompt('vote', 'summary', {
     chatId,
     content: allVotes,
     senderId: 'system',
@@ -554,7 +554,7 @@ function dispatchBrainstorm(
     responses.push({
       chatId,
       agentId: agent.id,
-      triggerMessage: { id: 'brainstorm-' + Date.now(), content, senderId },
+      triggerMessage: { id: `brainstorm-${Date.now()}`, content, senderId },
       customPrompt: divergePrompt,
       delayMs: i * 2500,
       stage: '发散',
@@ -590,7 +590,7 @@ export function dispatchBrainstormNext(
       .join('\n\n');
 
     // 使用模板系统渲染头脑风暴汇总 prompt
-    const { prompt: summaryPrompt, forceJson, jsonSchema } = renderPrompt('brainstorm', 'summary', {
+    const { prompt: summaryPrompt } = renderPrompt('brainstorm', 'summary', {
       chatId,
       content: allIdeas,
       senderId: 'system',
@@ -615,7 +615,7 @@ export function dispatchBrainstormNext(
     const agent = activeAgents[i];
     
     // 使用模板系统渲染头脑风暴收敛 prompt
-    const { prompt: convergePrompt, forceJson, jsonSchema } = renderPrompt('brainstorm', 'converge', {
+    const { prompt: convergePrompt } = renderPrompt('brainstorm', 'converge', {
       chatId,
       content: topic,
       senderId: 'system',
@@ -625,7 +625,7 @@ export function dispatchBrainstormNext(
     responses.push({
       chatId,
       agentId: agent.id,
-      triggerMessage: { id: 'brainstorm-converge-' + Date.now(), content: topic, senderId: 'system' },
+      triggerMessage: { id: `brainstorm-converge-${Date.now()}`, content: topic, senderId: 'system' },
       customPrompt: convergePrompt,
       delayMs: i * 2500,
       stage: '收敛',

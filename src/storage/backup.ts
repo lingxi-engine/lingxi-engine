@@ -15,11 +15,16 @@ import { encryptField, decryptField } from './field-crypto.js';
 
 /** 敏感列：<表, 列[]> —— 导出时置空，导入时拒绝回写（防备份被篡改） */
 const SENSITIVE_COLUMNS: Record<string, string[]> = {
-  users: ['password_hash'],
-  user_sessions: ['refresh_token_hash'],
+  users: ['password_hash', 'invite_code'],
+  user_sessions: ['refresh_token_hash', 'refresh_token_key'], // refresh_token_key = SHA-256(refresh_token)，由 session-key.ts 运行时 ALTER TABLE 动态补列
   user_verifications: ['token'],
   verification_codes: ['code'],
   app_instance_secrets: ['secret'],
+  // FIX-SENSITIVE(2026-12-08): schema 关键字审计发现此前漏了 3 个敏感列。
+  //   - e2ee_keys.private_key：端到端加密私钥，备份外泄即可解密历史密文；
+  //   - invite_codes.code / users.invite_code：可用邀请码 = 注册凭据，可被滥用批量注册。
+  e2ee_keys: ['private_key'],
+  invite_codes: ['code'],
   lan_outbox: ['body'], // 离线队列可能含聊天内容
 };
 
@@ -125,7 +130,7 @@ export function importBackup(data: unknown, mode: 'replace' | 'merge' = 'replace
     db.run('BEGIN');
     for (const [table, rows] of Object.entries(b.tables)) {
       if (!existing.has(table)) { skippedTables.push(table); continue; }
-      if (!Array.isArray(rows)) { skippedTables.push(table + '(非数组)'); continue; }
+      if (!Array.isArray(rows)) { skippedTables.push(`${table}(非数组)`); continue; }
       const cols = tableColumns(db, table);
       if (!cols.length) { skippedTables.push(table); continue; }
 

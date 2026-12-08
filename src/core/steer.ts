@@ -1,6 +1,6 @@
 
-import { existsSync, mkdirSync, writeFileSync, readFileSync, statSync } from 'fs';
-import { join } from 'path';
+import 'fs';
+import 'path';
 
 export interface SteerCommand {
   type: 'redirect' | 'supplement' | 'priority' | 'cancel';
@@ -59,12 +59,12 @@ export class SteerManager {
   toPrompt(taskId: string): string {
     const cmds = this.getPending(taskId);
     if (cmds.length === 0) return '';
-    return cmds.map(function(c) {
-      var prefix = '[steer]';
+    return cmds.map((c) => {
+      let prefix = '[steer]';
       if (c.type === 'redirect') prefix = '[steer-redirect]';
       else if (c.type === 'supplement') prefix = '[steer-supplement]';
       else if (c.type === 'cancel') prefix = '[steer-cancel]';
-      return prefix + ' ' + c.message;
+      return `${prefix} ${c.message}`;
     }).join('\n');
   }
 }

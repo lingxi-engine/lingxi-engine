@@ -1,5 +1,5 @@
 import { v4 as uuid } from 'uuid';
-import { updateAgentMemoryWithChecks, upsertChatMemoryWithChecks } from '../memory/memory-write-integration.js';
+import { updateAgentMemoryWithChecks } from '../memory/memory-write-integration.js';
 
 export type AutonomyLevel = 'passive' | 'semi' | 'full';
 
@@ -101,10 +101,10 @@ export class AgentManager {
   constructor(private db: any, private aiHub: any, private toolRegistry?: any) {}
 
   register(userId: string, displayName: string, personality = '', autonomy: AutonomyLevel = 'semi'): AgentDTO {
-    const agentId = 'agent-' + userId + '-' + uuid().slice(0, 6);
+    const agentId = `agent-${userId}-${uuid().slice(0, 6)}`;
     const defaultModel = this.aiHub?.getDefaultModel?.() || '';
     const agent = this.db.createAgent(agentId, userId, displayName, personality, autonomy, defaultModel);
-    console.log('[AgentManager] register:', agentId, 'model=' + defaultModel);
+    console.log('[AgentManager] register:', agentId, `model=${defaultModel}`);
     const dto = rowToDTO(agent);
     // 同步技能到 ToolRegistry
     if (this.toolRegistry && dto.skills?.length) {
@@ -140,7 +140,7 @@ export class AgentManager {
 
   async update(id: string, updates: Partial<AgentDTO>): Promise<AgentDTO> {
     const agent: AgentRow | undefined = this.db.getAgent(id);
-    if (!agent) throw new Error('Agent not found: ' + id);
+    if (!agent) throw new Error(`Agent not found: ${id}`);
     if (updates.displayName) agent.display_name = updates.displayName;
     if (updates.model !== undefined) agent.model = updates.model;
     if (updates.modelSource) agent.model_source = updates.modelSource;

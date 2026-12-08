@@ -25,7 +25,7 @@ import 'dotenv/config';
       fileVals.set(k, v);
     }
     const override = String(process.env.LINGXI_ENV_OVERRIDE ?? 'true').toLowerCase() !== 'false';
-    const mask = (x: string) => (!x ? x : x.length <= 10 ? x.slice(0, 3) + '***' : x.slice(0, 8) + '***');
+    const mask = (x: string) => (!x ? x : x.length <= 10 ? `${x.slice(0, 3)}***` : `${x.slice(0, 8)}***`);
     const shadows: string[] = [];
     for (const [k, fv] of fileVals) {
       const pv = process.env[k];
@@ -62,40 +62,35 @@ import 'dotenv/config';
       delete process.env.LAN_SECRET;
       console.log('[LAN] 已停用自动生成的 LAN_SECRET（每实例不同会导致跨引擎加好友 403）。跨引擎好友/群组恢复可用；如需私有局域网鉴权请在所有引擎手动设置相同的 LAN_SECRET。');
     }
-  } catch (e) { /* 绝不阻断启动 */ }
+  } catch { /* 绝不阻断启动 */ }
 })();
-import express from 'express';
-import { WebSocketServer, WebSocket } from 'ws';
+import { randomInt, timingSafeEqual } from 'crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync } from 'fs';
 import { createServer } from 'http';
-import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync, readdirSync, statSync } from 'fs';
-import { randomInt, timingSafeEqual, randomBytes } from 'crypto';
 import * as path from 'path';
-import * as zlib from 'zlib';
 import { join } from 'path';
+import * as zlib from 'zlib';
+import express from 'express';
 import multer from 'multer';
-import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, createInviteCode, listInviteCodes, updateAgent, getChatMode, setChatMode, CHAT_MODES, nextNumericId, createChat, addParticipant, removeParticipant, getAgent, getAgentByUserId, deleteFriendshipByPair, syncAgentToPrivateChats } from './src/storage/db.js';
-import { initGoalTrackerTable, GoalTracker } from './src/core/goal-tracker.js';
+import { WebSocketServer, WebSocket } from 'ws';
+import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, createInviteCode, listInviteCodes, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest } from './src/storage/db.js';
+// FIX-BACKUP(2026-12-08): 备份实现位于 src/storage/backup.ts（此前从未被 import，
+// 导致 (db as any).exportBackup() 运行时必然 TypeError → /api/export/backup 100% 报 500，
+// 而 backup-roundtrip.test.ts 直接 import 该死文件，测试全绿、缺陷长期隐身）。
+// 注意：只挂载导出方向 —— importBackup 会对 messages.content 调 encryptField()，
+// 而 db.ts 读取路径不解密，导入后聊天记录会变成密文，故不暴露导入接口。
+import { exportBackup } from './src/storage/backup.js';
 // 好友系统安全/功能修复(2026-11-15)：撤回请求 + 好友请求限流
-import { getFriendshipById, withdrawFriendRequest } from './src/storage/db.js';
-import { friendRequestRateLimit } from './src/core/mesh-security.js';
-import type { ProjectGoal } from './src/core/goal-tracker.js';
 
-import * as auth from './src/auth/index.js';
-import { registrationOpen, registrationClosedReply } from './src/auth/registration-gate.js';
-import { adminAuth } from './src/middleware/admin-auth.js';
-import { jwtAuth, isTrustedLocalSource } from './src/middleware/jwt-auth.js';
-import { registerAppConnectRoutes } from './src/routes/app-connect.js';
 import { AppDirectoryStore } from './src/storage/app-directory.js';
-import { isDevMode, timingSafeTokenEqual } from './src/security/token-compare.js';
-import { metricsMiddleware, renderMetrics, setGauge } from './src/middleware/metrics.js';
-import { apiRateLimit, authRateLimit } from './src/middleware/rate-limit.js';
+import { apiRateLimit, authRateLimit, loginIpRateLimit, loginAccountRateLimit, codeSendRateLimit } from './src/middleware/rate-limit.js';
 import { pairAndCreateRoom, createSameInstanceGroup } from './src/social/same-instance-social.js';
 import { MessageRouter } from './src/core/router.js';
 import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
-import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getMeshInfo, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, type PeerMessage } from './src/core/instance-mesh.js';
-import { startLanDiscovery, stopLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, getLanIp, registerMeshPeer, type LanUser } from './src/net/lan-discovery.js';
+import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, type PeerMessage } from './src/core/instance-mesh.js';
+import { startLanDiscovery, getLanPeers, getLanSelfInfo, registerMeshPeer, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
 import { LanSocialHub, LAN_SOCIAL_CHANNEL } from './src/net/lan-social.js';
 import { ToolRegistry } from './src/tools/registry.js';
@@ -108,7 +103,7 @@ import { ProviderRegistry } from './src/ai/provider-registry.js';
 import { BrowserManager } from './src/tools/browser.js';
 import { TaskOrchestrator } from './src/tools/task-orchestrator.js';
 import { PluginManager } from './src/plugins/plugin-manager.js';
-import { CronScheduler, createCronJob, validateSchedule, type JobPayload } from './src/core/cron-scheduler.js';
+import { CronScheduler, createCronJob, validateSchedule } from './src/core/cron-scheduler.js';
 import { WebhookScheduler, registerWebhookRoutes } from './src/core/webhook-scheduler.js';
 import { logger } from './src/core/logger.js';
 import { errorHandler, notFoundHandler } from './src/http/error.js';
@@ -116,18 +111,19 @@ import { registerV17Routes } from './src/routes-v1.7.js';
 import { SessionManager } from './src/core/session-manager.js';
 import { SubAgentManager } from './src/core/subagent-manager.js';
 import { TelegramAdapter, type TelegramConfig } from './src/channels/telegram.js';
-import { DiscordAdapter, type DiscordConfig } from './src/channels/discord.js';
-import { SlackAdapter, type SlackConfig } from './src/channels/slack.js';
-import { WeChatAdapter, type WeChatConfig } from './src/channels/wechat.js';
-import { FeishuAdapter, type FeishuConfig } from './src/channels/feishu.js';
-import { QQBotAdapter, type QQBotConfig } from './src/channels/qqbot.js';
-import { WhatsAppAdapter, type WhatsAppConfig } from './src/channels/whatsapp.js';
-import { SignalAdapter, type SignalConfig } from './src/channels/signal.js';
-import { IMessageAdapter, type IMessageConfig } from './src/channels/imessage.js';
+import { DiscordAdapter } from './src/channels/discord.js';
+import { SlackAdapter } from './src/channels/slack.js';
+import { WeChatAdapter } from './src/channels/wechat.js';
+import { FeishuAdapter } from './src/channels/feishu.js';
+import { QQBotAdapter } from './src/channels/qqbot.js';
+import { WhatsAppAdapter } from './src/channels/whatsapp.js';
+import { SignalAdapter } from './src/channels/signal.js';
+import { IMessageAdapter } from './src/channels/imessage.js';
 import { ApprovalManager } from './src/core/approval.js';
-import { HookManager, type HookEvent } from './src/core/hooks.js';
-import { InboxManager, addAuditLog, type InboxItem, type InboxType } from './src/core/inbox.js';
-import { getAllTemplates, getTemplate, setTemplate, deleteTemplate, isValidTemplateMode, isValidTemplatePhase } from './src/core/chat-mode-templates.js';
+import { HookManager } from './src/core/hooks.js';
+import { InboxManager, addAuditLog } from './src/core/inbox.js';
+import { recordAudit, listAudit, actorFromReq } from './src/core/audit-log.js';
+import { getAllTemplates, getTemplate, setTemplate, deleteTemplate, resetTemplate, resetAllTemplates, getDeletedTemplates, isValidTemplateMode, isValidTemplatePhase } from './src/core/chat-mode-templates.js';
 import { ChannelManager } from './src/channels/manager.js';
 import { SkillManager } from './src/skills/skill-manager.js';
 import { SecureSkillMarket } from './src/skills/skill-market-secure.js';
@@ -137,17 +133,28 @@ import { STTManager } from './src/voice/stt.js';
 import { CustomProviderManager, INFERENCE_BACKENDS } from './src/ai/custom-providers.js';
 import { DebugPanel } from './src/dev/debug-panel.js';
 import { VisionManager } from './src/ai/vision.js';
-import { PushNotificationManager } from './src/core/push.js';
+import * as auth from './src/auth/index.js';
+import { registrationOpen, registrationClosedReply } from './src/auth/registration-gate.js';
+import { issueWsTicket, consumeWsTicket, WS_TICKET_TTL_MS } from './src/auth/ws-ticket.js';
+import { initGoalTrackerTable, GoalTracker, type ProjectGoal } from './src/core/goal-tracker.js';
+import './src/core/mesh-security.js';
 import { OutcomeTracker } from './src/core/outcome-tracker.js';
-import { createGoalOutcomeRoutes } from './src/routes/goals-outcomes.js';
-import { createProfileRoutes } from './src/routes/profile.js';
-import { createMiscRoutes } from './src/routes/misc.js';
-import { createUploadRoutes } from './src/routes/upload.js';
 import { dataDir as resolveDataDir } from './src/core/paths.js';
+import { PushNotificationManager } from './src/core/push.js';
+import { adminAuth } from './src/middleware/admin-auth.js';
+import { jwtAuth, isTrustedLocalSource } from './src/middleware/jwt-auth.js';
+import { metricsMiddleware, renderMetrics, setGauge } from './src/middleware/metrics.js';
 import { createEvaluationRoutes } from './src/routes/evaluation.js';
-import { registerFriendsChatsRoutes } from './src/routes/friends-chats.js';
-import { registerAgentGrantsRoutes, ensureAgentGrantsSchema, migrateLegacyAgentParticipants, canUseAgent, startGrantReminders } from './src/routes/agent-grants.js';
+import { registerAgentGrantsRoutes, ensureAgentGrantsSchema, migrateLegacyAgentParticipants, startGrantReminders } from './src/routes/agent-grants.js';
 import { createAgiRoutes } from './src/routes/agi.js';
+import { registerAppConnectRoutes } from './src/routes/app-connect.js';
+import { registerFriendsChatsRoutes } from './src/routes/friends-chats.js';
+import { createGoalOutcomeRoutes } from './src/routes/goals-outcomes.js';
+import { createMiscRoutes } from './src/routes/misc.js';
+import { createProfileRoutes } from './src/routes/profile.js';
+import { createUploadRoutes } from './src/routes/upload.js';
+import { registerA2ARoutes } from './src/routes/a2a.js';
+import { isDevMode, timingSafeTokenEqual } from './src/security/token-compare.js';
 // CLI 通过 bin 入口直接运行，不需要导入
 // import { startCLI } from './src/cli/chat.js';
 
@@ -170,7 +177,7 @@ for (const _s of [process.stdout, process.stderr]) {
 
 // 第二道防线：异常处理器绝不使用 console.*，改写独立的 crash.log；并设自毁上限。
 let _fatalCount = 0;
-process.on('uncaughtException', async (err: any) => {
+process.on('uncaughtException', (err: any) => { void (async () => {
   _fatalCount++;
   try {
     const _fs = await import('fs');
@@ -182,9 +189,9 @@ process.on('uncaughtException', async (err: any) => {
       'utf8');
   } catch { /* 连 crash.log 都写不进去，就放弃记录，保命优先 */ }
   if (_fatalCount > 5) process.exit(1); // 连环崩溃：不再纠缠，直接退，避免再次自噬
-  try { await closeDB(); } catch (_) {}
+  try { await closeDB(); } catch {}
   process.exit(1);
-});
+})().catch(() => { process.exit(1); }); });
 
 interface User {
   id: string;
@@ -210,8 +217,15 @@ const ATTEMPT_WINDOW = 5 * 60 * 1000;
 
 
 // ── v1.7 RBAC 角色控制（使用 src/server/rbac.ts 修复版）──
-import { rbac, getParticipantRole, type Role } from './src/server/rbac.js';
+import './src/server/rbac.js';
 
+
+// [tempfix 20261202] Kimi/Moonshot reasoning models accept ONLY temperature=1;
+// sending 0.7 returns 400 "invalid temperature: only 1 is allowed for this model".
+function kimiNeedsTemp1(model: any): boolean {
+  const m = String(model || '').toLowerCase();
+  return m.includes('kimi') || m.includes('moonshot');
+}
 // ── [FEATURE_MARKET] Hire marketplace master switch ────────────────────────
 // The marketplace is OFFLINE. Its source has been removed from the open-source
 // build (see .gitignore / .gitattributes); the tables stay for admin ops only.
@@ -263,12 +277,12 @@ async function main() {
     const meshEnabled = !!process.env.MESH_PLATFORM_URL;
     const meshWeak = MESH_TOKEN_WEAK.includes(_meshToken) || (meshEnabled && !_meshToken);
     if (meshWeak) {
-      const msg = 'MESH_TOKEN 为默认弱值' + (meshEnabled ? '（且已配置 MESH_PLATFORM_URL）' : '');
+      const msg = `MESH_TOKEN 为默认弱值${meshEnabled ? '（且已配置 MESH_PLATFORM_URL）' : ''}`;
       if (!isDevMode()) {
-        console.error('[FATAL] ' + msg + '，生产环境（NODE_ENV=production）拒绝启动，请设置强随机 MESH_TOKEN');
+        console.error(`[FATAL] ${msg}，生产环境（NODE_ENV=production）拒绝启动，请设置强随机 MESH_TOKEN`);
         process.exit(1);
       }
-      console.warn('[Config] ' + msg + '（开发模式仅警告）');
+      console.warn(`[Config] ${msg}（开发模式仅警告）`);
     }
 
   logger.attachToConsole();        // 所有 console 输出同步写入日志文件
@@ -285,9 +299,9 @@ async function main() {
   //   --auto-port      端口被占用时自动 +1 重试（多实例共存）
   const argv = process.argv.slice(2);
   const cliArg = (name: string): string | undefined => {
-    const idx = argv.indexOf('--' + name);
+    const idx = argv.indexOf(`--${name}`);
     if (idx >= 0 && idx + 1 < argv.length) return argv[idx + 1];
-    const eq = argv.find(a => a.startsWith('--' + name + '='));
+    const eq = argv.find(a => a.startsWith(`--${name}=`));
     return eq ? eq.split('=').slice(1).join('=') : undefined;
   };
   const cliPort = cliArg('port');
@@ -308,16 +322,25 @@ async function main() {
   // 迁移：给缺少 numeric_id 的旧用户补分配
   try {
     const raw = getDB();
-    const s = raw.prepare('SELECT id FROM users WHERE numeric_id IS NULL');
-    const orphans: string[] = [];
-    while (s.step()) orphans.push(s.get()[0]);
-    s.free();
+    // 2026-12-05 FIX：原来写的是 while (s.step()) orphans.push(s.get()[0])，
+    // 但 getDB() 的 prepare() 走 better-sqlite3 兼容壳，get() 返回的是**行对象**（{id: ...}），
+    // sql.js 那种「get() 返回列值数组」的语义并不存在 → [0] 恒为 undefined →
+    // orphans 全是 undefined → UPDATE ... WHERE id = undefined 命中 0 行 →
+    // 老用户补分配 numeric_id 的迁移静默失效，而日志照样打印「迁移完成，补分配 N 个用户」。
+    // 改用 all() 取 id：语义明确，且不依赖游标式兼容层。
+    const orphanRows = raw.prepare('SELECT id FROM users WHERE numeric_id IS NULL').all();
+    const orphans: string[] = orphanRows.map((r: any) => r.id).filter(Boolean);
     for (const uid of orphans) {
+      // 2026-12-05 FIX：SQL 里的字符串字面量必须用单引号。
+      // 原代码用双引号（sql.js/旧 SQLite 容忍）。实测当前 better-sqlite3 **并未**关闭 DQS，
+      // 所以双引号不是当年迁移失效的真因（真因见上面 all() 那段）——但严格编译的 SQLite
+      // （SQLITE_DQS=0）会把双引号内容当标识符并直接抛错，保留单引号是为了可移植性。
+      // 注意：JS 单引号字符串里连写两个单引号 = 转义后的一个单引号，SQL 侧看到的是单引号字面量，写法正确。
           const nid = nextNumericId();
-          raw.run('UPDATE users SET numeric_id = ?, display_name = CASE WHEN display_name = "访客" OR display_name IS NULL THEN ? ELSE display_name END, status = CASE WHEN status = "offline" OR status IS NULL THEN "online" ELSE status END WHERE id = ?', [nid, '用户' + nid, uid]);
+          raw.run(`UPDATE users SET numeric_id = ?, display_name = CASE WHEN display_name = '访客' OR display_name IS NULL THEN ? ELSE display_name END, status = CASE WHEN status = 'offline' OR status IS NULL THEN 'online' ELSE status END WHERE id = ?`, [nid, `用户${nid}`, uid]);
           console.log('[DB] 迁移: 用户', uid, '-> numeric_id', nid);
         }
-    if (orphans.length > 0) { saveToDisk(); console.log('[DB] 迁移完成，补分配', orphans.length, '个用户'); }
+    if (orphans.length > 0) { void saveToDisk(); console.log('[DB] 迁移完成，补分配', orphans.length, '个用户'); }
   } catch (e: any) { console.warn('[DB] 迁移失败:', e.message); }
   initGoalTrackerTable();   // v1.7.1: 项目目标追踪表
   const db = new DB();  // DB 类封装
@@ -342,7 +365,7 @@ async function main() {
                   const nid = nextNumericId();
                   const raw2 = getDB();
                   raw2.run("UPDATE users SET numeric_id = ?, status = 'online', last_active_at = ? WHERE id = ?", [nid, Date.now(), localId]);
-                  saveToDisk();
+                  void saveToDisk();
                   console.log('[DB] 创建平台 admin 用户映射, id =', localId, 'numeric_id =', nid);
                 }
                 const raw2 = getDB();
@@ -367,7 +390,7 @@ async function main() {
           const raw2 = getDB();
           raw2.run("UPDATE users SET numeric_id = ?, status = 'online', last_active_at = ? WHERE id = ?", [adminNid, Date.now(), 'admin']);
           console.log('[DB] 创建 admin-auto 用户(本地回退), numeric_id =', adminNid);
-          saveToDisk();
+          void saveToDisk();
         }
         const raw2 = getDB();
         raw2.run("UPDATE users SET status = 'online', last_active_at = ? WHERE id = ?", [Date.now(), 'admin']);
@@ -476,7 +499,7 @@ async function main() {
   const pluginManager = new PluginManager([
     join(process.cwd(), 'plugins'),
   ]);
-  const pluginResult = await pluginManager.loadAll();
+  await pluginManager.loadAll();
   // 把插件工具注册到 ToolRegistry
   const pluginTools = pluginManager.getAllToolDefinitions();
   for (const toolDef of pluginTools) {
@@ -491,7 +514,7 @@ async function main() {
     console.log(`[Cron] 执行任务: ${job.name} (${job.id})`);
     try {
       if (job.payload.kind === 'agentMessage' && job.payload.agentId && job.payload.chatId) {
-        const reply = await router.generateReply(job.payload.chatId, job.payload.agentId, 'cron-' + job.id);
+        const reply = await router.generateReply(job.payload.chatId, job.payload.agentId, `cron-${job.id}`);
         if (reply) {
           console.log(`[Cron] Agent 回复: ${reply.slice(0, 80)}`);
           inboxManager.add('cron', `定时任务: ${job.name}`, reply, job.payload.agentId);
@@ -515,9 +538,9 @@ async function main() {
         console.log(`[Cron] Standing Order: ${job.name} → ${targetChat}`);
         const agents = db.listAgents();
                 if (agents.length > 0) {
-                  const reply = await router.generateReply(targetChat, agents[0].id, 'so-' + job.id);
+                  const reply = await router.generateReply(targetChat, agents[0].id, `so-${job.id}`);
                   if (reply) {
-                    broadcast({ type: 'message.new', chatId: targetChat, from: 'agent:' + agents[0].id, senderType: 'agent', content: reply, timestamp: Date.now() });
+                    broadcast({ type: 'message.new', chatId: targetChat, from: `agent:${agents[0].id}`, senderType: 'agent', content: reply, timestamp: Date.now() });
                     inboxManager.add('cron', `Standing Order: ${job.name}`, reply);
                   }
                 }
@@ -536,13 +559,13 @@ async function main() {
     const payloadText = typeof body === 'string'
       ? body
       : JSON.stringify((body && body.payload) ?? body ?? '', null, 2);
-    const prompt = (hook.promptTemplate || '').replace('{payload}', payloadText);
+    void ((hook.promptTemplate || '').replace('{payload}', payloadText));
     try {
       const agents = db.listAgents();
             if (agents.length > 0) {
-              const reply = await router.generateReply(targetChat, agents[0].id, 'wh-' + hook.id);
+              const reply = await router.generateReply(targetChat, agents[0].id, `wh-${hook.id}`);
               if (reply) {
-                broadcast({ type: 'message.new', chatId: targetChat, from: 'agent:' + agents[0].id, senderType: 'agent', content: reply, timestamp: Date.now() });
+                broadcast({ type: 'message.new', chatId: targetChat, from: `agent:${agents[0].id}`, senderType: 'agent', content: reply, timestamp: Date.now() });
                 inboxManager.add('webhook', `Webhook: ${hook.name}`, reply);
               }
             }
@@ -594,7 +617,7 @@ async function main() {
     console.log(`[SubAgent] ${task.id} 完成: status=${task.status}, result=${(task.result || '').slice(0, 80)}`);
     try {
       broadcast({ type: 'subagent.result', chatId: task.chatId || task.parentChatId, task });
-    } catch (e) { /* ignore */ }
+    } catch { /* ignore */ }
   });
   // v1.5.0: 将 SubAgentManager 注入到 builtin 工具系统，使 delegate_task 可用
   setSubAgentManager(subAgentManager);
@@ -608,7 +631,7 @@ async function main() {
     if (step !== 'tool_call') return;
     try {
       broadcast({ type: 'agent.tool_call', chatId: task.parentChatId || task.chatId, subagent: task.id, toolName: output || '?', args: {} });
-    } catch (e) { /* ignore */ }
+    } catch { /* ignore */ }
   });
 
   // v2.0: 注册 Agent 间消息处理器 — Agent 收到其他 Agent 的消息时，用 generateOneShot 生成回复
@@ -799,7 +822,7 @@ if (HUB_ONLY) {
     const origin = _req.headers.origin || '';
     const allowedExtra = (process.env.CORS_ORIGIN || '').split(',').map(s => s.trim()).filter(Boolean);
     const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
-    const isAllowed = allowedExtra.some(d => origin === d || origin.endsWith('.' + d));
+    const isAllowed = allowedExtra.some(d => origin === d || origin.endsWith(`.${d}`));
     if (isLocal || isAllowed) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,PATCH,OPTIONS');
@@ -954,7 +977,7 @@ app.use(express.static(join(process.cwd(), 'web')));
   // ── 危险操作鉴权：破坏性/配置类/工具执行类路由必须登录（挂在具体路由上） ──
   const requireAuth = jwtAuth({ required: true }) as unknown as import('express').RequestHandler;
 // v2.3.1: 市场浏览类接口使用可选鉴权（公网可浏览，登录用户可发布/雇佣）
-const optAuth = jwtAuth({ required: false }) as unknown as import('express').RequestHandler;
+void (jwtAuth({ required: false }) as unknown as import('express').RequestHandler);
 
   // ─────────────────────────────────────────────────────────────
   // 手机 App 连接层：同一账号 → 发现名下所有灵犀 → 在线才能接管
@@ -971,7 +994,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
     let appDirectory: AppDirectoryStore | null = null;
     try {
       appDirectory = new AppDirectoryStore(getDB());
-      console.log('[AppDirectory] 设备目录就绪（SQLite）· 已登记 ' + appDirectory.count() + ' 台设备');
+      console.log(`[AppDirectory] 设备目录就绪（SQLite）· 已登记 ${appDirectory.count()} 台设备`);
     } catch (e: any) {
       console.warn('[AppDirectory] 初始化失败，退化为内存模式:', e?.message || e);
     }
@@ -986,7 +1009,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
     });
     appConnect.startHeartbeat();
     appConnect.startRelayClient();
-    console.log('[AppConnect] 手机连接层就绪 · 实例=' + appConnect.instanceId + ' · 云端入口=' + (appConnect.hubUrl || '(未配置)'));
+    console.log(`[AppConnect] 手机连接层就绪 · 实例=${appConnect.instanceId} · 云端入口=${appConnect.hubUrl || '(未配置)'}`);
   } catch (e: any) {
     console.warn('[AppConnect] 初始化失败（不影响引擎本体）:', e?.message || e);
   }
@@ -997,7 +1020,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   // 公开部署（几千~几万用户）注意：旧实现按 "IP:路径" 计数，而线上所有请求都经 nginx 反代，
   // IP 恒为 127.0.0.1 → 全站用户共用一个桶，30 次/分钟立刻耗尽，表现为「点几下就 429」。
   // 改为：已登录按用户 ID 计数（每人独立额度），未登录才按 IP；额度同时放宽到 240 次/分钟。
-  // 仍然防刷：密码/注册等敏感端点另有 authRateLimit(5/分钟) 与 friendRequestRateLimit(5/分钟)。
+  // 仍然防刷：登录另有 loginAccountRateLimit(账号5/分钟)+loginIpRateLimit(IP20/分钟)，
   app.use('/api', apiRateLimit);
   // 让限流拿到真实客户端 IP（nginx 反代必须）；只影响 Express 的 req.ip，
   // 不改变任何鉴权逻辑。本机单机使用时没有 XFF 头，行为与以前一致。
@@ -1008,7 +1031,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   // ════════════════════════════════════════════════
 
   // ── V7: 注册（邮箱 + 密码 + 数字 ID） ──
-  app.post('/api/auth/register', authRateLimit, async (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
     if (!registrationOpen()) return registrationClosedReply(res);
     try {
       const { email, password, display_name, invite_code, agent_binding, email_code } = req.body;
@@ -1032,19 +1055,19 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
         verificationAttempts.delete(email);
         verificationCodes.delete(email);
       }
-      const result = auth.register({
+      const result = await auth.register({
         email, password, displayName: display_name, inviteCode: invite_code,
         agentBinding: agent_binding || 'skip',
       });
       // 注册成功后自动登录并签发 token，前端无需再次登录
       let tokens: any = {};
-      try { tokens = await auth.loginWithEmail(email, password); } catch (_e) {}
+      try { tokens = await auth.loginWithEmail(email, password); } catch {}
       // 如果选了 auto_default，自动创建灵犀引擎
       if (agent_binding === 'auto_default' && result.user) {
         try {
-          const agent = manager.register(result.user.id, display_name + '的灵犀引擎', display_name + ' 的 AI 助手', 'semi');
+          const agent = manager.register(result.user.id, `${display_name}的灵犀引擎`, `${display_name} 的 AI 助手`, 'semi');
           if (defaultModel) {
-            try { manager.update(agent.id, { model: defaultModel, modelSource: 'local' }); } catch(_e) {}
+            try { await manager.update(agent.id, { model: defaultModel, modelSource: 'local' }); } catch {}
           }
           res.json({ ok: true, user: result.user, agent, ...tokens });
         } catch (ae: any) {
@@ -1071,16 +1094,30 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   });
 
   // ── V7: 登录（邮箱 + 密码） ──
-  app.post('/api/auth/login', async (req, res) => {
+  // ── 2026-12-04：封禁状态校验（此前全仓库没有任何 banned 校验，封禁形同虚设）──
+  function isUserBanned(userId: any): boolean {
+    if (!userId) return false;
+    try {
+      const row: any = getDB().prepare('SELECT status FROM users WHERE id = ?').get(String(userId));
+      return !!row && row.status === 'banned';
+    } catch { return false; }
+  }
+
+  app.post('/api/auth/login', loginIpRateLimit, loginAccountRateLimit, async (req, res) => {
     try {
       const { email, password } = req.body;
       if (!email || !password) return res.status(400).json({ error: '邮箱和密码必填' });
       const result = await auth.loginWithEmail(email, password);
+      // 2026-12-04：封禁拦截（密码校验通过后再查，避免泄露账号是否存在）
+      if (isUserBanned((result as any)?.user?.id ?? (result as any)?.userId)) {
+        try { auth.logout((result as any)?.sessionId ?? (result as any)?.sid); } catch { /* 会话已由封禁接口吊销 */ }
+        return res.status(403).json({ error: '该账号已被封禁，请联系管理员' });
+      }
       // 电脑端登录同一账号后自动登记到云端目录（失败不影响登录本身）
       try {
         const ac: any = (globalThis as any).__appConnect;
         if (ac && email && password) void ac.linkAccount(String(email), String(password), ac.hubUrl || undefined);
-      } catch (_e) { /* ignore */ }
+      } catch { /* ignore */ }
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(401).json({ error: err.message });
@@ -1088,11 +1125,16 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   });
 
   // ── V7: 登录（数字 ID + 密码） ──
-  app.post('/api/auth/login-by-id', (req, res) => {
+  app.post('/api/auth/login-by-id', loginIpRateLimit, loginAccountRateLimit, async (req, res) => {
     try {
       const { numeric_id, password } = req.body;
       if (!numeric_id || !password) return res.status(400).json({ error: '数字ID和密码必填' });
-      const result = auth.loginWithNumericId(Number(numeric_id), password);
+      const result = await auth.loginWithNumericId(Number(numeric_id), password);
+      // 2026-12-04：封禁拦截（密码校验通过后再查，避免泄露账号是否存在）
+      if (isUserBanned((result as any)?.user?.id ?? (result as any)?.userId)) {
+        try { auth.logout((result as any)?.sessionId ?? (result as any)?.sid); } catch { /* 会话已由封禁接口吊销 */ }
+        return res.status(403).json({ error: '该账号已被封禁，请联系管理员' });
+      }
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(401).json({ error: err.message });
@@ -1100,22 +1142,22 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   });
 
   // ── V7: 忘记密码（防枚举，总是 200） ──
-  app.post('/api/auth/forgot-password', (req, res) => {
+  app.post('/api/auth/forgot-password', codeSendRateLimit, (req, res) => {
     try {
       const { email } = req.body;
       if (!email || !email.includes('@')) return res.status(400).json({ error: '请输入有效的邮箱' });
       auth.forgotPassword(email);
       res.json({ ok: true, message: '如果该邮箱已注册，重置链接已发送' });
-    } catch (err: any) {
+    } catch {
       res.json({ ok: true, message: '如果该邮箱已注册，重置链接已发送' });
     }
   });
 
   // ── V7: 重置密码 ──
-  app.post('/api/auth/reset-password', (req, res) => {
+  app.post('/api/auth/reset-password', async (req, res) => {
     try {
       const { token, new_password } = req.body;
-      auth.resetPassword(token, new_password);
+      await auth.resetPassword(token, new_password);
       res.json({ ok: true, message: '密码已重置，请重新登录' });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -1123,14 +1165,38 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   });
 
   // ── V7: 刷新 token ──
-  app.post('/api/auth/refresh', (req, res) => {
+  app.post('/api/auth/refresh', async (req, res) => {
     try {
       const { refresh_token } = req.body;
       if (!refresh_token) return res.status(400).json({ error: '缺少 refresh_token' });
-      const result = auth.refreshAccessToken(refresh_token);
+      const result = await auth.refreshAccessToken(refresh_token);
+      // 2026-12-04：封禁用户不得续期 token
+      if (isUserBanned((result as any)?.user?.id ?? (result as any)?.userId)) {
+        return res.status(403).json({ error: '该账号已被封禁，请联系管理员' });
+      }
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(401).json({ error: err.message });
+    }
+  });
+
+  // ── 2026-12-09 P2-11: 签发一次性 WebSocket 票据 ──
+  // 前端用 Authorization: Bearer <JWT> 走普通 HTTP 换票，再用 ?ticket= 升级连接。
+  // 票据 30s 有效、单次消费、纯内存，JWT 不再出现在 WebSocket URL（也就不会进
+  // 网关 access log / 浏览器历史 / 崩溃上报）。
+  app.post('/api/ws-ticket', requireAuth, (req, res) => {
+    try {
+      const userId = String((req as any).user?.sub || '').trim();
+      if (!userId) {
+        res.status(401).json({ ok: false, error: { code: 'unauthorized', message: '未登录' } });
+        return;
+      }
+      const ticket = issueWsTicket(userId);
+      res.set('Cache-Control', 'no-store');
+      res.json({ ok: true, ticket, expiresIn: Math.round(WS_TICKET_TTL_MS / 1000) });
+    } catch (e: any) {
+      console.error('[WS-Ticket] 签发失败:', e?.message || e);
+      res.status(500).json({ ok: false, error: { code: 'ws_ticket_failed', message: e?.message || '签发失败' } });
     }
   });
 
@@ -1182,7 +1248,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
       user.roles = user.roles || [user.role || 'user'];
       // 从平台 API 获取最新用户信息
       if (platformApiUrl) {
-        (async () => {
+        void (async () => {
           try {
             const resp = await fetch(`${platformApiUrl}/api/user/${user.id}`);
             const d = await resp.json() as any;
@@ -1199,38 +1265,51 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
                     user.points = ad.user.points;
                     user.status = ad.user.status;
                   }
-                } catch(_e) {}
+                } catch {}
               }
             }
-          } catch(_e) {}
+          } catch {}
           // 确保 main.db 中有对应的本地记录（用于聊天引用）
+          const localId = String(user?.id ?? '');
           try {
-            const localId = String(user.id);
             const existing = db.getUser(localId);
             if (!existing && user.username) {
               db.createUser(localId, user.username);
               const raw2 = getDB();
-              raw2.run('UPDATE users SET numeric_id = ?, status = ? WHERE id = ?', [Number(user.id), 'online', localId]);
-              saveToDisk();
+              // 2026-12-05 FIX：db.createUser() 内部已按本地序列分配 numeric_id；
+              // 原代码这里无条件覆盖成 Number(user.id)：平台 id 非数字 → NaN，与本地已有号撞号 → UNIQUE 报错，
+              // 而整段被下面的空 catch 静默吞掉（用户登录成功但本地记录残缺、日志无痕）。
+              // 现在只在「平台 id 是正整数且未被其他用户占用」时才对齐，否则保留本地分配的号。
+              const platformNid = Number(user.id);
+              const nidTaken =
+                Number.isInteger(platformNid) && platformNid > 0
+                  ? raw2.prepare('SELECT 1 FROM users WHERE numeric_id = ? AND id <> ?').get(platformNid, localId)
+                  : true;
+              if (!nidTaken) {
+                raw2.run('UPDATE users SET numeric_id = ?, status = ? WHERE id = ?', [platformNid, 'online', localId]);
+              } else {
+                raw2.run('UPDATE users SET status = ? WHERE id = ?', ['online', localId]);
+              }
+              void saveToDisk();
             } else if (existing && user.username && existing.display_name !== user.username) {
               // 修复: 同步云平台最新 display_name 到本地数据库，避免刷新后回退为"用户+nid"
               const raw2 = getDB();
               raw2.run('UPDATE users SET display_name = ?, status = ? WHERE id = ?', [user.username, 'online', localId]);
-              saveToDisk();
+              void saveToDisk();
             }
-          } catch(_e) {}
+          } catch (e: any) { console.warn(`[Auth] 平台用户 ${localId} 本地映射失败:`, e?.message || e); }
           // 注册到 Mesh 平台（让其他实例能找到此用户）
           try {
             const meshUrl = process.env.MESH_PLATFORM_URL || '';
             const meshTok = process.env.MESH_TOKEN || '';
             if (meshUrl && meshTok && user.numeric_id) {
-              fetch(meshUrl.replace(/\/$/, '') + '/api/users/register', {
+              fetch(`${meshUrl.replace(/\/$/, '')}/api/users/register`, {
                 method: 'POST',
-                headers: { 'Authorization': 'Bearer ' + meshTok, 'Content-Type': 'application/json' },
+                headers: { 'Authorization': `Bearer ${meshTok}`, 'Content-Type': 'application/json' },
                 body: JSON.stringify({ instanceId: getInstanceId(), numericId: Number(user.numeric_id), displayName: user.username || user.display_name || '', email: user.email || '', userId: String(user.id) }),
               }).catch(() => {});
             }
-          } catch(_e) {}
+          } catch {}
           res.json({ ok: true, user });
         })();
       } else {
@@ -1253,7 +1332,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
         user.bio = dbUser.bio || '';
         user.email_verified = !!dbUser.email_verified;
       }
-    } catch(_e) {}
+    } catch {}
     // 兜底: 从 sub 取 id
     if (!user.id && user.sub) user.id = String(user.sub);
     res.json({ ok: true, user });
@@ -1276,6 +1355,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
       const { code, max_uses, expires_at } = req.body;
       if (!code) return res.status(400).json({ error: '缺少 code' });
       createInviteCode(code, 'admin', max_uses || 1, expires_at ? Number(expires_at) : undefined);
+      recordAudit({ action: 'invite.create', actor: 'admin-token', target: String(code), details: { max_uses: max_uses || 1, expires_at: expires_at ?? null }, ip: actorFromReq(req).ip });
       res.json({ ok: true, code });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -1284,63 +1364,255 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   app.get('/api/admin/invite-codes', (_req, res) => {
     res.json({ ok: true, codes: listInviteCodes() });
   });
+  // ══════════════════════════════════════════════════════════════════
+  // ── 2026-12-04 修复：管理后台聚合面板 + 用户封禁/删除 ──
+  // 背景：/api/admin/dashboard、/api/admin/usage、/api/admin/users/* 此前只存在于
+  //   从未被挂载的死文件 src/routes/auth-main.ts / src/routes/admin.ts 中，
+  //   导致 web/admin.html 登录直接 404、整个管理后台无法进入（P0）；
+  //   且死文件里的实现用的是 sql.js 风格 API（st.bind/step/getAsObject），
+  //   与线上 DB 的 prepare().get()/all() 不兼容，照抄会静默返回全 0。
+  // ══════════════════════════════════════════════════════════════════
+  const adminCount = (sql: string, params: any[] = []): number => {
+    try {
+      const row: any = getDB().prepare(sql).get(...params);
+      if (!row) return 0;
+      return Number(Object.values(row)[0] ?? 0) || 0;
+    } catch { return 0; }
+  };
+
+  app.get('/api/admin/dashboard', (_req, res) => {
+    try {
+      // 注意：users 表含 password_hash，必须显式选列，不能 SELECT *
+      const users = getDB().prepare(
+        'SELECT id, numeric_id, display_name, email, username, status, email_verified, created_at, last_active_at FROM users ORDER BY created_at DESC'
+      ).all();
+      res.json({
+        ok: true,
+        data: {
+          users,
+          agentCount: adminCount('SELECT COUNT(*) AS c FROM agents'),
+          chatCount: adminCount('SELECT COUNT(*) AS c FROM chats'),
+          msgCount: adminCount('SELECT COUNT(*) AS c FROM messages'),
+          sessionCount: adminCount('SELECT COUNT(*) AS c FROM user_sessions WHERE revoked_at IS NULL AND expires_at > ?', [Date.now()]),
+          usage: UsageTracker.getStats(),
+          inviteCodes: listInviteCodes(),
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.get('/api/admin/usage', (req, res) => {
+    try {
+      const limit = Math.min(Math.max(parseInt(String(req.query.limit)) || 50, 1), 500);
+      res.json({ ok: true, recent: UsageTracker.getRecentRecords(limit) });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // ── 封禁 / 解封（同时吊销会话，让封禁立即生效）──
+  app.post('/api/admin/users/:id/ban', (req, res) => {
+    try {
+      const userId = String(req.params.id);
+      const d = getDB();
+      d.run("UPDATE users SET status = 'banned', updated_at = ? WHERE id = ?", [Date.now(), userId]);
+      try { d.run('UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', [Date.now(), userId]); } catch { /* 表结构升级中则忽略 */ }
+      recordAudit({ action: 'user.ban', actor: 'admin-token', target: userId, ip: actorFromReq(req).ip });
+      res.json({ ok: true, message: '已封禁，该用户会话已全部吊销' });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // ── 审计日志查询（2026-12-05 新增）──
+  app.get('/api/admin/audit-logs', (req, res) => {
+    try {
+      const limit = Math.min(Math.max(parseInt(String(req.query.limit)) || 50, 1), 500);
+      const action = req.query.action ? String(req.query.action) : undefined;
+      res.json({ ok: true, logs: listAudit({ limit, action }) });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+  app.post('/api/admin/users/:id/unban', (req, res) => {
+    try {
+      const userId = String(req.params.id);
+      getDB().run("UPDATE users SET status = 'offline', updated_at = ? WHERE id = ?", [Date.now(), userId]);
+      recordAudit({ action: 'user.unban', actor: 'admin-token', target: userId, ip: actorFromReq(req).ip });
+      res.json({ ok: true, message: '已解封' });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // ── 删除用户（级联清理；需请求体 confirm=true，前端另有二次确认）──
+  // 只删除「该用户是唯一参与者」的会话；含其他成员的群聊保留（仅移除其成员身份），
+  // 避免误删他人数据。
+  app.delete('/api/admin/users/:id', (req, res) => {
+    try {
+      if (!req.body || req.body.confirm !== true) {
+        return res.status(400).json({ ok: false, error: '需要确认：请求体必须带 { confirm: true }' });
+      }
+      const userId = String(req.params.id);
+      const d = getDB();
+      const swept: string[] = [];
+
+      // 0) 先记下该用户的智能体，稍后清理其参与记录/记忆/消息
+      let myAgents: string[] = [];
+      try { myAgents = d.prepare('SELECT id FROM agents WHERE user_id = ?').all(userId).map((r: any) => r.id); } catch { myAgents = []; }
+
+      // 0.5) 先算出「该用户独占的会话」——必须在清理 participants 之前查，
+      //      否则该用户的 participant 行被删光后就再也查不到会话了（顺序 bug 修复）。
+      //      判定：会话里除该用户本人及其名下智能体之外，没有其他参与者。
+      let doomed: string[] = [];
+      try {
+        const myChats = d.prepare('SELECT chat_id FROM participants WHERE user_id = ?').all(userId).map((r: any) => r.chat_id);
+        for (const cid of myChats) {
+          const rows = d.prepare('SELECT user_id, agent_id FROM participants WHERE chat_id = ?').all(cid) as any[];
+          const others = rows.filter((r: any) => r.user_id !== userId && !(r.agent_id && myAgents.includes(r.agent_id))).length;
+          if (others === 0) doomed.push(cid);
+        }
+      } catch { doomed = []; }
+
+      // 1) 动态清理所有带 user_id 列的表（表名来自 sqlite_master，非用户输入）
+      let tables: string[] = [];
+      try {
+        tables = d.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all().map((r: any) => r.name);
+      } catch { tables = []; }
+      for (const t of tables) {
+        if (t === 'users') continue;
+        try {
+          const cols = d.prepare(`PRAGMA table_info(${t})`).all().map((c: any) => c.name);
+          if (cols.includes('user_id')) { d.run(`DELETE FROM ${t} WHERE user_id = ?`, [userId]); swept.push(t); }
+        } catch { /* 单表失败不影响整体 */ }
+      }
+
+      // 2) 列名特殊的关联表
+      try { d.run('DELETE FROM messages WHERE sender_id = ?', [userId]); } catch {}
+      try { d.run('DELETE FROM friendships WHERE from_user_id = ? OR to_user_id = ?', [userId, userId]); } catch {}
+      for (const aid of myAgents) {
+        try { d.run('DELETE FROM participants WHERE agent_id = ?', [aid]); } catch {}
+        try { d.run('DELETE FROM chat_memories WHERE agent_id = ?', [aid]); } catch {}
+        try { d.run('DELETE FROM messages WHERE sender_id = ?', [aid]); } catch {}
+      }
+
+      // 3) 删除该用户独占的会话（含其智能体参与的私聊），避免留下空壳
+      for (const cid of doomed) {
+        try { d.run('DELETE FROM messages WHERE chat_id = ?', [cid]); } catch {}
+        try { d.run('DELETE FROM participants WHERE chat_id = ?', [cid]); } catch {}
+        try { d.run('DELETE FROM chat_memories WHERE chat_id = ?', [cid]); } catch {}
+        try { d.run('DELETE FROM chats WHERE id = ?', [cid]); } catch {}
+      }
+
+      // 4) 最后删用户本体
+      d.run('DELETE FROM users WHERE id = ?', [userId]);
+      recordAudit({ action: 'user.delete', actor: 'admin-token', target: userId, details: { sweptTables: swept, removedChats: doomed.length }, ip: actorFromReq(req).ip });
+      res.json({ ok: true, message: '用户及关联数据已删除', sweptTables: swept, removedChats: doomed.length });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
 
   // ── 管理后台：聊天模式模板 CRUD ──
-    app.get('/api/admin/chat-mode-templates', (req, res) => {
-      try {
-        const templates = getAllTemplates();
-        res.json({ ok: true, templates });
-      } catch (err: any) {
-        res.status(500).json({ error: err.message });
-      }
-    });
+  // 模板正文上限：核心层只校验「是字符串」，不限长；这里兜住误粘贴整篇文档撑爆 prompt 与配置文件
+  const MAX_TEMPLATE_LEN = 20000;
 
-    app.get('/api/admin/chat-mode-templates/:mode/:phase', (req, res) => {
-      try {
-        const { mode, phase } = req.params;
-        // B12: GET 同样走白名单（与 POST/DELETE 一致），并让 TS 收窄 mode 类型
-        if (!isValidTemplateMode(mode) || !isValidTemplatePhase(mode, phase)) return res.status(400).json({ error: '非法的 mode/phase（白名单校验失败）' });
-        const template = getTemplate(mode, phase);
-        if (!template) return res.status(404).json({ error: '模板不存在' });
-        res.json({ ok: true, template });
-      } catch (err: any) {
-        res.status(500).json({ error: err.message });
-      }
-    });
+  /** 统一错误响应：前端契约是 { ok, error }；缺 ok 会让 loadTemplates 走「无数据」分支静默空白 */
+  const tplFail = (res: any, status: number, error: string) => res.status(status).json({ ok: false, error });
 
-    app.post('/api/admin/chat-mode-templates', (req, res) => {
-      try {
-        const { mode, phase, template, forceJson, jsonSchema } = req.body;
-        if (!mode || !phase || !template) return res.status(400).json({ error: 'mode/phase/template 必填' });
-        // B12: 白名单校验，阻断 '__proto__' 等原型污染与非法阶段；template 必须为字符串
-        if (!isValidTemplateMode(mode) || !isValidTemplatePhase(mode, phase)) return res.status(400).json({ error: '非法的 mode/phase（白名单校验失败）' });
-        if (typeof template !== 'string') return res.status(400).json({ error: 'template 必须为字符串' });
-        setTemplate(mode, phase, { template, forceJson, jsonSchema }, true);
-        // 审计日志
-        if (inboxManager) addAuditLog(inboxManager, 'template_created', { mode, phase, forceJson, hasSchema: !!jsonSchema });
-        res.json({ ok: true, message: '模板已保存，热重载已生效' });
-      } catch (err: any) {
-        res.status(500).json({ error: err.message });
-      }
-    });
+  app.get('/api/admin/chat-mode-templates', (_req, res) => {
+    try {
+      // deleted：墓碑清单（已删除的内置模板），前端据此提供「恢复默认」入口
+      res.json({ ok: true, templates: getAllTemplates(), deleted: getDeletedTemplates() });
+    } catch (err: any) {
+      tplFail(res, 500, err.message);
+    }
+  });
 
-    app.delete('/api/admin/chat-mode-templates/:mode/:phase', (req, res) => {
-      try {
-        const { mode, phase } = req.params;
-        // B12: 删除同样走白名单，防 '__proto__.x' 之类路径注入
-        if (!isValidTemplateMode(mode) || !isValidTemplatePhase(mode, phase)) return res.status(400).json({ error: '非法的 mode/phase（白名单校验失败）' });
-        const ok = deleteTemplate(mode, phase, true);
-        if (!ok) return res.status(404).json({ error: '模板不存在' });
-        // 审计日志
-        if (inboxManager) addAuditLog(inboxManager, 'template_deleted', { mode, phase });
-        res.json({ ok: true, message: '模板已删除，热重载已生效' });
-      } catch (err: any) {
-        res.status(500).json({ error: err.message });
+  app.get('/api/admin/chat-mode-templates/:mode/:phase', (req, res) => {
+    try {
+      const { mode, phase } = req.params;
+      // B12: GET 同样走白名单（与 POST/DELETE 一致），并让 TS 收窄 mode 类型
+      if (!isValidTemplateMode(mode) || !isValidTemplatePhase(mode, phase)) return tplFail(res, 400, '非法的 mode/phase（白名单校验失败）');
+      const template = getTemplate(mode, phase);
+      if (!template) return tplFail(res, 404, '模板不存在');
+      res.json({ ok: true, template });
+    } catch (err: any) {
+      tplFail(res, 500, err.message);
+    }
+  });
+
+  app.post('/api/admin/chat-mode-templates', (req, res) => {
+    try {
+      const { mode, phase, template, forceJson, jsonSchema } = req.body || {};
+      if (!mode || !phase || !template) return tplFail(res, 400, 'mode/phase/template 必填');
+      // B12: 白名单校验，阻断 '__proto__' 等原型污染与非法阶段；template 必须为字符串
+      if (!isValidTemplateMode(mode) || !isValidTemplatePhase(mode, phase)) return tplFail(res, 400, '非法的 mode/phase（白名单校验失败）');
+      if (typeof template !== 'string') return tplFail(res, 400, 'template 必须为字符串');
+      if (template.length > MAX_TEMPLATE_LEN) return tplFail(res, 400, `模板内容过长（${template.length} > ${MAX_TEMPLATE_LEN} 字符）`);
+      // forceJson 只接受布尔；jsonSchema 只接受普通对象或 null（数组/字符串会污染渲染与持久化文件）
+      if (forceJson !== undefined && typeof forceJson !== 'boolean') return tplFail(res, 400, 'forceJson 必须为布尔值');
+      if (jsonSchema !== undefined && jsonSchema !== null && (typeof jsonSchema !== 'object' || Array.isArray(jsonSchema))) {
+        return tplFail(res, 400, 'jsonSchema 必须是 JSON 对象或 null');
       }
-    });
+      const existed = !!getTemplate(mode, phase);
+      setTemplate(mode, phase, { template, forceJson: !!forceJson, jsonSchema: jsonSchema ?? undefined }, true);
+      const details = { forceJson: !!forceJson, hasSchema: !!jsonSchema, length: template.length };
+      // 审计写两处：recordAudit → /api/admin/audit-logs 可查；inbox → 收件箱可见
+      if (existed) recordAudit({ action: 'template.update', actor: 'admin-token', target: `${mode}.${phase}`, details, ip: actorFromReq(req).ip });
+      else recordAudit({ action: 'template.create', actor: 'admin-token', target: `${mode}.${phase}`, details, ip: actorFromReq(req).ip });
+      if (inboxManager) addAuditLog(inboxManager, existed ? 'template_updated' : 'template_created', { mode, phase, forceJson: !!forceJson, hasSchema: !!jsonSchema });
+      res.json({ ok: true, created: !existed, message: '模板已保存，热重载已生效' });
+    } catch (err: any) {
+      tplFail(res, 500, err.message);
+    }
+  });
+
+  app.delete('/api/admin/chat-mode-templates/:mode/:phase', (req, res) => {
+    try {
+      const { mode, phase } = req.params;
+      // B12: 删除同样走白名单，防 '__proto__.x' 之类路径注入
+      if (!isValidTemplateMode(mode) || !isValidTemplatePhase(mode, phase)) return tplFail(res, 400, '非法的 mode/phase（白名单校验失败）');
+      const ok = deleteTemplate(mode, phase, true);
+      if (!ok) return tplFail(res, 404, '模板不存在');
+      recordAudit({ action: 'template.delete', actor: 'admin-token', target: `${mode}.${phase}`, ip: actorFromReq(req).ip });
+      if (inboxManager) addAuditLog(inboxManager, 'template_deleted', { mode, phase });
+      res.json({ ok: true, message: '模板已删除，热重载已生效' });
+    } catch (err: any) {
+      tplFail(res, 500, err.message);
+    }
+  });
+
+  // ── 恢复默认：删掉内置模板后唯一的回退入口（否则只能手改配置文件或重启）──
+  app.post('/api/admin/chat-mode-templates/:mode/:phase/reset', (req, res) => {
+    try {
+      const { mode, phase } = req.params;
+      if (!isValidTemplateMode(mode) || !isValidTemplatePhase(mode, phase)) return tplFail(res, 400, '非法的 mode/phase（白名单校验失败）');
+      const ok = resetTemplate(mode, phase, true);
+      if (!ok) return tplFail(res, 404, '该阶段没有内置默认模板可恢复');
+      recordAudit({ action: 'template.reset', actor: 'admin-token', target: `${mode}.${phase}`, ip: actorFromReq(req).ip });
+      if (inboxManager) addAuditLog(inboxManager, 'template_reset', { mode, phase });
+      res.json({ ok: true, message: '已恢复为内置默认模板', template: getTemplate(mode, phase) });
+    } catch (err: any) {
+      tplFail(res, 500, err.message);
+    }
+  });
+
+  app.post('/api/admin/chat-mode-templates/reset-all', (req, res) => {
+    try {
+      resetAllTemplates(true);
+      recordAudit({ action: 'template.reset_all', actor: 'admin-token', target: '*', ip: actorFromReq(req).ip });
+      if (inboxManager) addAuditLog(inboxManager, 'template_reset_all', {});
+      res.json({ ok: true, message: '全部模板已恢复为内置默认值', templates: getAllTemplates() });
+    } catch (err: any) {
+      tplFail(res, 500, err.message);
+    }
+  });
 
   // ── 旧版兼容：验证码发送（保留 demo 模式） ──
-  app.post('/api/auth/send-code', authRateLimit, async (req, res) => {
+  app.post('/api/auth/send-code', codeSendRateLimit, async (req, res) => {
     if (!registrationOpen()) return registrationClosedReply(res);
     const { email } = req.body;
     if (!email || !email.includes('@')) {
@@ -1369,7 +1641,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
           from: process.env.SMTP_FROM || process.env.SMTP_USER,
           to: email,
           subject: '灵犀引擎注册验证码',
-          text: '您的注册验证码是 ' + code + '，5 分钟内有效。如非本人操作请忽略。',
+          text: `您的注册验证码是 ${code}，5 分钟内有效。如非本人操作请忽略。`,
         });
         console.log('[Auth] 验证码邮件已发送:', email);
         return res.json({ ok: true, mode: 'smtp', message: '验证码已发送到邮箱，5 分钟内有效', expiresIn: 300 });
@@ -1419,9 +1691,9 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
       const numericId = nextNumericId(); const userId = String(numericId);
       const displayName = username || stored.username || localPart;
       const user: User = db.createUser(userId, displayName);
-      const agent = manager.register(userId, displayName + '的AI', displayName + ' 的 AI 助手', 'semi');
+      const agent = manager.register(userId, `${displayName}的AI`, `${displayName} 的 AI 助手`, 'semi');
       if (defaultModel) {
-        try { manager.update(agent.id, { model: defaultModel, modelSource: 'local' }); } catch(_e) {}
+        manager.update(agent.id, { model: defaultModel, modelSource: 'local' }).catch((e: any) => console.warn('[Auth] 默认模型设置失败:', e?.message || e));
       }
       res.json({ ok: true, user, agent });
     } catch (err: any) {
@@ -1456,7 +1728,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
       try {
         const synced = syncAgentToPrivateChats(userId);
         if (synced > 0) console.log('[Friends] agent synced to', synced, 'private chats');
-      } catch(_e) {}
+      } catch {}
       res.json({ ok: true, agent });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
@@ -1575,7 +1847,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
       // 安全：只保留安全扩展名，其余一律改为 .bin（防止 html/svg 存储型 XSS）
       const ext = path.extname(file.originalname).toLowerCase();
       const safeExt = /\.(png|jpe?g|gif|webp|bmp|mp3|wav|ogg|m4a|mp4|webm|pdf|txt|md|csv|json)$/i.test(ext) ? ext : '.bin';
-      cb(null, Date.now() + '-' + Math.random().toString(36).slice(2, 8) + safeExt);
+      cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${safeExt}`);
     }
   });
   const upload = multer({ storage, limits: { fileSize: 10 * 1024 * 1024 } }); // 10MB limit
@@ -1583,7 +1855,7 @@ const optAuth = jwtAuth({ required: false }) as unknown as import('express').Req
   app.post('/api/upload', requireAuth, upload.single('file'), (req, res) => {
     try {
       if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-      const url = '/uploads/' + req.file.filename;
+      const url = `/uploads/${req.file.filename}`;
       res.json({ ok: true, url, originalName: req.file.originalname, size: req.file.size });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -1672,11 +1944,11 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const envPath = path.join(process.cwd(), '.env');
       let text = '';
       if (existsSync(envPath)) text = readFileSync(envPath, 'utf8');
-      const re = new RegExp('^(' + key + '\\s*=).*$', 'm');
+      const re = new RegExp(`^(${key}\\s*=).*$`, 'm');
       if (re.test(text)) {
-        text = text.replace(re, '$1' + value);
+        text = text.replace(re, `$1${value}`);
       } else {
-        text += (text.endsWith('\n') || text === '' ? '' : '\n') + key + '=' + value + '\n';
+        text += `${(text.endsWith('\n') || text === '' ? '' : '\n') + key}=${value}\n`;
       }
       writeFileSync(envPath, text, 'utf8');
     } catch (e: any) {
@@ -1786,17 +2058,39 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       if (!q) return res.status(400).json({ error: 'q 参数必填' });
       const chatId = req.query.chatId ? String(req.query.chatId) : undefined;
       const limit = req.query.limit ? parseInt(String(req.query.limit)) : 50;
-      // P1-2 修复: 若指定 chatId，校验调用者是否为该会话参与者
       const jwtUser = (req as any).user;
-      const uid = String(jwtUser?.sub || jwtUser?.numeric_id || '');
+      const uid = String(jwtUser?.sub || jwtUser?.id || '');
+      const nid = String(jwtUser?.numeric_id || '');
+      const jwtSid = String(jwtUser?.sid || '');
+      // 与 /api/chats 保持一致：本地免登录 / 管理员可全局搜索
+      const isLocalAuto = (jwtSid === 'admin-auto' || jwtSid === 'admin-token' || jwtSid === 'platform-admin' || uid === 'admin');
       const isAdmin = (jwtUser?.roles || []).includes('admin');
-      if (chatId && !isAdmin) {
-        const participants = db.getChatParticipants(chatId) || [];
-        const isParticipant = participants.some((p: any) => String(p.user_id) === uid || String(p.agent_id) === uid);
-        if (!isParticipant) return res.status(403).json({ error: '无权搜索此会话消息' });
+      const canSearchAll = isAdmin || isLocalAuto;
+
+      if (chatId) {
+        // 指定会话：必须是该会话参与者（或管理员/本地免登录）
+        if (!canSearchAll) {
+          const participants = db.getChatParticipants(chatId) || [];
+          const isParticipant = participants.some((p: any) => String(p.user_id) === uid || String(p.agent_id) === uid);
+          if (!isParticipant) return res.status(403).json({ error: '无权搜索此会话消息' });
+        }
+        const results = (db as any).searchMessages(q, { chatId, limit });
+        return res.json({ ok: true, query: q, count: results.length, results, scope: 'chat' });
       }
-      const results = (db as any).searchMessages(q, { chatId, limit });
-      res.json({ ok: true, query: q, count: results.length, results });
+
+      // 2026-12-08 P0 越权修复：未指定 chatId 时，旧实现直接全表搜索且不做任何成员校验
+      // → 任意登录用户可搜索到所有人的聊天内容。现在非管理员一律收敛到「我参与的会话」。
+      if (!canSearchAll) {
+        const myIds = [uid, nid].filter(Boolean);
+        const chatIds = (db.listChats() || [])
+          .filter((c: any) => (db.getChatParticipants(c.id) || []).some((p: any) => myIds.includes(String(p.user_id))))
+          .map((c: any) => String(c.id));
+        const results = (db as any).searchMessages(q, { chatIds, limit });
+        return res.json({ ok: true, query: q, count: results.length, results, scope: 'mine' });
+      }
+
+      const results = (db as any).searchMessages(q, { limit });
+      res.json({ ok: true, query: q, count: results.length, results, scope: 'all' });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
@@ -1806,7 +2100,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     const roles = (req as any).user?.roles || [];
     if (!roles.includes('admin')) return res.status(403).json({ error: '仅管理员可导出全量备份' });
     try {
-      const data = (db as any).exportBackup();
+      const data = exportBackup(APP_VERSION);
       const filename = `lingxi-backup-${new Date().toISOString().slice(0, 10)}.json`;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -1838,7 +2132,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const { title, source, mimeType, content, metadata } = req.body;
       if (!title || !content) return res.status(400).json({ error: 'title 和 content 必填' });
       const doc = {
-        id: 'rag-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+        id: `rag-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         title,
         source: source || title,
         mimeType: mimeType || 'text/plain',
@@ -1924,7 +2218,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           if (!content.trim()) { skipped++; continue; }
           const ext = path.extname(name).toLowerCase();
           const doc = {
-            id: 'rag-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+            id: `rag-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
             title: name,
             source: full,
             mimeType: (ext === '.md' || ext === '.markdown') ? 'text/markdown' : 'text/plain',
@@ -1941,10 +2235,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
   // ── Agent 更新 API ──
-  app.patch('/api/agents/:id', requireAuth, (req, res) => {
+  app.patch('/api/agents/:id', requireAuth, async (req, res) => {
     try {
       const updates = req.body;
-      const agent = manager.update(String(req.params.id), updates);
+      const agent = await manager.update(String(req.params.id), updates);
       res.json({ ok: true, agent });
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
@@ -2022,7 +2316,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
               apiKey: p.apiKey, baseUrl: p.baseUrl,
               models: p.models || [], isLocal: p.isLocal || false,
             });
-          } catch(e) { /* 同步失败不影响 */ }
+          } catch { /* 同步失败不影响 */ }
           const existingIdx = (globalThis as any).__aiHub_providers.findIndex((x: any) => x.id === p.id);
           if (existingIdx >= 0) (globalThis as any).__aiHub_providers[existingIdx] = p;
           else (globalThis as any).__aiHub_providers.push(p);
@@ -2094,7 +2388,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       };
       const callModel = async (modelId: string, sys: string, extra: any[] = []): Promise<string> => {
         const cr = aiHub.getClient(modelId);
-        if (!cr) throw new Error('找不到模型: ' + modelId);
+        if (!cr) throw new Error(`找不到模型: ${modelId}`);
         const msgs = buildMessages(modelId, sys, extra);
         let full = '';
         // 获取通用助手的工具列表
@@ -2103,7 +2397,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           function: { name: t.name, description: t.description, parameters: { type: 'object', properties: t.parameters.properties || {}, required: t.parameters.required || [] } }
         })) : undefined;
         try {
-          const stream = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs, stream: true, temperature: 0.7, tools: tools as any });
+          const stream = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs, stream: true, temperature: (kimiNeedsTemp1(cr.resolvedModel) ? 1 : 0.7), tools: tools as any });
           for await (const chunk of stream as any) {
             const d = chunk.choices?.[0]?.delta?.content;
             if (d) { full += d; send('chunk', { model: modelId, text: d }); }
@@ -2123,8 +2417,8 @@ app.use('/uploads', (req: any, res: any, next: any) => {
               }
             }
           }
-        } catch (e: any) {
-          const resp = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs, temperature: 0.7, tools: tools as any });
+        } catch {
+          const resp = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs, temperature: (kimiNeedsTemp1(cr.resolvedModel) ? 1 : 0.7), tools: tools as any });
           full = resp.choices?.[0]?.message?.content || '';
           // 非流式也处理工具调用
           const respToolCalls = resp.choices?.[0]?.message?.tool_calls;
@@ -2140,7 +2434,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
             }
             // 如果有工具调用，再请求一次让模型基于工具结果回复
             if (respToolCalls.length > 0) {
-              const resp2 = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs, temperature: 0.7 });
+              const resp2 = await cr.client.chat.completions.create({ model: cr.resolvedModel, messages: msgs, temperature: (kimiNeedsTemp1(cr.resolvedModel) ? 1 : 0.7) });
               full = resp2.choices?.[0]?.message?.content || full;
               send('chunk', { model: modelId, text: full });
             }
@@ -2187,7 +2481,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           send('start', { model: models[i], phase: 'vote' });
           await callModel(models[i], `你是一个评委。以下是多个方案，请评价并投票选出最佳方案，说明理由。\n\n${pt}`).catch(e => { send('error', { model: models[i], error: e.message }); });
         }
-      } else { return res.status(400).json({ error: '不支持的模式: ' + mt }); }
+      } else { return res.status(400).json({ error: `不支持的模式: ${mt}` }); }
       send('complete', { mode: mt, models });
       res.end();
     } catch (err: any) {
@@ -2234,7 +2528,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       };
       const body = {
         ...req.body,
-        id: req.body.id || req.body.type + '-' + Date.now().toString(36),
+        id: req.body.id || `${req.body.type}-${Date.now().toString(36)}`,
         baseUrl: req.body.baseUrl || DEFAULT_BASE_URLS[req.body.type] || '',
       };
 
@@ -2259,10 +2553,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           const newModel = req.body.models[0];
           const agents = db.listAgents();
           for (const agent of agents) {
-            manager.update((agent as any).id || (agent as any).agent_id, { model: newModel });
+            manager.update((agent as any).id || (agent as any).agent_id, { model: newModel }).catch((e: any) => console.warn('[Providers] Agent 模型切换失败:', e?.message || e));
           }
           console.log(`[Providers] ${agents.length} 个 Agent 已切换到模型: ${newModel}`);
-        } catch(e) { /* 切换失败不影响 */ }
+        } catch { /* 切换失败不影响 */ }
       }
       res.json({ ok: true, id: req.body.id });
     } catch (err: any) { res.status(400).json({ error: err.message }); }
@@ -2330,7 +2624,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const ok = providerRegistry.removeModel(providerId, modelName);
       if (!ok) return res.status(404).json({ error: '模型不存在' });
       // 同步 AIHub
-      try { aiHub.removeProvider(providerId); const p = providerRegistry.get(providerId); if (p) aiHub.addProvider({ id: p.id, type: p.type as any, apiKey: p.apiKey || '', baseUrl: p.baseUrl, models: p.models, isLocal: p.isLocal } as any); } catch(_e) {}
+      try { aiHub.removeProvider(providerId); const p = providerRegistry.get(providerId); if (p) aiHub.addProvider({ id: p.id, type: p.type as any, apiKey: p.apiKey || '', baseUrl: p.baseUrl, models: p.models, isLocal: p.isLocal } as any); } catch {}
       console.log(`[Providers] 已移除模型: ${providerId}/${modelName}`);
       res.json({ ok: true, removed: modelName });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
@@ -2417,10 +2711,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       if (!name || !cron || !prompt) return res.status(400).json({ error: 'name/cron/prompt 必填' });
       // P1-4 修复：先校验 cron 表达式与时区
       validateSchedule({ kind: 'cron', expr: cron, tz: timezone || 'Asia/Shanghai' });
-      const jobId = 'so-' + Date.now().toString(36);
+      const jobId = `so-${Date.now().toString(36)}`;
       cronScheduler.addJob({
         id: jobId,
-        name: 'SO: ' + name,
+        name: `SO: ${name}`,
         enabled: true,
         schedule: { kind: 'cron', expr: cron, tz: timezone || 'Asia/Shanghai' },
         payload: { kind: 'standingOrder', prompt, chatId: chatId || '', text: prompt },
@@ -2540,7 +2834,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   // v2.0.25: 此前该模块仅被测试引用，主入口从未注册 → 生产环境改名端点 404
   registerFriendsChatsRoutes(app, { db, requireAuth, broadcast, getLanSocial: () => lanSocial } as any);
 
-  // AI 浣跨敤鏉冩巿鏉冿紙鍔犲ソ鍙嬮粯璁ゆ棤鎺堟潈锛岄渶涓讳汉鍚屾剰锛汧EATURE_AGENT_GRANTS=off 鍙洖婊氾級
+  // AI 使用权授权（加好友默认无授权，需主人同意；FEATURE_AGENT_GRANTS=off 可回滚）
   ensureAgentGrantsSchema();
   migrateLegacyAgentParticipants();
   registerAgentGrantsRoutes(app, { requireAuth, broadcast, sendToUser });
@@ -2571,13 +2865,13 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           chatId = chats[0].id;
           console.log(`[GoalTracker] 目标 "${goal.title}" projectId=${goal.projectId}，回退到最近会话 ${chatId}`);
         }
-      } catch (e: any) { /* ignore */ }
+      } catch { /* ignore */ }
     }
     if (!chatId) {
       console.log(`[GoalTracker] 目标 "${goal.title}" 已开始，但未绑定会话 (projectId=${goal.projectId})`);
       return;
     }
-    const msgId = 'goal-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    const msgId = `goal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     // 自主执行指令：AI 必须持续工作直到验收标准全部满足
     const taskPrompt = goal.acceptanceCriteria
       ? `请开始执行目标任务：「${goal.title}」\n\n验收标准：${goal.acceptanceCriteria}\n\n要求：\n1. 将目标拆解为子步骤，逐步执行\n2. 每个子步骤都需要实际完成（调用工具、生成结果），不只是写计划\n3. 全部验收标准满足后再总结报告\n4. 如果一次性无法完成，告知进度并继续\n5. 不要停下来问用户问题，不要等待确认，自主判断并执行\n6. 一旦开始就必须持续工作直到目标完全达成，中途不可暂停\n7. 遇到困难时换一种方式继续，不要放弃不要停`
@@ -2680,7 +2974,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const { mode, question, models, rounds, parentId, chatId, maxSpeakSeconds } = req.body;
       if (!mode || !question) return res.status(400).json({ error: 'mode/question 必填' });
       const validModes = ['voting', 'debate', 'roundtable', 'pipeline', 'review', 'orchestrator'];
-      if (!validModes.includes(mode)) return res.status(400).json({ error: 'mode 必须是 ' + validModes.join('/') });
+      if (!validModes.includes(mode)) return res.status(400).json({ error: `mode 必须是 ${validModes.join('/')}` });
       const sessionId = await subAgentManager.collab({
         mode, question, models,
         rounds: typeof rounds === 'number' && rounds > 0 ? rounds : undefined,
@@ -2690,7 +2984,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         onEvent: (evt: any) => {
           try {
             broadcast({
-              type: 'collab.' + evt.type, chatId: evt.chatId, sessionId: evt.sessionId,
+              type: `collab.${evt.type}`, chatId: evt.chatId, sessionId: evt.sessionId,
               mode: evt.mode, status: evt.status, round: evt.round, model: evt.model,
               transcript: evt.transcript, conclusion: evt.conclusion, error: evt.error,
             });
@@ -3056,7 +3350,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       );
       const logObjs = lines.map((l: string) => {
           const m = l.match(/^\[([^\]]+)\]\s*\[([^\]]+)\]\s*(?:\[([^\]]+)\])?\s*(.*)$/);
-          if (m) return { timestamp: m[1], level: (m[2]||'INFO').toLowerCase(), message: (m[3]?'['+m[3]+'] ':'')+(m[4]||l) };
+          if (m) return { timestamp: m[1], level: (m[2]||'INFO').toLowerCase(), message: (m[3]?`[${m[3]}] `:'')+(m[4]||l) };
           return { timestamp: '', level: 'info', message: l };
         });
         res.json({ ok: true, total: logObjs.length, logs: logObjs.slice(-limit), lines: lines.slice(-limit) });
@@ -3354,7 +3648,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     const keys = [String(userId)];
     const num = Number(userId);
     if (!isNaN(num)) keys.push(String(num));
-    keys.push('u:' + userId);
+    keys.push(`u:${userId}`);
     const seen = new Set<any>();
     for (const k of keys) {
       const set = clients.get(k);
@@ -3363,7 +3657,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         if (seen.has(ws)) continue;
         seen.add(ws);
         if (ws.readyState !== WebSocket.OPEN) continue;
-        try { ws.send(payload); } catch (_e) { /* ignore */ }
+        try { ws.send(payload); } catch { /* ignore */ }
       }
     }
   }
@@ -3379,7 +3673,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           const subs = wsSubscriptions.get(ws);
           if (!subs || !subs.has(eventChatId)) continue;
         }
-        try { ws.send(payload); } catch (_e) { /* 连接已断开，跳过 */ }
+        try { ws.send(payload); } catch { /* 连接已断开，跳过 */ }
       }
     }
   }
@@ -3408,7 +3702,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     const qIdx = raw.indexOf('?');
     if (qIdx < 0) return '';
     const kept = raw.slice(qIdx + 1).split('&').filter((p) => p && !/^rt(=|$)/.test(p));
-    return kept.length ? '?' + kept.join('&') : '';
+    return kept.length ? `?${kept.join('&')}` : '';
   };
   const handleRelayUpgrade = (req: any, socket: any, head: any) => {
     const svc: any = (globalThis as any).__appConnect;
@@ -3444,7 +3738,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       try { socket.destroy(); } catch { /* ignore */ }
       return;
     }
-    const targetPath = '/ws' + stripRt(String(req.url || ''));
+    const targetPath = `/ws${stripRt(String(req.url || ''))}`;
     relayPhoneWss.handleUpgrade(req, socket, head, (ws: any) => {
       try { svc.bridgePhoneWs(ws, instanceId, key, targetPath); } catch { try { ws.close(); } catch { /* ignore */ } }
     });
@@ -3485,14 +3779,26 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     const queryIndex = urlStr.indexOf('?');
     const params = queryIndex >= 0 ? new URLSearchParams(urlStr.slice(queryIndex + 1)) : new URLSearchParams();
     
-    // V10 安全检查：验证 JWT token，拒绝未认证连接
-    const token = params.get('token') || req.headers['sec-websocket-protocol'];
+    // V10 安全检查：验证身份，拒绝未认证连接
+    // 2026-12-09 P2-11: 优先一次性票据（POST /api/ws-ticket 签发，30s、单次消费），
+    // JWT 不再出现在 URL。?token= 仅作兼容兜底（手机中继桥接 / 已装旧版客户端）。
     let clientId: string | null = null;
-    if (token) {
+    let authenticated = false;
+    const ticket = params.get('ticket');
+    if (ticket) {
+      clientId = consumeWsTicket(ticket);
+      if (clientId) authenticated = true;
+      else console.warn('[WS] ticket 无效、已过期或已被使用');
+    }
+    const token: string | null = clientId
+      ? null
+      : (params.get('token') || (req.headers['sec-websocket-protocol'] as string | undefined) || null);
+    if (!clientId && token) {
       try {
         const payload = auth.verifyAccessToken(token);
         if (payload) {
           clientId = payload.sub; // user-10003
+          authenticated = true;
         }
       } catch { /* token 无效，继续 fallback */ }
     }
@@ -3515,10 +3821,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         return;
       }
     }
-    console.log('[WS] connect:', clientId, token ? '(认证)' : '(开发模式匿名)');
+    console.log('[WS] connect:', clientId, authenticated ? '(认证)' : '(开发模式匿名)');
     if (!clients.has(clientId)) clients.set(clientId, new Set());
     clients.get(clientId)!.add(ws);
-    broadcast({ type: 'user.online', userId: clientId, message: clientId + ' 上线了' })
+    broadcast({ type: 'user.online', userId: clientId, message: `${clientId} 上线了` })
 
 ;
     // 自动为访客创建用户 + 聊天 + Agent（如果还没有）
@@ -3529,7 +3835,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         handleWSMessage(raw, clientId, router, broadcast, ws);
       } catch (err: any) {
         console.error('[WS] 消息处理异常(已隔离):', clientId, err?.message);
-        try { ws.send(JSON.stringify({ type: 'error', message: '消息格式错误: ' + (err?.message || err) })); } catch { /* ignore */ }
+        try { ws.send(JSON.stringify({ type: 'error', message: `消息格式错误: ${err?.message || err}` })); } catch { /* ignore */ }
       }
     });
     ws.on('close', () => {
@@ -3549,6 +3855,16 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
   setupDemoData(db, manager, toolRegistry);
   registerV17Routes(app, { aiHub });
+
+  // ── A2A 协议（Agent2Agent）──
+  // 2026-12-08 修复：src/routes/a2a.ts 有 375 行完整实现 + 测试覆盖，但主入口从未注册，
+  // 生产环境 /.well-known/agent.json 与 /a2a 全部 404（与 v2.0.25「改名端点 404」同类事故）。
+  // 开关：A2A_ENABLED=false 整体关闭；A2A_API_KEY 可选（未配置时只接受 JWT，无凭证一律 401）。
+  try {
+    registerA2ARoutes(app, { router, manager });
+  } catch (e: any) {
+    console.error('[A2A] 注册失败，A2A 端点不可用:', e?.message || e);
+  }
 
   // ────────────────────────────────────────
   // 实例网格 (Instance Mesh) — 局域网/跨机多灵犀协作
@@ -3577,11 +3893,11 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           if (!existing) {
             db.createChat(chatId, 'private');
             // 参与者：发送方和当前用户（接收方）
-            db.addParticipant('p-' + chatId + '-from', chatId, fromUserId, undefined, 'member');
-            db.addParticipant('p-' + chatId + '-to', chatId, toUserId, undefined, 'member');
+            db.addParticipant(`p-${chatId}-from`, chatId, fromUserId, undefined, 'member');
+            db.addParticipant(`p-${chatId}-to`, chatId, toUserId, undefined, 'member');
           }
           db.addMessage({
-            id: 'msg-mesh-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+            id: `msg-mesh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             chatId,
             senderType: 'user',
             senderId: fromUserId,
@@ -3594,7 +3910,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           return;
         }
         const chatId = resolveMeshChat(msg.chatId);
-        const senderId = 'peer:' + (msg.fromInstance || 'unknown');
+        const senderId = `peer:${msg.fromInstance || 'unknown'}`;
         console.log(`[Mesh] peer 消息注入聊天 ${chatId}: ${msg.content.slice(0, 40)}`);
         processUserMessage(chatId, senderId, msg.content, undefined, router, broadcast);
       } catch (err: any) {
@@ -3604,7 +3920,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
     // 收到 peer 实例派发的任务 → 让本地 Agent 自主完成，结果经 mesh 回传
     setPeerTaskHandler((msg: PeerMessage) => {
-      (async () => {
+      void (async () => {
         try {
           const agents = manager.list();
           const agent = agents.find((a: any) => a.id === msg.fromAgent) || agents[0];
@@ -3615,11 +3931,11 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           const chatId = resolveMeshChat(msg.chatId);
           const goal = msg.goal || msg.content || '';
           console.log(`[Mesh] 执行 peer 任务 (agent=${agent.id}): ${goal.slice(0, 40)}`);
-          const reply = await router.generateReply(chatId, agent.id, 'mesh-task-' + Date.now(), undefined, undefined, goal);
+          const reply = await router.generateReply(chatId, agent.id, `mesh-task-${Date.now()}`, undefined, undefined, goal);
           sendPeerMessage({ type: 'peer.response', fromInstance: getInstanceId(), toInstance: msg.fromInstance, content: reply, taskId: msg.taskId, timestamp: Date.now() });
         } catch (err: any) {
           console.error('[Mesh] peer 任务执行失败:', err.message);
-          sendPeerMessage({ type: 'peer.response', fromInstance: getInstanceId(), toInstance: msg.fromInstance, content: '任务执行失败: ' + err.message, taskId: msg.taskId, timestamp: Date.now() });
+          sendPeerMessage({ type: 'peer.response', fromInstance: getInstanceId(), toInstance: msg.fromInstance, content: `任务执行失败: ${err.message}`, taskId: msg.taskId, timestamp: Date.now() });
         }
       })();
     });
@@ -3633,10 +3949,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const chats = db.listChats();
       if (chats.length > 0) return chats[0].id;
       // 没有任何聊天 → 建一个
-      const chatId = 'mesh-' + Date.now().toString(36);
+      const chatId = `mesh-${Date.now().toString(36)}`;
       db.createChat(chatId, 'group');
       const firstAgent = manager.list()[0];
-      if (firstAgent) db.addParticipant('p-mesh-' + firstAgent.id, chatId, undefined, firstAgent.id, 'agent');
+      if (firstAgent) db.addParticipant(`p-mesh-${firstAgent.id}`, chatId, undefined, firstAgent.id, 'agent');
       return chatId;
     }
 
@@ -3657,7 +3973,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       startInstanceMesh(meshPlatformUrl, meshToken, port, agentIds, pkgVersion);
       console.log(`[Mesh] 已启用，平台: ${meshPlatformUrl}`);
       // WebRTC P2P 直连层：信令走平台 relay，DataChannel 打通后 peer 消息自动直走 P2P（MESH_P2P=0 关闭，缺 node-datachannel 自动降级 relay）
-      (async () => {
+      void (async () => {
         try {
           const stun = (process.env.P2P_STUN || '').split(',').map((s: string) => s.trim()).filter(Boolean);
           const ok = await initP2P({
@@ -3780,7 +4096,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         const fn = (lanSocial as any).leaveGroup;
         return fn ? await fn.call(lanSocial, userId, groupId) : { error: 'leaveGroup 不可用' };
       }
-      default: return { error: '未知 LAN-RPC 路径: ' + rpcPath };
+      default: return { error: `未知 LAN-RPC 路径: ${rpcPath}` };
     }
   });
 
@@ -3834,7 +4150,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const results: any[] = [];
       const seen = new Set<string>();
       const push = (r: any) => {
-        const k = String(r.instanceId || '') + ':' + String(r.userId || r.numericId);
+        const k = `${String(r.instanceId || '')}:${String(r.userId || r.numericId)}`;
         if (seen.has(k)) return;
         seen.add(k);
         results.push(r);
@@ -3849,7 +4165,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         const isSelf = String(u.id) === myId || String(u.numeric_id) === myNid;
         push({
           numericId: Number(u.numeric_id),
-          displayName: u.display_name || ('用户' + u.numeric_id),
+          displayName: u.display_name || (`用户${u.numeric_id}`),
           userId: String(u.id),
           isSelf,
           local: true,
@@ -3899,7 +4215,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       }
       // 本地数据库搜索（补充平台未覆盖的本地用户）
       const raw = getDB();
-      let localResults: any[] = [];
+      const localResults: any[] = [];
       const nid = parseInt(q);
       if (!isNaN(nid)) {
         const s1 = raw.prepare('SELECT id, numeric_id, display_name, email, status, created_at FROM users WHERE numeric_id = ?');
@@ -3908,14 +4224,14 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         s1.free();
       }
       const s2 = raw.prepare('SELECT id, numeric_id, display_name, email, status, created_at FROM users WHERE display_name LIKE ? OR id LIKE ? LIMIT 20');
-      s2.bind(['%' + q + '%', '%' + q + '%']);
+      s2.bind([`%${q}%`, `%${q}%`]);
       while (s2.step()) {
         const row = s2.getAsObject();
         if (!localResults.find(r => r.id === row.id)) localResults.push(row);
       }
       s2.free();
       // 局域网邻居中的用户搜索
-      let lanResults: any[] = [];
+      const lanResults: any[] = [];
       for (const peer of getLanPeers()) {
         for (const u of peer.users) {
           if (String(u.numericId) === q || (u.displayName || '').includes(q)) {
@@ -3951,9 +4267,8 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       // 仅在 body 没有时才从 JWT 中取。之前优先取 JWT sub 导致 auto-admin
       // 模式下 fromUserId 恒为 'admin'，好友申请记错发送者，接收方看不到申请。
       const { fromUserId: bodyFromUserId, toNumericId, message } = req.body || {};
-      const jwtSub = (req as any).user?.sub;
       // 如果 JWT 是 auto-admin 回退模式（sid=admin-auto/admin-token），不用 admin 作为 fromUserId
-      const isAutoAdmin = (req as any).user?.sid === 'admin-auto' || (req as any).user?.sid === 'admin-token' || jwtSub === 'admin';
+      
       const selfId = lanUserId(req, bodyFromUserId) || '';
       const _bs = (() => { const u: any = (req as any).user || {}; const sid = String(u.sid || ''); return sid === 'admin-auto' || sid === 'platform-admin' || sid === 'admin-token' || u.sub === 'admin'; })();
       if (bodyFromUserId && !_bs && String(bodyFromUserId) !== String(selfId)) {
@@ -4366,13 +4681,13 @@ app.use('/uploads', (req: any, res: any, next: any) => {
               ratings: { count: ratingRow.count || 0, avgRating: ratingRow.avg || 0 },
             });
           }
-        } catch (e: any) {
+        } catch {
           // 平台不可达，回退到本地
         }
       }
 
       // 回退：本地 main.db 获取用户资料
-      let user = db.getUserByEmail(userId) || db.getUser(userId);
+      const user = db.getUserByEmail(userId) || db.getUser(userId);
       if (!user) {
         return res.status(404).json({ ok: false, error: '用户不存在' });
       }
@@ -4404,7 +4719,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const { messageId, userId, rating, comment } = req.body || {};
       if (!messageId || !userId || !rating) return res.status(400).json({ error: 'messageId/userId/rating 必填' });
       if (rating < 1 || rating > 5) return res.status(400).json({ error: '评分 1-5' });
-      const id = 'rating-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      const id = `rating-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       getDB().run('INSERT INTO message_ratings (id, message_id, user_id, rating, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)',
         [id, messageId, userId, rating, comment || null, Date.now()]);
       res.json({ ok: true, id });
@@ -4428,14 +4743,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   // 其他灵犀实例可以注册自己，消息可以跨实例转发
   // ── 联邦通信鉴权 ──
   // 安全：不再提供默认密钥，未配置 FEDERATION_SECRET 时联邦功能整体禁用
-  const FEDERATION_SECRET = process.env.FEDERATION_SECRET || '';
-  function federationAuth(req: any, res: any, next: any) {
-    if (!FEDERATION_SECRET) return res.status(403).json({ error: '联邦通信未启用（请配置 FEDERATION_SECRET）' });
-    const secret = String(req.headers['x-federation-secret'] || req.body?.secret || '');
-    const a = Buffer.from(secret); const b = Buffer.from(FEDERATION_SECRET);
-    if (a.length !== b.length || !timingSafeEqual(a, b)) return res.status(403).json({ error: '联邦通信密钥错误' });
-    next();
-  }
+
 
 
 
@@ -4480,7 +4788,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const hasGit = nfs.existsSync(pjoin(cwd, '.git'));
 
       const scheduleRestart = () => {
-        setTimeout(async () => {
+        setTimeout(() => { void (async () => {
           try {
             const { exec, spawn } = await import('child_process');
             const custom = process.env.LINGXI_RESTART_CMD;
@@ -4493,16 +4801,16 @@ app.use('/uploads', (req: any, res: any, next: any) => {
               exec('(npx pm2 restart lingxi 2>/dev/null || true)', { cwd });
             }
           } catch (e: any) { console.error('[Update] 重启失败:', (e && e.message) || e); }
-        }, 1200);
+        })(); }, 1200);
       };
 
       if (hasGit) {
         const out = execSync('git pull --ff-only', { cwd, timeout: 120000, encoding: 'utf8' });
         let npmOut = '';
         try { npmOut = String(execSync('npm install --no-audit --no-fund', { cwd, timeout: 300000, encoding: 'utf8' })); }
-        catch (e: any) { return res.status(500).json({ ok: false, code: 'npm_failed', error: 'git 已更新，但 npm install 失败：' + ((e && e.message) || e) }); }
+        catch (e: any) { return res.status(500).json({ ok: false, code: 'npm_failed', error: `git 已更新，但 npm install 失败：${(e && e.message) || e}` }); }
         const newVersion = readVer(pjoin(cwd, 'package.json'));
-        res.json({ ok: true, mode: 'git', fromVersion: currentVersion, version: newVersion, output: (String(out) + '\n' + npmOut).slice(0, 1200), restarting: process.platform === 'win32' ? 'restart-engine.ps1' : 'pm2 restart lingxi' });
+        res.json({ ok: true, mode: 'git', fromVersion: currentVersion, version: newVersion, output: (`${String(out)}\n${npmOut}`).slice(0, 1200), restarting: process.platform === 'win32' ? 'restart-engine.ps1' : 'pm2 restart lingxi' });
         scheduleRestart();
         return;
       }
@@ -4515,18 +4823,18 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const tarPath = pjoin(tmpDir, 'update.tar.gz');
       console.log('[Update] 下载更新包:', updateUrl);
       const resp = await fetch(updateUrl, { redirect: 'follow' });
-      if (!resp.ok) throw new Error('下载失败 HTTP ' + resp.status + '：' + updateUrl);
+      if (!resp.ok) throw new Error(`下载失败 HTTP ${resp.status}：${updateUrl}`);
       const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length < 1024 || buf[0] !== 0x1f || buf[1] !== 0x8b) throw new Error('下载内容不是有效的 tar.gz（' + buf.length + ' 字节）');
+      if (buf.length < 1024 || buf[0] !== 0x1f || buf[1] !== 0x8b) throw new Error(`下载内容不是有效的 tar.gz（${buf.length} 字节）`);
       nfs.writeFileSync(tarPath, buf);
 
       const gitTar = 'C:\\Program Files\\Git\\usr\\bin\\tar.exe';
       let tarCmd: string;
       if (process.platform === 'win32') {
         const tarExe = nfs.existsSync(gitTar) ? gitTar : 'tar';
-        tarCmd = '"' + tarExe + '" -xzf "' + tarPath + '" -C "' + tmpDir + '"';
+        tarCmd = `"${tarExe}" -xzf "${tarPath}" -C "${tmpDir}"`;
       } else {
-        tarCmd = 'tar -xzf "' + tarPath + '" -C "' + tmpDir + '"';
+        tarCmd = `tar -xzf "${tarPath}" -C "${tmpDir}"`;
       }
       execSync(tarCmd, { cwd: tmpDir, timeout: 180000, stdio: 'pipe' });
 
@@ -4541,10 +4849,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
       if (cmpVer(newVersion, currentVersion) <= 0) {
         nfs.rmSync(tmpDir, { recursive: true, force: true });
-        return res.json({ ok: true, upToDate: true, mode: 'tar', version: currentVersion, message: '已是最新版本 v' + currentVersion });
+        return res.json({ ok: true, upToDate: true, mode: 'tar', version: currentVersion, message: `已是最新版本 v${currentVersion}` });
       }
 
-      const backupDir = pjoin(cwd, '_backup_preupdate_' + Date.now());
+      const backupDir = pjoin(cwd, `_backup_preupdate_${Date.now()}`);
       nfs.mkdirSync(backupDir, { recursive: true });
       for (const b of ['index.ts', 'package.json', 'package-lock.json', 'version.txt', 'src', 'web', 'skills', 'scripts', 'mobile-app']) {
         const s = pjoin(cwd, b);
@@ -4562,12 +4870,12 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
       let npmOut = '';
       try { npmOut = String(execSync('npm install --no-audit --no-fund', { cwd, timeout: 300000, encoding: 'utf8' })); }
-      catch (e: any) { return res.status(500).json({ ok: false, code: 'npm_failed', error: '代码已更新到 v' + newVersion + '，但 npm install 失败：' + ((e && e.message) || e) + '；备份在 ' + backupDir }); }
+      catch (e: any) { return res.status(500).json({ ok: false, code: 'npm_failed', error: `代码已更新到 v${newVersion}，但 npm install 失败：${(e && e.message) || e}；备份在 ${backupDir}` }); }
 
       res.json({ ok: true, mode: 'tar', fromVersion: currentVersion, version: newVersion, copied, backup: backupDir, output: npmOut.slice(0, 800), restarting: process.platform === 'win32' ? 'restart-engine.ps1' : 'pm2 restart lingxi' });
       scheduleRestart();
     } catch (err: any) {
-      res.status(500).json({ ok: false, code: 'update_failed', error: '升级失败: ' + ((err && err.message) || err) });
+      res.status(500).json({ ok: false, code: 'update_failed', error: `升级失败: ${(err && err.message) || err}` });
     }
   });
 
@@ -4582,7 +4890,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
   // P1-6: 请求 ID 中间件 — 为每个请求分配唯一 ID，便于链路追踪
   app.use((req: any, _res: any, next: any) => {
-    req.requestId = 'req_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    req.requestId = `req_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
     next();
   });
 
@@ -4590,22 +4898,22 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   app.use(notFoundHandler);
   app.use(errorHandler({
     logger: (err: unknown, ctx: any) => {
-      logger.error('Express', 'Unhandled error: ' + ((err as Error)?.message || String(err)) + ' | ctx=' + JSON.stringify(ctx));
+      logger.error('Express', `Unhandled error: ${(err as Error)?.message || String(err)} | ctx=${JSON.stringify(ctx)}`);
     },
   }));
 
   server.listen(port, bindAddr, () => {
     console.log('');
     console.log('=== 灵犀引擎 V5 已就绪 ===');
-    console.log(' HTTP: http://localhost:' + port + '  [bind ' + bindAddr + ']');
-    console.log(' WS: ws://localhost:' + port + '/ws');
-    console.log(' 数据目录: ' + dataDir + (getInstanceId() ? ' | 实例: ' + getInstanceId() : ''));
+    console.log(` HTTP: http://localhost:${port}  [bind ${bindAddr}]`);
+    console.log(` WS: ws://localhost:${port}/ws`);
+    console.log(` 数据目录: ${dataDir}${getInstanceId() ? ` | 实例: ${getInstanceId()}` : ''}`);
     console.log(' Demo: user-shen | user-wang');
     console.log('');
-    console.log(' [V4] AI: ' + aiHub.listModels().length + ' 模型 | Cron: ' + cronScheduler.listJobs().length + ' | Sessions | SubAgent | Telegram:' + (telegramAdapter ? '✅' : '❌'));
-    console.log(' [V4] Providers: ' + providerRegistry.list().length + ' | MCP: ' + mcpManager.listServers().length + ' | Browser: ' + (browserAvailable ? '✅' : '❌') + ' | Plugins: ' + pluginManager.size);
-    console.log(' [V5] Approval: ' + approvalManager.getPending().length + ' 待审批 | Hooks: ' + hookManager.list().length + ' | Inbox: ' + inboxManager.unreadCount() + ' 未读');
-    console.log(' [V5] Skills: ' + skillManager.list().length + ' 已安装 | Channels: ' + channelManager.list().length + ' 已配置');
+    console.log(` [V4] AI: ${aiHub.listModels().length} 模型 | Cron: ${cronScheduler.listJobs().length} | Sessions | SubAgent | Telegram:${telegramAdapter ? '✅' : '❌'}`);
+    console.log(` [V4] Providers: ${providerRegistry.list().length} | MCP: ${mcpManager.listServers().length} | Browser: ${browserAvailable ? '✅' : '❌'} | Plugins: ${pluginManager.size}`);
+    console.log(` [V5] Approval: ${approvalManager.getPending().length} 待审批 | Hooks: ${hookManager.list().length} | Inbox: ${inboxManager.unreadCount()} 未读`);
+    console.log(` [V5] Skills: ${skillManager.list().length} 已安装 | Channels: ${channelManager.list().length} 已配置`);
     console.log('');
     console.log(' API: /api/inbox | /api/approval | /api/hooks | /api/skills | /api/channels | /api/cron | /api/sessions | /api/subagents | /api/providers | /api/mcp');
     console.log('========================');
@@ -4618,21 +4926,21 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     if (_shuttingDown) return;
     _shuttingDown = true;
     console.log(`\n[Shutdown] 收到 ${sig}，开始优雅退出...`);
-    try { cronScheduler.stop(); } catch(_e) {}
-    try { webhookScheduler.stop(); } catch(_e) {}
-    try { sessionManager.close(); console.log('[Shutdown] 会话已保存'); } catch(_e) {}
-    try { telegramAdapter?.stop(); } catch(_e) {}
-    try { await channelManager.closeAll(); } catch(_e) {}
-    try { await browserManager.close(); } catch(_e) {}
-    try { await mcpManager.closeAll(); } catch(_e) {}
+    try { cronScheduler.stop(); } catch {}
+    try { webhookScheduler.stop(); } catch {}
+    try { sessionManager.close(); console.log('[Shutdown] 会话已保存'); } catch {}
+    try { telegramAdapter?.stop(); } catch {}
+    try { await channelManager.closeAll(); } catch {}
+    try { await browserManager.close(); } catch {}
+    try { await mcpManager.closeAll(); } catch {}
     try { await saveToDisk(); console.log('[Shutdown] 数据库已保存'); } catch (e: any) { console.error('[Shutdown] DB保存失败:', e.message); }
-    try { await closeDB(); console.log('[Shutdown] 数据库已关闭'); } catch(_e) {}
-    try { server.close(); } catch(_e) {}
+    try { await closeDB(); console.log('[Shutdown] 数据库已关闭'); } catch {}
+    try { server.close(); } catch {}
     console.log('[Shutdown] 退出完成');
     process.exit(0);
   };
-  process.on('SIGINT', () => gracefulExit('SIGINT'));
-  process.on('SIGTERM', () => gracefulExit('SIGTERM'));
+  process.on('SIGINT', () => { void gracefulExit('SIGINT').catch((e: any) => { console.error('[Shutdown] 退出异常:', e?.message || e); process.exit(1); }); });
+  process.on('SIGTERM', () => { void gracefulExit('SIGTERM').catch((e: any) => { console.error('[Shutdown] 退出异常:', e?.message || e); process.exit(1); }); });
 }
 
 /**
@@ -4671,7 +4979,7 @@ function setupDemoData(db: any, manager: any, toolRegistry?: any) {
     for (const agent of agents) {
       toolRegistry.bindSkills(agent.id || agent.agent_id, ['general-assistant']);
     }
-    if (agents.length > 0) console.log('[Tools] ' + agents.length + ' 个 Agent 已重新绑定通用助手技能');
+    if (agents.length > 0) console.log(`[Tools] ${agents.length} 个 Agent 已重新绑定通用助手技能`);
   }
 }
 
@@ -4685,10 +4993,16 @@ function ensureUserSetup(clientId: string, db: any, manager: any, toolRegistry?:
               const raw = getDB();
               if (!existing.numeric_id) {
                 const nextId = nextNumericId();
-                raw.run('UPDATE users SET numeric_id = ?, display_name = CASE WHEN display_name = "访客" OR display_name IS NULL THEN ? ELSE display_name END WHERE id = ?', [nextId, '用户' + nextId, clientId]);
+                raw.run(`UPDATE users SET numeric_id = ?, display_name = CASE WHEN display_name = '访客' OR display_name IS NULL THEN ? ELSE display_name END WHERE id = ?`, [nextId, `用户${nextId}`, clientId]);
               }
               raw.run('UPDATE users SET status = ?, last_active_at = ? WHERE id = ?', ['online', Date.now(), clientId]);
-            } catch {}
+            } catch (e: any) {
+              // 2026-12-05 FIX：原来写 catch {} 完全静默。上面那条 UPDATE 曾因 SQL 双引号字面量
+              // （display_name = "访客"）在 better-sqlite3 下必抛 no such column，
+              // 导致 numeric_id 补分配与 status=online 一起被跳过，且每次连接白耗一个 nextNumericId() 序号。
+              // 现在 SQL 已改单引号；这里保留告警，避免再出现「静默失败 + 无人知晓」。
+              console.warn(`[UserSetup] 访客 ${clientId} 状态/numeric_id 更新失败: ${e.message}`);
+            }
       const chats = db.listChats();
       const userChats = chats.filter((c: any) => {
         const ps = db.getChatParticipants(c.id);
@@ -4697,24 +5011,24 @@ function ensureUserSetup(clientId: string, db: any, manager: any, toolRegistry?:
       if (userChats.length > 0) return;
       // 用户存在但没有聊天，创建一个
       const agent = manager.register(clientId, 'AI助手', '你是一个友好实用的AI助手，可帮用户查信息、回答问题、搜索资料。文件操作在安全沙箱内进行。shell_exec仅在沙箱开启且命令在白名单内时才可用。', 'semi');
-      const chatId = 'chat-' + clientId;
+      const chatId = `chat-${clientId}`;
       db.createChat(chatId, 'private');
-      db.addParticipant('p-' + clientId + '-user', chatId, clientId, undefined, 'owner');
-      db.addParticipant('p-' + clientId + '-agent', chatId, undefined, agent.id, 'agent');
+      db.addParticipant(`p-${clientId}-user`, chatId, clientId, undefined, 'owner');
+      db.addParticipant(`p-${clientId}-agent`, chatId, undefined, agent.id, 'agent');
       if (toolRegistry) toolRegistry.bindSkills(agent.id, ['general-assistant']);
       console.log('[Auto] 为已有用户创建聊天:', clientId);
       return;
     }
     // 全新用户
         const nextId = nextNumericId();
-        db.createUser(clientId, '用户' + nextId);
+        db.createUser(clientId, `用户${nextId}`);
         const raw = getDB();
-        raw.run('UPDATE users SET numeric_id = ?, status = ?, display_name = ? WHERE id = ?', [nextId, 'online', '用户' + nextId, clientId]);
+        raw.run('UPDATE users SET numeric_id = ?, status = ?, display_name = ? WHERE id = ?', [nextId, 'online', `用户${nextId}`, clientId]);
     const agent = manager.register(clientId, 'AI助手', '你是一个友好实用的AI助手，可帮用户查信息、回答问题、搜索资料。文件操作在安全沙箱内进行。shell_exec仅在沙箱开启且命令在白名单内时才可用。', 'semi');
-    const chatId = 'chat-' + clientId;
+    const chatId = `chat-${clientId}`;
     db.createChat(chatId, 'private');
-    db.addParticipant('p-' + clientId + '-user', chatId, clientId, undefined, 'owner');
-    db.addParticipant('p-' + clientId + '-agent', chatId, undefined, agent.id, 'agent');
+    db.addParticipant(`p-${clientId}-user`, chatId, clientId, undefined, 'owner');
+    db.addParticipant(`p-${clientId}-agent`, chatId, undefined, agent.id, 'agent');
     if (toolRegistry) toolRegistry.bindSkills(agent.id, ['general-assistant']);
     console.log('[Auto] 新用户就绪:', clientId, '数字ID:', nextId);
   } catch (err: any) {

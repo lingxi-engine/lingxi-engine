@@ -3,10 +3,10 @@
  * 需要本地运行 signal-cli
  */
 
-import { MessageRouter } from '../core/router.js';
-import { AgentManager } from '../agents/manager.js';
-import { DB } from '../storage/db.js';
 import { execFile } from 'child_process';
+import type { AgentManager } from '../agents/manager.js';
+import type { MessageRouter } from '../core/router.js';
+import type { DB } from '../storage/db.js';
 
 export interface SignalConfig {
   phoneNumber: string;
@@ -42,7 +42,7 @@ export class SignalAdapter {
     try {
       await this.execCmd(`${cliPath} --version`);
       console.log('[Signal] signal-cli 可用');
-    } catch (err: any) {
+    } catch {
       console.error('[Signal] signal-cli 不可用，请安装: https://github.com/AsamK/signal-cli');
       return false;
     }
@@ -59,7 +59,7 @@ export class SignalAdapter {
   private startPolling() {
     const cliPath = this.config.signalCliPath || 'signal-cli';
     // 每 10 秒检查一次新消息
-    this.pollTimer = setInterval(async () => {
+    this.pollTimer = setInterval(() => { void (async () => {
       if (!this.running) return;
       try {
         const output = await this.execCmd(
@@ -87,7 +87,7 @@ export class SignalAdapter {
           console.warn('[Signal] 轮询失败:', (err as any).message?.slice(0, 80));
         }
       }
-    }, 10000);
+    })(); }, 10000);
   }
 
   private async handleMessage(from: string, text: string) {
@@ -101,7 +101,7 @@ export class SignalAdapter {
     if (!agent) return;
     
     try {
-      const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, 'signal-' + Date.now());
+      const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, `signal-${Date.now()}`);
       if (reply) {
         await this.sendReply(from, reply);
       }
@@ -123,7 +123,7 @@ export class SignalAdapter {
 
   private execFileCmd(cmd: string, args: string[]): Promise<string> {
     return new Promise((resolve, reject) => {
-      execFile(cmd, args, { timeout: 30000 }, (err, stdout, stderr) => {
+      execFile(cmd, args, { timeout: 30000 }, (err, stdout, _stderr) => {
         if (err) reject(err);
         else resolve(stdout);
       });
@@ -139,7 +139,7 @@ export class SignalAdapter {
       const parts = cmd.split(/\s+/).filter(Boolean);
       const bin = parts[0];
       const args = parts.slice(1);
-      execFile(bin, args, { timeout: 30000, shell: false }, (err: any, stdout: any, stderr: any) => {
+      execFile(bin, args, { timeout: 30000, shell: false }, (err: any, stdout: any, _stderr: any) => {
         if (err) reject(err);
         else resolve(stdout);
       });

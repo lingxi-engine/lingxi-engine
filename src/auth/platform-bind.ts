@@ -3,7 +3,7 @@
  * 启动时检查 LINGXI_ID，没有则引导注册/登录
  */
 import 'dotenv/config';
-import { existsSync, readFileSync, writeFileSync, appendFileSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -86,7 +86,7 @@ export async function ensurePlatformId(): Promise<{ id: number; token: string } 
 
   // 自动注册
   console.log('[Platform] 检测到未绑定官网 ID，正在自动注册...');
-  const username = 'lingxi-' + Math.random().toString(36).slice(2, 8);
+  const username = `lingxi-${Math.random().toString(36).slice(2, 8)}`;
   const password = Math.random().toString(36).slice(2, 14);
 
   try {

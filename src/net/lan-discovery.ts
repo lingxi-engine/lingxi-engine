@@ -12,11 +12,11 @@
  *   - 与 db/manager 解耦：通过 config.getUsers() 注入本机用户列表。
  */
 
-import dgram from 'dgram';
-import { networkInterfaces } from 'os';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
-import { join } from 'path';
 import { randomUUID } from 'crypto';
+import dgram from 'dgram';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { networkInterfaces } from 'os';
+import { join } from 'path';
 
 // mDNS（Bonjour）可选增强：LAN_MDNS=1 开启后除 UDP 广播外再发布 _lingxi._tcp 服务，
 // 跨子网/VLAN/访客网络场景下比纯广播更可靠。依赖 bonjour-service 包，缺失时自动降级到纯 UDP。
@@ -167,8 +167,8 @@ function loadOrCreateInstanceId(dataDir: string): string {
         return data.instanceId;
       }
     }
-  } catch (_e) { /* 忽略损坏文件，重新生成 */ }
-  const instanceId = 'lingxi-lan-' + randomUUID().slice(0, 12);
+  } catch { /* 忽略损坏文件，重新生成 */ }
+  const instanceId = `lingxi-lan-${randomUUID().slice(0, 12)}`;
   try {
     if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
     writeFileSync(file, JSON.stringify({ instanceId, createdAt: Date.now() }, null, 2));
@@ -237,7 +237,7 @@ function handlePacket(msg: Buffer, rinfo: dgram.RemoteInfo) {
     users: Array.isArray(beacon.users) ? beacon.users : [],
     lastSeen: Date.now(),
   });
-  try { config?.onPeerSeen?.(peers.get(beacon.instanceId)!); } catch (_e) {}
+  try { config?.onPeerSeen?.(peers.get(beacon.instanceId)!); } catch {}
 }
 
 function pruneStalePeers() {
@@ -294,7 +294,7 @@ export function stopLanDiscovery(): void {
   if (beaconTimer) { clearInterval(beaconTimer); beaconTimer = null; }
   if (pruneTimer) { clearInterval(pruneTimer); pruneTimer = null; }
   if (socket) {
-    try { socket.close(); } catch (_e) {}
+    try { socket.close(); } catch {}
     socket = null;
   }
   peers.clear();
@@ -380,6 +380,6 @@ export function getLanInstanceId(): string {
   try {
     const meshId = meshInstanceIdProvider ? meshInstanceIdProvider() : '';
     if (meshId) return (selfInstanceId = meshId);
-  } catch (_e) { /* Mesh 未初始化时忽略 */ }
+  } catch { /* Mesh 未初始化时忽略 */ }
   return selfInstanceId;
 }

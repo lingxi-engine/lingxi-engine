@@ -154,7 +154,7 @@ export class Critic {
 
     const prompt = `你是一个严格的 AI 回复质量评审（Critic）。请对以下 AI 回复进行批判性评估。
 
-${contextLines.length > 0 ? contextLines.join('\n') + '\n' : ''}AI 回复内容:
+${contextLines.length > 0 ? `${contextLines.join('\n')}\n` : ''}AI 回复内容:
 ---
 ${content.slice(0, 4000)}
 ---
@@ -233,7 +233,7 @@ ${content.slice(0, 4000)}
 
     const prompt = `你是回复修正器。下面的 AI 回复存在质量问题，请修正后重新输出。
 
-${contextLines.length > 0 ? contextLines.join('\n') + '\n' : ''}原回复:
+${contextLines.length > 0 ? `${contextLines.join('\n')}\n` : ''}原回复:
 ---
 ${content.slice(0, 4000)}
 ---

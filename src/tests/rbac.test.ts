@@ -1,14 +1,16 @@
 /**
  * B2 回归测试：RBAC 权限检查 async/await 错配修复
+ * RBAC-2 回归测试：未列出角色按层级继承（owner/admin 不再被误拒）
  *
  * 锁死不变式：
  *   1. getUserChatRole/getUserFriendshipRole 必须是同步函数（返回值不是 Promise）
- *   2. owner/admin/member/viewer 按 CHAT_ACTIONS 显式映射正确放行/拒绝
- *   3. 非成员/非好友/未知动作一律拒绝（fail-closed）
+ *   2. owner/admin/member/viewer 按 CHAT_ACTIONS 显式映射正确放行/拒绝；未列出的角色按层级继承
+ *   3. 非成员/非好友/未知动作/未知角色一律拒绝（fail-closed）
  *   4. 未 accepted 的好友关系视为无角色
  *
- * 注：CHAT_ACTIONS 为显式角色映射（如 chat.send 只列 member/viewer），
- * 本测试锁定该映射语义；层级展开（hasRoleLevel）属接线前的设计决策，不在 B2 范围。
+ * 注：CHAT_ACTIONS 为显式角色映射（如 chat.send 只列 member/viewer）；
+ * RBAC-2 起未列出的角色按层级继承（owner/admin 继承 member 的 true），
+ * 显式写 false 的角色不被层级放大。
  */
 import { describe, it, expect } from 'vitest';
 import {
@@ -153,5 +155,52 @@ describe('角色层级工具（既有功能不回归）', () => {
     expect(hasRoleLevel('owner', 'admin', CHAT_ROLE_HIERARCHY)).toBe(true);
     expect(hasRoleLevel('member', 'admin', CHAT_ROLE_HIERARCHY)).toBe(false);
     expect(hasRoleLevel('unknown', 'member', CHAT_ROLE_HIERARCHY)).toBe(false);
+  });
+});
+
+describe('RBAC-2: 未列出角色按层级继承（owner/admin 不再被误拒）', () => {
+  it('群主/管理员可以发消息、读群、退群（chat.send 只列 member/viewer）', () => {
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-owner', 'chat.send').allowed).toBe(true);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-admin', 'chat.send').allowed).toBe(true);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-owner', 'chat.read').allowed).toBe(true);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-admin', 'chat.leave').allowed).toBe(true);
+  });
+
+  it('群主可以邀请成员 / 加 Agent（chat.invite、chat.add_agent 只列 admin/member）', () => {
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-owner', 'chat.invite').allowed).toBe(true);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-owner', 'chat.add_agent').allowed).toBe(true);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-owner', 'chat.remove_agent').allowed).toBe(true);
+  });
+
+  it('显式 false 仍然拒绝，不会被层级放大', () => {
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-viewer', 'chat.send').allowed).toBe(false);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-member', 'chat.invite').allowed).toBe(false);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-admin', 'chat.delete').allowed).toBe(false);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-admin', 'chat.promote').allowed).toBe(false);
+  });
+
+  it('低层级不会继承高层级权限（member/viewer 不能 promote、delete、invite）', () => {
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-member', 'chat.promote').allowed).toBe(false);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-member', 'chat.delete').allowed).toBe(false);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-member', 'chat.transfer_ownership').allowed).toBe(false);
+    expect(checkChatPermission(chatDb as any, 'c1', 'u-viewer', 'chat.invite').allowed).toBe(false);
+  });
+
+  it('好友关系：owner/admin 可以聊天（friend.chat 只列 member）', () => {
+    expect(checkFriendshipPermission(friendDb as any, 'a', 'c', 'friend.chat').allowed).toBe(true);
+    const ownerDb = mockDb({
+      friendships: [{ from_user_id: 'a', to_user_id: 'o', role: 'owner', status: 'accepted' }],
+    });
+    expect(checkFriendshipPermission(ownerDb as any, 'a', 'o', 'friend.chat').allowed).toBe(true);
+    expect(checkFriendshipPermission(ownerDb as any, 'a', 'o', 'friend.block').allowed).toBe(true);
+  });
+
+  it('未知角色（不在层级表）一律拒绝（fail-closed）', () => {
+    const weirdDb = mockDb({
+      participants: [{ chat_id: 'c1', user_id: 'u-x', role: 'superadmin' }],
+      chats: [{ id: 'c1', owner_id: 'u-owner' }],
+    });
+    expect(checkChatPermission(weirdDb as any, 'c1', 'u-x', 'chat.send').allowed).toBe(false);
+    expect(checkChatPermission(weirdDb as any, 'c1', 'u-x', 'chat.read').allowed).toBe(false);
   });
 });

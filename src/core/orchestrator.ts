@@ -81,7 +81,7 @@ export class Orchestrator {
     return new Promise((resolve) => {
       const checkComplete = () => {
         let allDone = true;
-        for (const [id, result] of this.results) {
+        for (const [, result] of this.results) {
           if (result.status === 'pending' || result.status === 'running') {
             allDone = false;
             break;

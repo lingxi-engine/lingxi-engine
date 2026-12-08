@@ -62,7 +62,7 @@ export class CustomProviderManager {
     // 策略1: Ollama 原生 /api/tags（最可靠）
     if (baseURL.includes(':11434') || baseURL.includes('/ollama')) {
       try {
-        const tagUrl = baseURL.replace(/\/v1\/?$/, '') + '/api/tags';
+        const tagUrl = `${baseURL.replace(/\/v1\/?$/, '')}/api/tags`;
         const res = await fetch(tagUrl, { signal: AbortSignal.timeout(10000) });
         if (res.ok) {
           const data = await res.json() as any;
@@ -107,7 +107,7 @@ export class CustomProviderManager {
     
     // 策略3: 通用 /api/tags fallback（部分兼容端点）
     try {
-      const tagUrl = baseURL.replace(/\/v1\/?$/, '') + '/api/tags';
+      const tagUrl = `${baseURL.replace(/\/v1\/?$/, '')}/api/tags`;
       const res = await fetch(tagUrl, { signal: AbortSignal.timeout(5000) });
       if (res.ok) {
         const data = await res.json() as any;
@@ -137,7 +137,7 @@ export class CustomProviderManager {
       // 没有模型但连接是通的 — 返回 ok=true，空 models
       // 再试一下 version 端点确认服务活着
       try {
-        const versionUrl = config.baseURL.replace(/\/v1\/?$/, '') + '/api/version';
+        const versionUrl = `${config.baseURL.replace(/\/v1\/?$/, '')}/api/version`;
         const vRes = await fetch(versionUrl, { signal: AbortSignal.timeout(5000) });
         if (vRes.ok) return { ok: true, models: [] };
       } catch {}

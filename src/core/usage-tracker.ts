@@ -1,9 +1,25 @@
-import { inc, observe } from '../middleware/metrics.js';
+import { inc } from '../middleware/metrics.js';
 /**
  * Token 使用统计
- * 
+ *
  * 记录每次 AI 调用的 token 消耗和 API 调用次数，
  * 按模型/类型分类统计，给前端展示。
+ *
+ * ── 2026-12-05 容量与性能加固 ──────────────────────────────────────────────
+ * 修复 4 个问题：
+ *   1. 加载无上限：loadUsage() 把 usage.json 里的 records 全量塞进内存，
+ *      若文件被写坏/手工编辑/历史遗留超大（几十万条），启动即内存暴涨，
+ *      而 saveUsage() 那边却有 slice(-10000) —— 读写路径不对称。
+ *   2. totals 死数据：private totals 以 `model::type` 为 key 累积，
+ *      但**全项目没有任何地方读取它**（外部只用 getStats/getRecentRecords/reset/record），
+ *      却在 record() 里每次更新、saveUsage() 里每次全量 JSON 序列化落盘。
+ *      一旦 model 名带随机后缀（自定义 provider 常见），Map 与文件都会无限增长。
+ *      → 直接删除，getStats() 本来就是从 records 全量重算的，不依赖 totals。
+ *   3. 逐条 O(n) 裁剪：原实现每 push 一条就 slice(-10000) 拷贝 1 万元素数组，
+ *      高频调用下每次 record() 都是 O(n) 内存拷贝 → 改为超额 20% 才批量裁剪（摊还 O(1)）。
+ *   4. 无条件定时写盘：每 30 秒把 ~1.5MB JSON 全量 stringify + 写盘，
+ *      且 setInterval 未 unref() 会阻止进程退出（测试进程难以正常收尾）。
+ *      → 加脏标记（无新记录就不写盘）+ unref()。
  */
 
 interface UsageRecord {
@@ -15,10 +31,16 @@ interface UsageRecord {
   type: 'tool' | 'reply' | 'compaction' | 'summary' | 'reflection';
 }
 
+/** 内存中最多保留的记录条数 */
+const MAX_RECORDS = 10000;
+/** 超出 MAX_RECORDS 达到该比例才触发一次批量裁剪，避免逐条拷贝 */
+const PRUNE_SLACK = 1.2;
+
 class UsageTrackerClass {
   private records: UsageRecord[] = [];
-  private maxRecords: number = 10000; // 最多保留 1 万条
-  private totals: Map<string, { calls: number; promptTokens: number; completionTokens: number; totalTokens: number }> = new Map();
+  private maxRecords: number = MAX_RECORDS; // 最多保留 1 万条
+  /** 自上次落盘以来是否有新记录（避免无变化也全量写盘） */
+  private dirty: boolean = false;
 
   /** 记录一次 AI 调用的 token 使用 */
   record(usage: {
@@ -41,18 +63,12 @@ class UsageTrackerClass {
     };
 
     this.records.push(record);
-    if (this.records.length > this.maxRecords) {
+    this.dirty = true;
+
+    // 批量裁剪：超额 20% 才一次性截断，把均摊成本降到 O(1)
+    if (this.records.length > this.maxRecords * PRUNE_SLACK) {
       this.records = this.records.slice(-this.maxRecords);
     }
-
-    // 更新按模型+类型的汇总
-    const key = `${usage.model}::${usage.type}`;
-    const existing = this.totals.get(key) || { calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
-    existing.calls++;
-    existing.promptTokens += promptTokens;
-    existing.completionTokens += completionTokens;
-    existing.totalTokens += totalTokens;
-    this.totals.set(key, existing);
 
     // 同步到 Prometheus 指标
     try {
@@ -77,8 +93,8 @@ class UsageTrackerClass {
     const byModel: Record<string, any> = {};
     const byType: Record<string, any> = {};
     const now = Date.now();
-    let recent24h = { calls: 0, totalTokens: 0 };
-    let recent1h = { calls: 0, totalTokens: 0 };
+    const recent24h = { calls: 0, totalTokens: 0 };
+    const recent1h = { calls: 0, totalTokens: 0 };
 
     // 时间序列：30天 + 24小时分桶
     const dailyMap = new Map<string, { calls: number; totalTokens: number }>();
@@ -111,13 +127,13 @@ class UsageTrackerClass {
 
       // 按天分桶（最近30天）
       const d = new Date(r.timestamp);
-      const dayKey = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      const dayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
       const dm = dailyMap.get(dayKey) || { calls: 0, totalTokens: 0 };
       dm.calls++; dm.totalTokens += r.totalTokens;
       dailyMap.set(dayKey, dm);
 
       // 按小时分桶（最近24小时）
-      const hourKey = dayKey + ' ' + String(d.getHours()).padStart(2, '0') + ':00';
+      const hourKey = `${dayKey} ${String(d.getHours()).padStart(2, '0')}:00`;
       const hm = hourlyMap.get(hourKey) || { calls: 0, totalTokens: 0 };
       hm.calls++; hm.totalTokens += r.totalTokens;
       hourlyMap.set(hourKey, hm);
@@ -127,7 +143,7 @@ class UsageTrackerClass {
     const daily: { date: string; calls: number; totalTokens: number }[] = [];
     for (let i = 29; i >= 0; i--) {
       const d = new Date(now - i * 86400000);
-      const key = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
       const v = dailyMap.get(key) || { calls: 0, totalTokens: 0 };
       daily.push({ date: key, calls: v.calls, totalTokens: v.totalTokens });
     }
@@ -135,7 +151,7 @@ class UsageTrackerClass {
     const hourly: { hour: string; calls: number; totalTokens: number }[] = [];
     for (let i = 23; i >= 0; i--) {
       const d = new Date(now - i * 3600000);
-      const key = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') + ' ' + String(d.getHours()).padStart(2, '0') + ':00';
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:00`;
       const v = hourlyMap.get(key) || { calls: 0, totalTokens: 0 };
       hourly.push({ hour: key, calls: v.calls, totalTokens: v.totalTokens });
     }
@@ -144,14 +160,50 @@ class UsageTrackerClass {
 
   /** 获取最近 N 条记录 */
   getRecentRecords(limit: number = 50): UsageRecord[] {
-    return this.records.slice(-limit).reverse();
+    // 负数/NaN 会让 slice(-limit) 变成「从尾部往前取全部」，这里夹一下
+
+    // 注意：Math.floor(-5) 仍是 -5 且负数是 truthy，`|| 50` 兜不住，必须显式判非有限/非正
+    let n = Math.floor(Number(limit));
+    if (!Number.isFinite(n) || n <= 0) n = 50;
+    n = Math.min(n, this.maxRecords);
+    return this.records.slice(-n).reverse();
+  }
+
+  /** 当前内存中的记录条数（供测试/监控用） */
+  size(): number {
+    return this.records.length;
   }
 
   /** 清空统计 */
   reset() {
     this.records = [];
-    this.totals.clear();
-    try { writeFileSync(USAGE_FILE, '{"records":[],"totals":[]}'); } catch {}
+    this.dirty = false;
+    try { writeFileSync(USAGE_FILE, '{"records":[],"savedAt":0}'); } catch {}
+  }
+
+  /** 仅供持久化层使用：写盘失败时把脏标记补回来，保证下次重试 */
+  /** @internal */
+  _markDirty(): void {
+    this.dirty = true;
+  }
+
+  /** 仅供持久化层使用：取出内部记录并清脏标记 */
+  /** @internal */
+  _snapshot(): { records: UsageRecord[]; dirty: boolean } {
+    const dirty = this.dirty;
+    this.dirty = false;
+    return { records: this.records, dirty };
+  }
+
+  /** 仅供持久化层使用：注入历史记录（会截断到上限） */
+  /** @internal */
+  _hydrate(records: UsageRecord[]): number {
+    const valid = (Array.isArray(records) ? records : []).filter(
+      r => r && typeof r.timestamp === 'number' && typeof r.model === 'string'
+    );
+    this.records = valid.slice(-this.maxRecords);
+    this.dirty = false;
+    return this.records.length;
   }
 }
 
@@ -163,41 +215,52 @@ import { join } from 'path';
 import { getDataDir } from '../storage/db.js';
 const USAGE_FILE = join(getDataDir(), 'usage.json');
 
-function loadUsage(): { records: UsageRecord[]; totals: [string, any][] } {
+/** 读取时也截断到上限，避免坏文件把内存打爆（与 saveUsage 的截断对称） */
+function loadUsage(): { records: UsageRecord[]; dropped: number } {
   try {
     if (existsSync(USAGE_FILE)) {
       const data = JSON.parse(readFileSync(USAGE_FILE, 'utf8'));
-      return { records: data.records || [], totals: data.totals || [] };
+      const raw: any[] = Array.isArray(data?.records) ? data.records : [];
+      // 只保留形状合法的记录，防止脏数据让 getStats() 抛错
+      const valid = raw.filter(
+        r => r && typeof r.timestamp === 'number' && typeof r.model === 'string'
+      );
+      const kept = valid.slice(-MAX_RECORDS);
+      return { records: kept, dropped: raw.length - kept.length };
     }
-  } catch {}
-  return { records: [], totals: [] };
+  } catch (e: any) {
+    console.warn('[Usage] 读取 usage.json 失败，按空记录启动:', e?.message ?? e);
+  }
+  return { records: [], dropped: 0 };
 }
 
-function saveUsage(records: UsageRecord[], totals: Map<string, any>): void {
+function saveUsage(records: UsageRecord[]): boolean {
   try {
     const dir = join(getDataDir());
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     writeFileSync(USAGE_FILE, JSON.stringify({
-      records: records.slice(-10000),
-      totals: Array.from(totals.entries()),
+      records: records.slice(-MAX_RECORDS),
       savedAt: Date.now(),
     }), 'utf8');
-  } catch {}
+  } catch (e: any) {
+    console.warn('[Usage] 写入 usage.json 失败:', e?.message ?? e);
+    return false;
+  }
+  return true;
 }
 
 export const UsageTracker = new UsageTrackerClass();
 
-// 加载持久化数据
+// 加载持久化数据（截断到上限）
 const _loaded = loadUsage();
 if (_loaded.records.length > 0) {
-  (UsageTracker as any).records = _loaded.records;
-  for (const [key, val] of _loaded.totals) {
-    (UsageTracker as any).totals.set(key, val);
-  }
-  console.log(`[Usage] 已加载 ${_loaded.records.length} 条历史记录`);
+  const n = UsageTracker._hydrate(_loaded.records);
+  console.log(`[Usage] 已加载 ${n} 条历史记录${_loaded.dropped > 0 ? `（丢弃 ${_loaded.dropped} 条超限/脏记录）` : ''}`);
 }
 
-// 定时保存
-setInterval(() => {
-  saveUsage((UsageTracker as any).records, (UsageTracker as any).totals);
-}, 30000); // 每30秒保存
+// 定时保存：仅在有新记录时写盘，且 unref() 不阻止进程退出
+const _saveTimer = setInterval(() => {
+  const { records, dirty } = UsageTracker._snapshot();
+  if (dirty && !saveUsage(records)) UsageTracker._markDirty();
+}, 30000); // 每30秒检查一次
+if (typeof (_saveTimer as any)?.unref === 'function') (_saveTimer as any).unref();

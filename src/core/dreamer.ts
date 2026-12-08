@@ -5,8 +5,8 @@
  * 对标 Anthropic 的 Memory Dreaming 机制。
  */
 
-import { logger } from './logger.js';
 import { getChatMemory, upsertChatMemory, listChatMemoryPairs, getRuntimeState, setRuntimeState } from '../storage/db.js';
+import { logger } from './logger.js';
 
 // ─── 类型 ───
 
@@ -212,7 +212,7 @@ export class Dreamer {
   /** 启动 dreaming 循环 */
   start() {
     if (this.timer) return;
-    this.timer = setInterval(() => this.checkAndDream(), 10_000);
+    this.timer = setInterval(() => { void this.checkAndDream().catch((err: any) => logger.warn('Dreamer', `checkAndDream 异常: ${err?.message || err}`)); }, 10_000);
     logger.info('Dreamer', 'Dreaming 循环已启动 (30s idle)');
   }
 

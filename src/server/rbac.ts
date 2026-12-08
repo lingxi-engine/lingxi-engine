@@ -4,7 +4,7 @@
  * 修复 Bug #4: 使用 JWT payload 的 `sub` 字段而非不存在的 `id` 字段
  * 修复 Bug #5: 使用 db.getChatParticipants 而非不存在的 d.listParticipants
  */
-import { getDB, getChatParticipants } from '../storage/db.js';
+import { getChatParticipants } from '../storage/db.js';
 
 export type Role = 'owner' | 'admin' | 'member' | 'viewer';
 

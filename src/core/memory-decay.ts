@@ -106,11 +106,11 @@ export function applyDecay(
   if (value.length > tier.maxLength) {
     // 首尾兼顾截断
     if (tier.maxLength < 40) {
-      decayedValue = value.slice(0, tier.maxLength) + '…';
+      decayedValue = `${value.slice(0, tier.maxLength)}…`;
     } else {
       const head = Math.floor(tier.maxLength * 0.6);
       const tail = tier.maxLength - head - 1;
-      decayedValue = value.slice(0, head) + '…' + value.slice(-tail);
+      decayedValue = `${value.slice(0, head)}…${value.slice(-tail)}`;
     }
   }
 

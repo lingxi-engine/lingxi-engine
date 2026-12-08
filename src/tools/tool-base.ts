@@ -19,7 +19,7 @@ export abstract class ToolBase<I = any, O = any> implements ITool<I, O> {
   abstract name: string;
   permissions?: string[] = [];
 
-  validate?(input: I): boolean | Promise<boolean> {
+  validate?(_input: I): boolean | Promise<boolean> {
     return true;
   }
 

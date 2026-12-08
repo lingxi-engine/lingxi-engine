@@ -9,8 +9,8 @@
  */
 
 import { existsSync, readdirSync, statSync } from 'fs';
-import { join } from 'path';
 import { createRequire } from 'module';
+import { join } from 'path';
 
 const require = createRequire(typeof __filename !== 'undefined' ? __filename : import.meta.url);
 
@@ -123,17 +123,17 @@ export async function localChat(messages: ChatMessage[]): Promise<string> {
       _modelLoaded = true;
       console.log('[LocalLLM] 模型已加载:', _modelPath);
     } catch (err: any) {
-      throw new Error('模型加载失败: ' + err.message);
+      throw new Error(`模型加载失败: ${err.message}`);
     }
   }
 
   try {
     // 构建 prompt
-    const prompt = messages.map(m => {
+    const prompt = `${messages.map(m => {
       if (m.role === 'system') return `<|system|>\n${m.content}`;
       if (m.role === 'user') return `<|user|>\n${m.content}`;
       return `<|assistant|>\n${m.content}`;
-    }).join('\n') + '\n<|assistant|>\n';
+    }).join('\n')}\n<|assistant|>\n`;
 
     const result = await _llamaBinding.generate(prompt, {
       max_tokens: 1024,
@@ -144,7 +144,7 @@ export async function localChat(messages: ChatMessage[]): Promise<string> {
 
     return result.text?.trim() || '';
   } catch (err: any) {
-    throw new Error('本地推理失败: ' + err.message);
+    throw new Error(`本地推理失败: ${err.message}`);
   }
 }
 

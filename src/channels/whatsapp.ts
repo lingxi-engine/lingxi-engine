@@ -2,9 +2,9 @@
  * WhatsApp Business API 渠道适配器
  */
 
-import { MessageRouter } from '../core/router.js';
-import { AgentManager } from '../agents/manager.js';
-import { DB } from '../storage/db.js';
+import type { AgentManager } from '../agents/manager.js';
+import type { MessageRouter } from '../core/router.js';
+import type { DB } from '../storage/db.js';
 
 export interface WhatsAppConfig {
   apiToken: string;
@@ -76,7 +76,7 @@ export class WhatsAppAdapter {
             if (!agent) continue;
             
             try {
-              const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, 'whatsapp-' + msg.id);
+              const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, `whatsapp-${msg.id}`);
               if (reply && from) {
                 await this.sendReply(from, reply);
               }

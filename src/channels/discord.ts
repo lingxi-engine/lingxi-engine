@@ -3,9 +3,9 @@
  * Discord Bot，支持服务器频道和私聊
  */
 
-import { MessageRouter } from '../core/router.js';
-import { AgentManager } from '../agents/manager.js';
-import { DB } from '../storage/db.js';
+import type { AgentManager } from '../agents/manager.js';
+import type { MessageRouter } from '../core/router.js';
+import type { DB } from '../storage/db.js';
 
 export interface DiscordConfig {
   botToken: string;
@@ -57,14 +57,14 @@ export class DiscordAdapter {
         return false;
       }
       const data = await res.json() as any;
-      const gatewayUrl = data.url + '?v=10&encoding=json';
+      const gatewayUrl = `${data.url}?v=10&encoding=json`;
       
       this.ws = new WebSocket(gatewayUrl);
       this.ws.onopen = () => console.log('[Discord] Gateway 连接已建立');
       this.ws.onmessage = (event) => this.handleGatewayMessage(event.data);
       this.ws.onclose = () => {
         console.log('[Discord] Gateway 断开');
-        if (this.running) setTimeout(() => this.start(), 5000);
+        if (this.running) setTimeout(() => { void this.start(); }, 5000);
       };
       this.ws.onerror = (err) => console.error('[Discord] Gateway 错误:', err);
       
@@ -79,17 +79,18 @@ export class DiscordAdapter {
     const payload: DiscordGatewayPayload = JSON.parse(data);
     
     switch (payload.op) {
-      case 10: // Hello
+      case 10: { // Hello
         const interval = payload.d.heartbeat_interval;
         this.startHeartbeat(interval);
         await this.identify();
         break;
+      }
         
       case 0: // Dispatch
         this.lastSeq = payload.s ?? this.lastSeq;
         if (payload.t === 'READY') {
           this.sessionId = payload.d.session_id;
-          console.log('[Discord] 已就绪: ' + payload.d.user.username);
+          console.log(`[Discord] 已就绪: ${payload.d.user.username}`);
         } else if (payload.t === 'MESSAGE_CREATE') {
           await this.handleMessage(payload.d);
         }
@@ -136,7 +137,7 @@ export class DiscordAdapter {
     const userId = this.config.defaultUserId || 'user-discord';
     const channelId = msg.channel_id;
     // 每个频道独立 chatId，避免不同频道消息混在一起
-    const chatId = this.config.defaultChatId ? this.config.defaultChatId + '-' + channelId : 'chat-discord-' + channelId;
+    const chatId = this.config.defaultChatId ? `${this.config.defaultChatId}-${channelId}` : `chat-discord-${channelId}`;
     
     console.log(`[Discord] 消息 from ${msg.author.username}: ${text}`);
     
@@ -149,7 +150,7 @@ export class DiscordAdapter {
     
     // 路由消息
     try {
-      const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, 'discord-' + msg.id);
+      const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, `discord-${msg.id}`);
       if (reply) {
         // Discord 消息限制 2000 字符
         const chunks = this.splitMessage(reply, 2000);
@@ -182,11 +183,11 @@ export class DiscordAdapter {
     const chunks: string[] = [];
     let current = '';
     for (const line of text.split('\n')) {
-      if ((current + line + '\n').length > maxLen) {
+      if ((`${current + line}\n`).length > maxLen) {
         if (current) chunks.push(current.trim());
-        current = line + '\n';
+        current = `${line}\n`;
       } else {
-        current += line + '\n';
+        current += `${line}\n`;
       }
     }
     if (current) chunks.push(current.trim());

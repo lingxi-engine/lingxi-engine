@@ -9,38 +9,38 @@
  * - 数据目录由原生层通过 LINGXI_DATA_DIR 环境变量传入
  * - 监听地址固定 127.0.0.1:3456（安全，不暴露到网络）
  */
+import { randomBytes, timingSafeEqual } from 'crypto';
+import { existsSync, mkdirSync } from 'fs';
+import { createServer } from 'http';
+import { join } from 'path';
+import bcrypt from 'bcryptjs';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer } from 'http';
-import { existsSync, mkdirSync } from 'fs';
-import { randomBytes, timingSafeEqual } from 'crypto';
-import bcrypt from 'bcryptjs';
-import { join } from 'path';
 
-import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, getChatMode, setChatMode, CHAT_MODES } from '../storage/db.js';
-import { initGoalTrackerTable } from '../core/goal-tracker.js';
+import { AgentManager } from '../agents/manager.js';
+import { CustomProviderManager } from '../ai/custom-providers.js';
+import { AIHub } from '../ai/hub.js';
+import { ProviderRegistry } from '../ai/provider-registry.js';
+import { VisionManager } from '../ai/vision.js';
 import * as auth from '../auth/index.js';
+import { ApprovalManager } from '../core/approval.js';
+import { CronScheduler } from '../core/cron-scheduler.js';
+import { initGoalTrackerTable } from '../core/goal-tracker.js';
 import { jwtAuth } from '../middleware/jwt-auth.js';
+import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, getChatMode, setChatMode, CHAT_MODES } from '../storage/db.js';
 import { apiRateLimit, authRateLimit } from '../middleware/rate-limit.js';
 import { MessageRouter } from '../core/router.js';
-import { AIHub } from '../ai/hub.js';
-import { AgentManager } from '../agents/manager.js';
 import { handleWSMessage, wsSubscriptions } from '../core/ws-handler.js';
-import { ToolRegistry } from '../tools/registry.js';
 import { BUILTIN_TOOLS, BUILTIN_SKILLS, setSearchManager } from '../tools/builtin.js';
+import { ToolRegistry } from '../tools/registry.js';
 import { SearchManager } from '../tools/search-providers.js';
-import { UsageTracker } from '../core/usage-tracker.js'; // singleton instance
-import { ProviderRegistry } from '../ai/provider-registry.js';
-import { CronScheduler } from '../core/cron-scheduler.js';
-import { logger } from '../core/logger.js';
+import '../core/usage-tracker.js'; // singleton instance
+import '../core/logger.js';
 import { SessionManager } from '../core/session-manager.js';
 import { SubAgentManager } from '../core/subagent-manager.js';
-import { ApprovalManager } from '../core/approval.js';
 import { HookManager } from '../core/hooks.js';
 import { InboxManager } from '../core/inbox.js';
 import { SkillManager } from '../skills/skill-manager.js';
-import { CustomProviderManager, INFERENCE_BACKENDS } from '../ai/custom-providers.js';
-import { VisionManager } from '../ai/vision.js';
 import { localChat, isLocalModelAvailable, getLocalModelInfo } from './local-llm.js';
 import { dataDir } from '../core/paths.js';
 
@@ -51,12 +51,12 @@ const PORT = parseInt(process.env.LINGXI_PORT || '3456', 10);
 const HOST = '127.0.0.1'; // 安全：仅本地回环，不暴露到网络
 
 // ═══ 全局异常兜底 ═══
-process.on('unhandledRejection', (reason, promise) => {
+process.on('unhandledRejection', (reason, _promise) => {
   console.error('[Mobile][FATAL] Unhandled Rejection:', reason);
 });
 process.on('uncaughtException', (err) => {
   console.error('[Mobile][FATAL] Uncaught Exception:', err.message);
-  try { closeDB(); } catch (_) {}
+  void closeDB().catch(() => {});
   process.exit(1);
 });
 
@@ -124,19 +124,19 @@ async function main() {
   // ── Provider 注册表 ──
   const providerRegistry = new ProviderRegistry();
   providerRegistry.registerFromEnv();
-  providerRegistry.restore();
+  void providerRegistry.restore().catch((e: any) => console.warn('[Mobile][Providers] 恢复失败:', e?.message || e));
   console.log('[Mobile][Providers]', providerRegistry.list().length, '个 Provider');
 
   // ── 定时任务 ──
   const inboxManager = new InboxManager(DATA_DIR, getDB());
-  const approvalManager = new ApprovalManager(300000);
+  void (new ApprovalManager(300000));
   const hookManager = new HookManager(DATA_DIR);
 
   const cronScheduler = new CronScheduler(async (job) => {
     console.log(`[Mobile][Cron] 执行: ${job.name}`);
     try {
       if (job.payload.kind === 'agentMessage' && job.payload.agentId && job.payload.chatId) {
-        const reply = await router.generateReply(job.payload.chatId, job.payload.agentId, 'cron-' + job.id);
+        const reply = await router.generateReply(job.payload.chatId, job.payload.agentId, `cron-${job.id}`);
         if (reply) inboxManager.add('cron', `定时任务: ${job.name}`, reply, job.payload.agentId);
       } else if (job.payload.kind === 'systemEvent') {
         inboxManager.add('cron', `系统事件: ${job.name}`, job.payload.text || '');
@@ -150,16 +150,16 @@ async function main() {
   const sessionManager = new SessionManager(DATA_DIR);
   sessionManager.startAutoSave(10000);
 
-  const subAgentManager = new SubAgentManager(
+  void (new SubAgentManager(
     defaultClientResult?.client,
     defaultClientResult?.resolvedModel || defaultModel
-  );
+  ));
 
   const skillsDir = join(process.cwd(), 'skills');
   const skillManager = new SkillManager(skillsDir, DATA_DIR);
   skillManager.scanLocal();
 
-  const customProviderManager = new CustomProviderManager();
+  void (new CustomProviderManager());
   const visionManager = new VisionManager(aiHub);
   // UsageTracker is a singleton instance, no need to construct
 
@@ -223,7 +223,7 @@ async function main() {
     if (!ok) return res.status(401).json({ error: 'admin token required (X-Admin-Token header)' });
     try {
       const body = req.body || {};
-      const code = String(body.code || ('LX-' + randomBytes(4).toString('hex').toUpperCase()));
+      const code = String(body.code || (`LX-${randomBytes(4).toString('hex').toUpperCase()}`));
       const maxUses = Number(body.max_uses) || 1;
       (getDB() as any).createInviteCode(code, 'admin-api', maxUses, body.expires_at ? Number(body.expires_at) : undefined);
       res.json({ ok: true, code, maxUses });
@@ -271,14 +271,14 @@ async function main() {
       const { email, password, display_name } = req.body || {};
       if (!email || !password) return res.status(400).json({ error: '需要 email 和 password' });
       if (String(password).length < 6) return res.status(400).json({ error: '密码至少 6 位' });
-      const userId = 'user-' + Date.now();
+      const userId = `user-${Date.now()}`;
       db.createUser(userId, display_name || email.split('@')[0], email);
       // 修复：注册时写入 bcrypt 密码哈希，与主引擎 /api/auth/register 一致
       try {
-        const hash = bcrypt.hashSync(String(password), 12);
+        const hash = await bcrypt.hash(String(password), 12); // 2026-12-05: async hash
         (getDB() as any).run('UPDATE users SET password_hash = ? WHERE id = ?', [hash, userId]);
       } catch (e) { console.error('[Mobile] 写入密码哈希失败:', (e as Error).message); }
-      const token = auth.signAccessToken({ sub: userId, numeric_id: 0, sid: 'mobile-' + Date.now() });
+      const token = auth.signAccessToken({ sub: userId, numeric_id: 0, sid: `mobile-${Date.now()}` });
       res.json({ ok: true, userId, token });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -295,7 +295,7 @@ async function main() {
         try { pwOk = await bcrypt.compare(String(password), pwHash); } catch { pwOk = false; }
       }
       if (!user || !pwOk) return res.status(401).json({ error: '邮箱或密码不正确' });
-      const token = auth.signAccessToken({ sub: user.id, numeric_id: (user as any).numeric_id || 0, sid: 'mobile-' + Date.now() });
+      const token = auth.signAccessToken({ sub: user.id, numeric_id: (user as any).numeric_id || 0, sid: `mobile-${Date.now()}` });
       res.json({ ok: true, userId: user.id, token });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -315,10 +315,10 @@ async function main() {
 
   app.post('/api/chats', requireAuth, (req: any, res) => {
     const { type, name } = req.body || {};
-    const chatId = 'chat-' + Date.now();
+    const chatId = `chat-${Date.now()}`;
     db.createChat(chatId, type || 'private', undefined, name);
     const userId = req.user?.id || 'user-mobile-admin';
-    db.addParticipant('p-' + chatId + '-user', chatId, userId, undefined, 'owner');
+    db.addParticipant(`p-${chatId}-user`, chatId, userId, undefined, 'owner');
     res.json({ ok: true, chatId });
   });
 
@@ -471,13 +471,13 @@ async function main() {
     console.log(`[Mobile] 收到 ${signal}，正在关闭...`);
     cronScheduler.stop();
     sessionManager.close();
-    try { saveToDisk(); } catch {}
-    try { closeDB(); } catch {}
+    void saveToDisk();
+    void closeDB().catch(() => {});
     server.close();
     process.exit(0);
   };
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
-  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => { void shutdown('SIGTERM').catch((e: any) => { console.error('[Mobile] 关闭异常:', e?.message || e); process.exit(1); }); });
+  process.on('SIGINT', () => { void shutdown('SIGINT').catch((e: any) => { console.error('[Mobile] 关闭异常:', e?.message || e); process.exit(1); }); });
 }
 
 // 移动端用户自动设置
@@ -496,10 +496,10 @@ function ensureMobileUserSetup(clientId: string, db: any, manager: any, toolRegi
     }
     // 创建默认 Agent + 聊天
     const agent = manager.register(clientId, 'AI助手', '你是一个友好实用的AI助手。', 'semi');
-    const chatId = 'chat-' + clientId;
+    const chatId = `chat-${clientId}`;
     db.createChat(chatId, 'private');
-    db.addParticipant('p-' + clientId + '-user', chatId, clientId, undefined, 'owner');
-    db.addParticipant('p-' + clientId + '-agent', chatId, undefined, agent.id, 'agent');
+    db.addParticipant(`p-${clientId}-user`, chatId, clientId, undefined, 'owner');
+    db.addParticipant(`p-${clientId}-agent`, chatId, undefined, agent.id, 'agent');
     if (toolRegistry) toolRegistry.bindSkills(agent.id, ['general-assistant']);
     console.log('[Mobile] 用户就绪:', clientId);
   } catch (err: any) {

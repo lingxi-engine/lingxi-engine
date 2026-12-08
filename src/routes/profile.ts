@@ -8,11 +8,11 @@
  *    之后个人中心、编辑资料、头像都能正常工作（不再 404「用户不存在」）
  * 4. 返回字段同时给下划线 + 驼峰两份，兼容新旧前端
  */
-import { Router } from 'express';
-import { existsSync, mkdirSync, writeFileSync, renameSync } from 'fs';
+import { existsSync, mkdirSync } from 'fs';
 import { join, extname } from 'path';
-import { v4 as uuidv4 } from 'uuid';
+import { Router } from 'express';
 import multer from 'multer';
+import 'uuid';
 import type { ServerContext } from '../server/context.js';
 
 // 云平台地址（与前端 PLATFORM_URL、auth/platform-bind.ts 保持一致，可用环境变量覆盖）
@@ -39,15 +39,15 @@ export async function ensurePlatformUser(
   if (!token) return null;
 
   try {
-    const res = await fetch(PLATFORM_URL + '/api/user/me', {
-      headers: { Authorization: 'Bearer ' + token },
+    const res = await fetch(`${PLATFORM_URL}/api/user/me`, {
+      headers: { Authorization: `Bearer ${token}` },
     });
     const d = await res.json();
     const u = d?.user || d;
     if (!u || !u.id) return null;
 
     const nid = Number(u.numericId ?? u.numeric_id ?? userId.replace('ouid-', ''));
-    const dn = String(u.displayName ?? u.display_name ?? '用户' + nid);
+    const dn = String(u.displayName ?? u.display_name ?? `用户${nid}`);
     const em = String(u.email || '');
     const av = String(u.avatarUrl ?? u.avatar_url ?? '');
 
@@ -105,7 +105,7 @@ export function createProfileRoutes(ctx: ServerContext): Router {
     destination: (_req, _file, cb) => cb(null, avatarDir),
     filename: (_req, file, cb) => {
       const ext = extname(file.originalname || '.png') || '.png';
-      cb(null, 'avatar-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6) + ext);
+      cb(null, `avatar-${Date.now()}-${Math.random().toString(36).slice(2, 6)}${ext}`);
     },
   });
   const avatarUpload = multer({
@@ -249,7 +249,7 @@ export function createProfileRoutes(ctx: ServerContext): Router {
         if (err.code === 'LIMIT_FILE_SIZE') {
           return res.status(400).json({ error: '文件大小不能超过5MB' });
         }
-        return res.status(400).json({ error: '上传失败: ' + err.message });
+        return res.status(400).json({ error: `上传失败: ${err.message}` });
       }
       next();
     });

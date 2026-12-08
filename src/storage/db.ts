@@ -3,10 +3,9 @@
  * 替代 sql.js 的全量导出落盘，支持索引、事务、WAL 模式
  * 保持与旧 db.ts 相同的导出 API，兼容现有代码
  */
-import Database from 'better-sqlite3';
-import bcrypt from 'bcryptjs';
 import * as fs from 'fs';
 import * as path from 'path';
+import Database from 'better-sqlite3';
 import type { ChatParticipant, Agent } from '../types/index.js';
 
 // better-sqlite3 v11 把 get()/all() 默认推断成 unknown，本文件是 sql.js 时代的机械移植，
@@ -84,7 +83,7 @@ export async function initDB(dbPath: string) {
   try {
     const _schemaStatus = runMigrations({ autoAddMissingColumns: true, failFast: false });
     if (_schemaStatus.drift.length) console.warn('[schema] 迁移后仍有漂移:', JSON.stringify(_schemaStatus.drift));
-    else console.log('[schema] ✅ 迁移账本一致 · 漂移 0 处 · checksum=' + _schemaStatus.checksum);
+    else console.log(`[schema] ✅ 迁移账本一致 · 漂移 0 处 · checksum=${_schemaStatus.checksum}`);
   } catch (e: any) { console.error('[schema] runMigrations 失败:', e.message); }
 
   // 重建去重索引
@@ -119,7 +118,7 @@ export function sanitizeMemoryInput(text: string): string {
 export function trimMemoryText(text: string, maxLen: number = 2000): string {
   if (text.length <= maxLen) return text;
   const headLen = Math.floor(maxLen * 0.25);
-  return text.slice(0, headLen) + '\n…\n' + text.slice(-(maxLen - headLen));
+  return `${text.slice(0, headLen)}\n…\n${text.slice(-(maxLen - headLen))}`;
 }
 
 // ===== 作废机制（保持兼容）=====
@@ -173,7 +172,7 @@ export function isRevocationText(text: string): boolean {
 }
 
 function revokedId(): string {
-  return 'rev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  return `rev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export function revokeMemoryPattern(
@@ -185,7 +184,7 @@ export function revokeMemoryPattern(
 ): void {
   if (!pattern || !_db) return;
   try {
-    _db.prepare(
+    cachedPrepare(
       `INSERT INTO revoked_memory (id, chat_id, agent_id, pattern, reason, revoked_at, superseded_by)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     ).run(revokedId(), chatId, agentId, pattern, reason, Date.now(), supersededBy || null);
@@ -199,8 +198,8 @@ export function listRevokedPatterns(chatId: string | null, agentId: string): str
   if (!_db) return [];
   try {
     const stmt = chatId
-      ? _db.prepare(`SELECT pattern FROM revoked_memory WHERE agent_id = ? AND (chat_id = ? OR chat_id IS NULL)`)
-      : _db.prepare(`SELECT pattern FROM revoked_memory WHERE agent_id = ? AND chat_id IS NULL`);
+      ? cachedPrepare(`SELECT pattern FROM revoked_memory WHERE agent_id = ? AND (chat_id = ? OR chat_id IS NULL)`)
+      : cachedPrepare(`SELECT pattern FROM revoked_memory WHERE agent_id = ? AND chat_id IS NULL`);
     const rows = stmt.all(chatId ? [agentId, chatId] : [agentId]) as { pattern: string }[];
     return rows.map(r => r.pattern);
   } catch { return []; }
@@ -229,7 +228,49 @@ export function applyRevocations(text: string, patterns: string[]): string {
  * 这里返回 Proxy：原生方法（all/get/run/iterate/pluck/columns/...）直接透传给 stmt，
  * 另外补上 bind/step/getAsObject/free，语义与 sql.js 一致（bind 返回自身，链式调用不会丢状态）。
  */
-function makeStatementCompat(stmt: any) {
+// ── prepared statement 缓存（2026-12-08 评审 P2-14）────────────────────────────
+// better-sqlite3 每次 prepare() 都要重新解析 + 编译 SQL（sqlite3_prepare_v2），
+// 而消息列表、记忆检索、鉴权这些高频查询此前每次调用都新建 Statement，
+// CPU 与 GC 都在白烧。这里按「数据库实例 → SQL 文本」缓存编译结果：
+//   1) WeakMap 挂在 _db 实例上：库关闭/重开（测试里每个用例换库）自动失效，绝不串库；
+//   2) 只缓存底层 Statement；外层 sql.js 兼容壳（bind/step/rows 游标状态）仍每次新建，
+//      两个调用方各拿各的游标，不会互相污染；
+//   3) iterate() 不走缓存 —— 迭代器存活期间该语句是 busy 状态，复用会抛
+//      "This statement is busy executing a query"（实测 better-sqlite3 v12.11.1），
+//      所以迭代一律现编译一份独立语句；
+//      ⚠️ 永远不要对 cachedPrepare() 返回的语句调用 .iterate()，要迭代请走
+//      db.prepare(sql).iterate() / db.raw.prepare(sql).iterate()（它们用独立语句）。
+//      另：任何迭代器存活期间，整条连接上的写操作（run/exec/pragma/transaction/close）
+//      都会被拒（"This database connection is busy executing a query"）—— 这是
+//      better-sqlite3 的固有约束，与缓存无关，读操作（all/get/prepare）不受影响。
+//   4) 超过 STMT_CACHE_MAX 条整体清空，防止动态拼 SQL（IN (?,?,?) 变长）把内存吃满。
+// 安全性：better-sqlite3 内部用 sqlite3_prepare_v2，schema 变更后自动重编译，不会读到旧结构；
+// 全库没有 .pluck()/.raw(true)/.safeIntegers()/.expand() 这类会改写语句状态的调用（已 grep 确认）。
+const STMT_CACHE_MAX = 500;
+const _stmtCache = new WeakMap<object, Map<string, any>>();
+
+function cachedPrepare(sql: string): any {
+  const d: any = _db;
+  if (!d) throw new Error('[DB] not initialized');
+  let map = _stmtCache.get(d);
+  if (!map) { map = new Map<string, any>(); _stmtCache.set(d, map); }
+  let st = map.get(sql);
+  if (st === undefined) {
+    st = d.prepare(sql);
+    if (map.size >= STMT_CACHE_MAX) map.clear();
+    map.set(sql, st);
+  }
+  return st;
+}
+
+/** 缓存可观测性：size=当前缓存的语句数，max=上限。仅用于调试/测试。 */
+export function getStmtCacheStats(): { size: number; max: number } {
+  const d: any = _db;
+  const map = d ? _stmtCache.get(d) : undefined;
+  return { size: map ? map.size : 0, max: STMT_CACHE_MAX };
+}
+
+function makeStatementCompat(stmt: any, sql?: string) {
   if (!stmt) return stmt;
   let rows: any[] | null = null;
   let idx = 0;
@@ -251,7 +292,9 @@ function makeStatementCompat(stmt: any) {
     },
     free() { rows = null; idx = 0; },
   };
-  return new Proxy(compat, {
+  // 2026-12-08：迭代器存活期间底层语句 busy，不能复用缓存里的编译结果 → 现编译一份独立语句。
+  if (sql) compat.iterate = (...params: any[]) => (_db as any).prepare(sql).iterate(...params);
+  const proxy: any = new Proxy(compat, {
     get(target, prop: string) {
       if (prop in target) return target[prop];
       const v = stmt[prop];
@@ -259,6 +302,14 @@ function makeStatementCompat(stmt: any) {
     },
     has(_t, prop: string) { return prop in compat || prop in stmt; },
   });
+  // 2026-12-08 FIX: bind() must return the proxy, not the inner target.
+  // Otherwise chained calls like stmt.bind(p).all() lose native methods -> TypeError.
+  const rawBind = compat.bind;
+  compat.bind = (...params: any[]) => {
+    rawBind(...params);
+    return proxy;
+  };
+  return proxy;
 }
 
 function makeRawCompat() {
@@ -277,7 +328,7 @@ function makeRawCompat() {
     /** sql.js 风格：run(sql, params) —— better-sqlite3 下转成 prepare().run(...params) */
     run: (sql: string, params?: any[]) => {
       if (!_db) return { changes: 0, lastInsertRowid: 0 };
-      const stmt = _db.prepare(sql);
+      const stmt = cachedPrepare(sql);
       const r = params && params.length ? stmt.run(...params) : stmt.run();
       markDirty();
       return r;
@@ -285,7 +336,7 @@ function makeRawCompat() {
     /** sql.js 风格：exec(sql) 返回 [{columns, values}] */
     exec: (sql: string) => {
       if (!_db) return [];
-      const rows: any[] = _db.prepare(sql).all();
+      const rows: any[] = cachedPrepare(sql).all();
       if (rows.length === 0) return [];
       const columns = Object.keys(rows[0]);
       return [{ columns, values: rows.map(r => columns.map(c => r[c])) }];
@@ -293,13 +344,13 @@ function makeRawCompat() {
     /** sql.js 风格：all(sql, params) */
     all: (sql: string, params?: any[]) => {
       if (!_db) return [];
-      const stmt = _db.prepare(sql);
+      const stmt = cachedPrepare(sql);
       return params && params.length ? stmt.all(...params) : stmt.all();
     },
     /** sql.js 风格：get(sql, params) */
     get: (sql: string, params?: any[]) => {
       if (!_db) return undefined;
-      const stmt = _db.prepare(sql);
+      const stmt = cachedPrepare(sql);
       return params && params.length ? stmt.get(...params) : stmt.get();
     },
     /**
@@ -308,7 +359,7 @@ function makeRawCompat() {
      */
     prepare: (sql: string) => {
       if (!_db) return undefined;
-      return makeStatementCompat(_db.prepare(sql));
+      return makeStatementCompat(cachedPrepare(sql), sql);
     },
     /** 兼容 sql.js 的 run(sql, params) 变体：也接受数组参数 */
     pragma: passthrough('pragma'),
@@ -335,104 +386,59 @@ export const db = {
         return [];
       }
       if (params && params.length) {
-        const stmt = _db.prepare(sql);
+        const stmt = cachedPrepare(sql);
         const rows: any[] = stmt.all(...params);
         if (rows.length === 0) return [];
         const columns = Object.keys(rows[0]);
         const values = rows.map(row => columns.map(col => row[col]));
         return [{ columns, values }];
       }
-      const rows: any[] = _db.prepare(sql).all();
+      const rows: any[] = cachedPrepare(sql).all();
       if (rows.length === 0) return [];
       const columns = Object.keys(rows[0]);
       const values = rows.map(row => columns.map(col => row[col]));
       return [{ columns, values }];
     } catch (e: any) {
       console.error('[DB] exec error:', e.message, 'SQL:', sql);
-      return [];
+      // 2026-12-03 P0-3: SQL 失败必须抛给上层（由路由统一返回 500），不得吞成空结果伪装成功
+      throw e;
     }
   },
   run: (sql: string, params?: any[]): { changes: number; lastInsertRowid: number } => {
     if (!_db) return { changes: 0, lastInsertRowid: 0 };
     try {
-      const stmt = _db.prepare(sql);
+      const stmt = cachedPrepare(sql);
       const result = params && params.length ? stmt.run(...params) : stmt.run();
       markDirty();
       return result;
     } catch (e: any) {
       console.error('[DB] run error:', e.message, 'SQL:', sql);
-      return { changes: 0, lastInsertRowid: 0 };
+      // 2026-12-03 P0-3: 同上，失败不得返回 {changes:0} 伪装成功
+      throw e;
     }
   },
+  // 2026-12-08 FIX：db.prepare 统一走 makeStatementCompat。
+  // 此前这里是另一套手写壳，和 db.raw.prepare 的实现不一致，两个坑：
+  //   1) bind() 返回新对象 {step,getAsObject,free} 而非自身 —— 链式 `stmt.bind(p).all()`
+  //      会丢原生方法直接 TypeError（sql.js 语义是 bind 返回自身）；
+  //   2) `{...stmt}` 展开拿不到 better-sqlite3 原型上的方法（pluck/raw/safeIntegers/columns 等），
+  //      只手写了 all/get/run/iterate 四个，其余原生方法全部丢失。
+  // 现在与 db.raw.prepare 共用同一套 Proxy 壳（原生方法透传 + bind/step/getAsObject/free），行为一致。
   prepare: (sql: string) => {
-    if (!_db) return {
-      run: () => ({}),
-      all: () => [] as any[],
-      get: () => undefined,
-      iterate: () => [] as any[],
-      bind: () => ({ step: () => false, getAsObject: () => ({}), free: () => {} }),
-      step: () => false,
-      getAsObject: () => ({}),
-      free: () => {}
-    };
-    const stmt = _db.prepare(sql);
-    let rows: any[] = [];
-    let rowIndex = 0;
-    let bound = false;
-
-    const compat: any = {
-      ...stmt,
-      all: (...params: any[]) => stmt.all(...params),
-      get: (...params: any[]) => stmt.get(...params),
-      iterate: (...params: any[]) => stmt.iterate(...params),
-      run: (...params: any[]) => stmt.run(...params),
-      bind: (...params: any[]) => {
-        bound = true;
-        rows = stmt.all(...params);
-        rowIndex = 0;
-        return {
-          step: () => {
-            if (rowIndex < rows.length) {
-              rowIndex++;
-              return true;
-            }
-            return false;
-          },
-          getAsObject: () => {
-            if (rowIndex > 0 && rowIndex <= rows.length) {
-              return rows[rowIndex - 1];
-            }
-            return {};
-          },
-          free: () => { rows = []; rowIndex = 0; bound = false; }
-        };
-      },
-      step: () => {
-        if (!bound) {
-          rows = stmt.all();
-          rowIndex = 0;
-          bound = true;
-        }
-        if (rowIndex < rows.length) {
-          rowIndex++;
-          return true;
-        }
-        return false;
-      },
-      getAsObject: () => {
-        if (!bound) {
-          rows = stmt.all();
-          rowIndex = 0;
-          bound = true;
-        }
-        if (rowIndex > 0 && rowIndex <= rows.length) {
-          return rows[rowIndex - 1];
-        }
-        return {};
-      },
-      free: () => { rows = []; rowIndex = 0; bound = false; }
-    };
-    return compat;
+    if (!_db) {
+      const noop: any = {
+        run: () => ({}),
+        all: () => [] as any[],
+        get: () => undefined,
+        iterate: () => [] as any[],
+        step: () => false,
+        getAsObject: () => ({}),
+        free: () => {},
+      };
+      noop.bind = () => noop; // 契约：bind 返回自身
+      return noop;
+    }
+    return makeStatementCompat(cachedPrepare(sql), sql);
   },
   markDirty: () => { _dirty = true; },
   transaction: (fn: () => void) => {
@@ -508,7 +514,7 @@ export class DB {
   // Messages
   addMessage(msg: any) { return addMessage(msg); }
   listMessages(chatId: string, limit?: number) { return listMessages(chatId, limit); }
-  searchMessages(q: string, opts?: { chatId?: string; limit?: number }) { return searchMessages(q, opts); }
+  searchMessages(q: string, opts?: { chatId?: string; chatIds?: string[]; limit?: number }) { return searchMessages(q, opts); }
   getRecentMessages(agentId: string, limit?: number) { return getRecentMessages(agentId, limit); }
   messageExists(msgId: string) { return messageExists(msgId); }
   
@@ -542,8 +548,17 @@ export class DB {
 export async function closeDB() {
   if (_saveTimer) { clearInterval(_saveTimer); _saveTimer = null; }
   if (_db) {
-    try { _db.pragma('wal_checkpoint(TRUNCATE)'); } catch {}
-    _db.close();
+    const d: any = _db;
+    try { d.pragma('wal_checkpoint(TRUNCATE)'); } catch {}
+    // 2026-12-08：若有迭代器没读完，better-sqlite3 的 close() 会抛
+    // "This database connection is busy executing a query"。关库是收尾路径，
+    // 不能因为一个漏掉的迭代器就把异常抛给调用方（调用方会以为库还开着，
+    // 后续查询打到半关的句柄上更难查）。这里吞掉并留日志，照常把 _db 置空。
+    try {
+      d.close();
+    } catch (e: any) {
+      console.warn('[DB] close 失败（可能有未结束的迭代器），已强制标记为关闭:', e.message);
+    }
     _db = null;
   }
 }
@@ -560,14 +575,14 @@ function _dbInit(db: Database.Database) {
       agent_id TEXT,
       created_at INTEGER NOT NULL,
       email_verified INTEGER NOT NULL DEFAULT 0,
-      password_hash TEXT NOT NULL DEFAULT "",
-      status TEXT NOT NULL DEFAULT "offline",
+      password_hash TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'offline',
       legacy_user_id TEXT,
       invite_code TEXT,
       updated_at INTEGER NOT NULL DEFAULT 0,
       last_active_at INTEGER,
-      avatar_url TEXT DEFAULT "",
-      bio TEXT DEFAULT ""
+      avatar_url TEXT DEFAULT '',
+      bio TEXT DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS agents (
@@ -928,7 +943,7 @@ function _dbInit(db: Database.Database) {
     if (!row || row.seq < 9999) {
       db.prepare(`INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES ('users', 9999)`).run();
     }
-  } catch (_e) { /* ignore */ }
+  } catch { /* ignore */ }
 }
 
 // 迁移系统（简化版，保持兼容）
@@ -1015,7 +1030,7 @@ let _nextNumericId = 10000;
 function getNextNumericId(): number {
   if (!_db) return _nextNumericId++;
   try {
-    const row = _db.prepare(`SELECT MAX(numeric_id) as max FROM users`).get() as { max: number } | undefined;
+    const row = cachedPrepare(`SELECT MAX(numeric_id) as max FROM users`).get() as { max: number } | undefined;
     return (row?.max ?? 9999) + 1;
   } catch {
     return _nextNumericId++;
@@ -1037,7 +1052,7 @@ export function createUser(id: string, displayName: string, email?: string, user
   if (!_db) throw new Error('DB not initialized');
   const now = Date.now();
   const numericId = getNextNumericId();
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO users (id, numeric_id, display_name, email, username, created_at) VALUES (?, ?, ?, ?, ?, ?)`
   ).run(id, numericId, displayName, email ?? null, username ?? null, now);
   return { id, numericId, displayName, email, username, createdAt: now };
@@ -1050,13 +1065,13 @@ export function createFullUser(params: {
 }): any {
   if (!_db) throw new Error('DB not initialized');
   const now = Date.now();
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO users (id, numeric_id, email, email_verified, password_hash, display_name, status, legacy_user_id, invite_code, created_at, updated_at)
      VALUES (?, ?, ?, 0, ?, ?, 'offline', ?, ?, ?, ?)`
   ).run(params.id, params.numericId, params.email, params.passwordHash, params.displayName, params.legacyUserId || null, params.inviteCode || null, now, now);
   // 消费邀请码
   if (params.inviteCode) {
-    _db.prepare(`UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ?`).run(params.inviteCode);
+    cachedPrepare(`UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ?`).run(params.inviteCode);
     markDirty();
   }
   return getUser(params.id);
@@ -1065,12 +1080,12 @@ export function createFullUser(params: {
 export function getUser(id: string) {
   if (!_db) return undefined;
   // 双格式兼容
-  let stmt = _db.prepare(`SELECT * FROM users WHERE id = ?`);
+  let stmt = cachedPrepare(`SELECT * FROM users WHERE id = ?`);
   let row = stmt.get(id);
   if (row) return row;
   const nid = Number(id);
   if (!Number.isNaN(nid) && String(nid) === String(id).trim()) {
-    stmt = _db.prepare(`SELECT * FROM users WHERE numeric_id = ?`);
+    stmt = cachedPrepare(`SELECT * FROM users WHERE numeric_id = ?`);
     row = stmt.get(nid);
     if (row) return row;
   }
@@ -1079,45 +1094,46 @@ export function getUser(id: string) {
 
 export function getUserByEmail(email: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM users WHERE email = ?`).get(email);
+  return cachedPrepare(`SELECT * FROM users WHERE email = ?`).get(email);
 }
 
 export function getUserByDisplayName(displayName: string) {
   if (!_db) return undefined;
-  markDirty();
-  return _db.prepare(`SELECT * FROM users WHERE display_name = ?`).get(displayName);
+  // 2026-12-03: pure SELECT should not markDirty, avoids needless WAL checkpoint
+  return cachedPrepare(`SELECT * FROM users WHERE display_name = ?`).get(displayName);
 }
 
 export function listUsers() {
   if (!_db) return [];
-  return _db.prepare(`SELECT * FROM users`).all();
+  return cachedPrepare(`SELECT * FROM users`).all();
 }
 
 export function searchUsers(keyword: string, limit: number = 50) {
   if (!_db) return [];
   const kw = String(keyword || '').trim().slice(0, 64);
   if (!kw) return [];
-  const like = '%' + kw + '%';
+  // 2026-12-03: align with searchMessages, escape LIKE wildcards
+  const like = `%${kw.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
   const lim = Math.max(1, Math.min(200, Number(limit) || 50));
   // 排序：数字 ID 精确命中 > 昵称完全相同 > 昵称前缀 > 昵称包含，保证「搜 ID 第一行就是本人」
-  return _db.prepare(
+  return cachedPrepare(
     `SELECT id, numeric_id, display_name,
             CASE WHEN CAST(numeric_id AS TEXT) = ? THEN 0
                  WHEN display_name = ? THEN 1
-                 WHEN display_name LIKE ? THEN 2
+                 WHEN display_name LIKE ? ESCAPE '\\' THEN 2
                  ELSE 3 END AS _rank
        FROM users
-      WHERE display_name LIKE ? OR CAST(numeric_id AS TEXT) LIKE ?
+      WHERE display_name LIKE ? ESCAPE '\\' OR CAST(numeric_id AS TEXT) LIKE ? ESCAPE '\\'
       ORDER BY _rank ASC, numeric_id ASC
       LIMIT ?`
-  ).all(kw, kw, kw + '%', like, like, lim);
+  ).all(kw, kw, `${kw}%`, like, like, lim);
 }
 
 // ===== Agents =====
 export function createAgent(id: string, userId: string, displayName: string, personality: string, autonomy: string, model?: string) {
   if (!_db) throw new Error('DB not initialized');
   const now = Date.now();
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO agents (id, user_id, display_name, model, personality, autonomy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(id, userId, displayName, model || '', personality, autonomy, now);
   return getAgent(id);
@@ -1125,17 +1141,17 @@ export function createAgent(id: string, userId: string, displayName: string, per
 
 export function getAgent(id: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM agents WHERE id = ?`).get(id);
+  return cachedPrepare(`SELECT * FROM agents WHERE id = ?`).get(id);
 }
 
 export function getAgentByUserId(userId: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM agents WHERE user_id = ?`).get(userId);
+  return cachedPrepare(`SELECT * FROM agents WHERE user_id = ?`).get(userId);
 }
 
 export function listAgents(): Agent[] {
   if (!_db) return [];
-  return _db.prepare(`SELECT * FROM agents`).all() as Agent[];
+  return cachedPrepare(`SELECT * FROM agents`).all() as Agent[];
 }
 
 export function updateAgent(agentId: string, updates: Record<string, any>) {
@@ -1152,12 +1168,12 @@ export function updateAgent(agentId: string, updates: Record<string, any>) {
   if (!sets.length) return;
   vals.push(agentId);
   markDirty();
-  _db.prepare(`UPDATE agents SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  cachedPrepare(`UPDATE agents SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
 }
 
 export function updateAgentMemory(agentId: string, summary: string, facts: Record<string, string>) {
   if (!_db) return;
-  _db.prepare(`UPDATE agents SET memory_summary = ?, memory_facts = ? WHERE id = ?`).run(summary, JSON.stringify(facts), agentId);
+  cachedPrepare(`UPDATE agents SET memory_summary = ?, memory_facts = ? WHERE id = ?`).run(summary, JSON.stringify(facts), agentId);
   markDirty();
 }
 
@@ -1166,7 +1182,7 @@ export function upsertChatMemory(chatId: string, agentId: string, summary: strin
   if (!_db) return;
   const id = `${chatId}:${agentId}`;
   const now = Date.now();
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO chat_memories (id, chat_id, agent_id, memory_summary, memory_facts, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET memory_summary = ?, memory_facts = ?, updated_at = ?`
@@ -1176,17 +1192,17 @@ export function upsertChatMemory(chatId: string, agentId: string, summary: strin
 
 export function getChatMemory(chatId: string, agentId: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM chat_memories WHERE chat_id = ? AND agent_id = ?`).get(chatId, agentId);
+  return cachedPrepare(`SELECT * FROM chat_memories WHERE chat_id = ? AND agent_id = ?`).get(chatId, agentId);
 }
 
 export function getChatMemories(chatId: string) {
   if (!_db) return [];
-  return _db.prepare(`SELECT * FROM chat_memories WHERE chat_id = ?`).all(chatId);
+  return cachedPrepare(`SELECT * FROM chat_memories WHERE chat_id = ?`).all(chatId);
 }
 
 export function listChatMemoryPairs(): Array<{ chat_id: string; agent_id: string }> {
   if (!_db) return [];
-  return _db.prepare(
+  return cachedPrepare(
     `SELECT DISTINCT chat_id, agent_id FROM chat_memories WHERE memory_summary IS NOT NULL AND length(memory_summary) >= 100`
   ).all() as any[];
 }
@@ -1211,13 +1227,13 @@ export function appendMemorySummary(agentId: string, newContent: string) {
 
   const known = listRevokedPatterns(null, agentId);
   const allPatterns = Array.from(new Set([...known, ...revokedPatterns]));
-  let base = allPatterns.length > 0 ? applyRevocations(existing, allPatterns) : existing;
+  const base = allPatterns.length > 0 ? applyRevocations(existing, allPatterns) : existing;
 
   if (base.includes(safeContent)) return;
 
-  const updated = base ? base + '\n' + safeContent : safeContent;
+  const updated = base ? `${base}\n${safeContent}` : safeContent;
   const trimmed = trimMemoryText(updated, 2000);
-  _db.prepare(`UPDATE agents SET memory_summary = ? WHERE id = ?`).run(trimmed, agentId);
+  cachedPrepare(`UPDATE agents SET memory_summary = ? WHERE id = ?`).run(trimmed, agentId);
   markDirty();
 }
 
@@ -1225,7 +1241,7 @@ export function appendMemorySummary(agentId: string, newContent: string) {
 export function createChat(id: string, type: "private" | "group" = "private", sharedWorkspace?: string, name?: string, ownerId?: string) {
   if (!_db) throw new Error('DB not initialized');
   const now = Date.now();
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO chats (id, type, shared_workspace, name, created_at, owner_id, settings) VALUES (?, ?, ?, ?, ?, ?, '{}')`
   ).run(id, type, sharedWorkspace ?? null, name ?? null, now, ownerId ?? null);
   return { id, type, sharedWorkspace, name, createdAt: now, ownerId };
@@ -1242,7 +1258,7 @@ export function addParticipant(id: string, chatId: string, userId?: string, agen
   };
   const uid = clean(userId), aid = clean(agentId);
   if (!uid && !aid) return;
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO participants (id, chat_id, user_id, agent_id, role, joined_at) VALUES (?, ?, ?, ?, ?, ?)`
   ).run(id, chatId, uid, aid, role, Date.now());
   markDirty();
@@ -1250,28 +1266,28 @@ export function addParticipant(id: string, chatId: string, userId?: string, agen
 
 export function getChatParticipants(chatId: string): ChatParticipant[] {
   if (!_db) return [];
-  return _db.prepare(`SELECT * FROM participants WHERE chat_id = ?`).all(chatId) as ChatParticipant[];
+  return cachedPrepare(`SELECT * FROM participants WHERE chat_id = ?`).all(chatId) as ChatParticipant[];
 }
 
 export function listChats() {
   if (!_db) return [];
-  return _db.prepare(`SELECT * FROM chats ORDER BY created_at DESC`).all();
+  return cachedPrepare(`SELECT * FROM chats ORDER BY created_at DESC`).all();
 }
 
 export function getChatById(id: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM chats WHERE id = ?`).get(id);
+  return cachedPrepare(`SELECT * FROM chats WHERE id = ?`).get(id);
 }
 
 export function updateChatWorkspace(id: string, sharedWorkspace: string | null) {
   if (!_db) return;
-  _db.prepare(`UPDATE chats SET shared_workspace = ? WHERE id = ?`).run(sharedWorkspace, id);
+  cachedPrepare(`UPDATE chats SET shared_workspace = ? WHERE id = ?`).run(sharedWorkspace, id);
   markDirty();
 }
 
 export function updateChatName(id: string, name: string | null) {
   if (!_db) return;
-  _db.prepare(`UPDATE chats SET name = ? WHERE id = ?`).run(name, id);
+  cachedPrepare(`UPDATE chats SET name = ? WHERE id = ?`).run(name, id);
   markDirty();
 }
 
@@ -1281,14 +1297,14 @@ export type ChatModeType = typeof CHAT_MODES[number];
 export function getChatMode(chatId: string): ChatModeType {
   if (!_db) return 'free';
   try {
-    const row = _db.prepare(`SELECT chat_mode FROM chats WHERE id = ?`).get(chatId) as { chat_mode: string } | undefined;
+    const row = cachedPrepare(`SELECT chat_mode FROM chats WHERE id = ?`).get(chatId) as { chat_mode: string } | undefined;
     const mode = row?.chat_mode;
     const validMode = CHAT_MODES.includes(mode as ChatModeType) ? mode as ChatModeType : 'free';
     
     // 启动时自动修正脏数据（非阻塞、仅修正不抛错）
     if (mode !== validMode) {
       try {
-        _db.prepare(`UPDATE chats SET chat_mode = ? WHERE id = ?`).run(validMode, chatId);
+        cachedPrepare(`UPDATE chats SET chat_mode = ? WHERE id = ?`).run(validMode, chatId);
         markDirty();
         console.log(`[ChatMode] 自动修正脏数据: chat=${chatId} mode="${mode}" -> "${validMode}"`);
       } catch (e) {
@@ -1302,7 +1318,7 @@ export function getChatMode(chatId: string): ChatModeType {
 export function setChatMode(chatId: string, mode: string): boolean {
   if (!_db || !CHAT_MODES.includes(mode as ChatModeType)) return false;
   try {
-    _db.prepare(`UPDATE chats SET chat_mode = ? WHERE id = ?`).run(mode, chatId);
+    cachedPrepare(`UPDATE chats SET chat_mode = ? WHERE id = ?`).run(mode, chatId);
     markDirty();
     return true;
   } catch { return false; }
@@ -1311,9 +1327,9 @@ export function setChatMode(chatId: string, mode: string): boolean {
 export function removeParticipant(chatId: string, userId: string, agentId?: string) {
   if (!_db) return;
   if (agentId) {
-    _db.prepare(`DELETE FROM participants WHERE chat_id = ? AND agent_id = ?`).run(chatId, agentId);
+    cachedPrepare(`DELETE FROM participants WHERE chat_id = ? AND agent_id = ?`).run(chatId, agentId);
   } else {
-    _db.prepare(`DELETE FROM participants WHERE chat_id = ? AND user_id = ?`).run(chatId, userId);
+    cachedPrepare(`DELETE FROM participants WHERE chat_id = ? AND user_id = ?`).run(chatId, userId);
   }
   markDirty();
 }
@@ -1333,48 +1349,60 @@ export interface DBMessage {
 
 export function addMessage(msg: DBMessage) {
   if (!_db) return;
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO messages (id, chat_id, sender_type, sender_id, content, type, reply_to, metadata, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     msg.id, msg.chatId, msg.senderType, msg.senderId,
     msg.content, msg.type, msg.replyTo ?? null,
     JSON.stringify(msg.metadata ?? {}), msg.timestamp
   );
-  _db.prepare(`UPDATE chats SET last_message_at = ? WHERE id = ?`).run(msg.timestamp, msg.chatId);
+  cachedPrepare(`UPDATE chats SET last_message_at = ? WHERE id = ?`).run(msg.timestamp, msg.chatId);
   markDirty();
 }
 
 export function listMessages(chatId: string, limit = 100): Array<{ id: string; chatId: string; sender_type: string; senderId: string; content: string; type: string; replyTo?: string; timestamp: number; metadata?: string }> {
   if (!_db) return [];
-  return _db.prepare(
+  return cachedPrepare(
     `SELECT * FROM messages WHERE chat_id = ? ORDER BY timestamp DESC LIMIT ?`
   ).all(chatId, limit).reverse() as Array<{ id: string; chatId: string; sender_type: string; senderId: string; content: string; type: string; replyTo?: string; timestamp: number; metadata?: string }>;
 }
 
 /** 按关键字搜索消息（LIKE 模糊匹配，可按会话过滤），按时间正序返回 */
-export function searchMessages(q: string, opts: { chatId?: string; limit?: number } = {}): any[] {
+export function searchMessages(q: string, opts: { chatId?: string; chatIds?: string[]; limit?: number } = {}): any[] {
   if (!_db) return [];
   const kw = String(q ?? '').trim();
   if (!kw) return [];
-  const limit = opts.limit && opts.limit > 0 ? opts.limit : 50;
+  // limit 夹紧：防 ?limit=999999 拖全库
+  const limit = Math.min(Math.max(opts.limit && opts.limit > 0 ? opts.limit : 50, 1), 500);
   // 转义 LIKE 通配符，避免用户输入 % / _ 把查询放大成全表匹配
-  const like = '%' + kw.replace(/[\\%_]/g, (m) => '\\' + m) + '%';
-  const rows = opts.chatId
-    ? _db.prepare(`SELECT * FROM messages WHERE chat_id = ? AND content LIKE ? ESCAPE '\\' ORDER BY timestamp ASC LIMIT ?`).all(opts.chatId, like, limit)
-    : _db.prepare(`SELECT * FROM messages WHERE content LIKE ? ESCAPE '\\' ORDER BY timestamp ASC LIMIT ?`).all(like, limit);
-  return rows as any[];
+  const like = `%${kw.replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+
+  // 2026-12-08 P0 越权修复：未指定 chatId 时必须由调用方给出 chatIds 白名单。
+  // 旧实现不传 chatId 就 `WHERE content LIKE ?` 全表扫描，配合路由层「不传 chatId 即跳过参与者校验」
+  // = 任意登录用户可全局搜索所有人的聊天记录（IDOR）。
+  if (opts.chatId) {
+    return cachedPrepare(`SELECT * FROM messages WHERE chat_id = ? AND content LIKE ? ESCAPE '\\' ORDER BY timestamp ASC LIMIT ?`).all(opts.chatId, like, limit) as any[];
+  }
+  if (opts.chatIds !== undefined) {
+    // 显式白名单：空数组 = 调用者不属于任何会话，直接返回空（fail-closed）
+    if (opts.chatIds.length === 0) return [];
+    const ph = opts.chatIds.map(() => '?').join(',');
+    return cachedPrepare(`SELECT * FROM messages WHERE chat_id IN (${ph}) AND content LIKE ? ESCAPE '\\' ORDER BY timestamp ASC LIMIT ?`).all(...opts.chatIds, like, limit) as any[];
+  }
+  // 两者都没给：仅供管理员 / 本地免登录的全局搜索调用（路由层负责鉴权）
+  return cachedPrepare(`SELECT * FROM messages WHERE content LIKE ? ESCAPE '\\' ORDER BY timestamp ASC LIMIT ?`).all(like, limit) as any[];
 }
 
 export function getRecentMessages(agentId: string, limit = 20): Array<{ content: string; timestamp: number }> {
   if (!_db) return [];
-  return _db.prepare(
+  return cachedPrepare(
     `SELECT content, timestamp FROM messages WHERE sender_id = ? OR (sender_type = 'agent' AND sender_id = ?) ORDER BY timestamp DESC LIMIT ?`
   ).all(agentId, agentId, limit).reverse();
 }
 
 export function messageExists(msgId: string): boolean {
   if (!_db) return false;
-  return !!_db.prepare(`SELECT 1 FROM messages WHERE id = ?`).get(msgId);
+  return !!cachedPrepare(`SELECT 1 FROM messages WHERE id = ?`).get(msgId);
 }
 
 // ===== Verification Codes =====
@@ -1382,7 +1410,7 @@ export function saveVerificationCode(email: string, code: string, username?: str
   if (!_db) return;
   const now = Date.now();
   const exp = expiresAtMs ?? now + 5 * 60 * 1000;
-  _db.prepare(
+  cachedPrepare(
     `INSERT OR REPLACE INTO verification_codes (email, code, username, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`
   ).run(email, code, username ?? null, exp, now);
   markDirty();
@@ -1390,12 +1418,12 @@ export function saveVerificationCode(email: string, code: string, username?: str
 
 export function getVerificationCode(email: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM verification_codes WHERE email = ?`).get(email);
+  return cachedPrepare(`SELECT * FROM verification_codes WHERE email = ?`).get(email);
 }
 
 export function deleteVerificationCode(email: string) {
   if (!_db) return;
-  _db.prepare(`DELETE FROM verification_codes WHERE email = ?`).run(email);
+  cachedPrepare(`DELETE FROM verification_codes WHERE email = ?`).run(email);
   markDirty();
 }
 
@@ -1446,11 +1474,11 @@ export function sendFriendRequest(fromUserId: string, toUserId: string, message:
   if (resolvedFromUserId === resolvedToUserId) return { error: '不能添加自己为好友' };
   
   const now = Date.now();
-  const id = 'friend-' + now + '-' + Math.random().toString(36).slice(2, 6);
+  const id = `friend-${now}-${Math.random().toString(36).slice(2, 6)}`;
   
-  let existingRow = _db.prepare(`SELECT id, status FROM friendships WHERE from_user_id = ? AND to_user_id = ?`).get(resolvedFromUserId, resolvedToUserId);
+  let existingRow = cachedPrepare(`SELECT id, status FROM friendships WHERE from_user_id = ? AND to_user_id = ?`).get(resolvedFromUserId, resolvedToUserId);
   if (!existingRow) {
-    existingRow = _db.prepare(`SELECT id, status FROM friendships WHERE from_user_id = ? AND to_user_id = ?`).get(resolvedToUserId, resolvedFromUserId);
+    existingRow = cachedPrepare(`SELECT id, status FROM friendships WHERE from_user_id = ? AND to_user_id = ?`).get(resolvedToUserId, resolvedFromUserId);
   }
   if (existingRow) {
     const status = (existingRow as any).status;
@@ -1459,14 +1487,14 @@ export function sendFriendRequest(fromUserId: string, toUserId: string, message:
     if (status === 'blocked') return { error: '无法添加该用户' };
     // F1 修复(2026-11-15)：rejected/withdrawn 旧行复用为新的 pending，
     // 避免直接 INSERT 撞 UNIQUE(from_user_id,to_user_id) 导致「被拒一次永远加不上」500。
-    _db.prepare(
+    cachedPrepare(
       `UPDATE friendships SET from_user_id = ?, to_user_id = ?, status = 'pending', message = ?, created_at = ?, updated_at = ?, role = 'member' WHERE id = ?`
     ).run(resolvedFromUserId, resolvedToUserId, message, now, now, (existingRow as any).id);
     markDirty();
     return { id: (existingRow as any).id, status: 'pending' };
   }
   
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO friendships (id, from_user_id, to_user_id, status, message, created_at, updated_at, role) VALUES (?, ?, ?, 'pending', ?, ?, ?, 'member')`
   ).run(id, resolvedFromUserId, resolvedToUserId, message, now, now);
   markDirty();
@@ -1475,32 +1503,32 @@ export function sendFriendRequest(fromUserId: string, toUserId: string, message:
 
 export function getFriendships(userId: string) {
   if (!_db) return [];
-  return _db.prepare(
+  return cachedPrepare(
     `SELECT * FROM friendships WHERE from_user_id = ? OR to_user_id = ?`
   ).all(userId, userId);
 }
 
 export function acceptFriendRequest(friendshipId: string) {
   if (!_db) return;
-  _db.prepare(`UPDATE friendships SET status = 'accepted', updated_at = ?, role = 'member' WHERE id = ?`).run(Date.now(), friendshipId);
+  cachedPrepare(`UPDATE friendships SET status = 'accepted', updated_at = ?, role = 'member' WHERE id = ?`).run(Date.now(), friendshipId);
   markDirty();
 }
 
 export function rejectFriendRequest(friendshipId: string) {
   if (!_db) return;
-  _db.prepare(`UPDATE friendships SET status = 'rejected', updated_at = ? WHERE id = ?`).run(Date.now(), friendshipId);
+  cachedPrepare(`UPDATE friendships SET status = 'rejected', updated_at = ? WHERE id = ?`).run(Date.now(), friendshipId);
   markDirty();
 }
 
 export function blockFriendship(friendshipId: string) {
   if (!_db) return;
-  _db.prepare(`UPDATE friendships SET status = 'blocked', updated_at = ? WHERE id = ?`).run(Date.now(), friendshipId);
+  cachedPrepare(`UPDATE friendships SET status = 'blocked', updated_at = ? WHERE id = ?`).run(Date.now(), friendshipId);
   markDirty();
 }
 
 export function removeFriendship(userId1: string, userId2: string) {
   if (!_db) return;
-  _db.prepare(`DELETE FROM friendships WHERE (from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)`).run(userId1, userId2, userId2, userId1);
+  cachedPrepare(`DELETE FROM friendships WHERE (from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)`).run(userId1, userId2, userId2, userId1);
   markDirty();
 }
 
@@ -1511,24 +1539,24 @@ export function deleteFriendshipByPair(userId1: string, userId2: string) {
 // F2 修复(2026-11-15)：撤回好友请求。仅 pending 可撤回；删除该行以便重新发送。
 export function withdrawFriendRequest(friendshipId: string): { ok: boolean; error?: string } {
   if (!_db) return { ok: false, error: 'DB not initialized' };
-  const row = _db.prepare(`SELECT id, status FROM friendships WHERE id = ?`).get(friendshipId) as any;
+  const row = cachedPrepare(`SELECT id, status FROM friendships WHERE id = ?`).get(friendshipId) as any;
   if (!row) return { ok: false, error: '好友请求不存在' };
   if (row.status !== 'pending') return { ok: false, error: '只能撤回待处理的好友请求' };
-  _db.prepare(`DELETE FROM friendships WHERE id = ?`).run(friendshipId);
+  cachedPrepare(`DELETE FROM friendships WHERE id = ?`).run(friendshipId);
   markDirty();
   return { ok: true };
 }
 
 export function getFriendshipById(friendshipId: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM friendships WHERE id = ?`).get(friendshipId);
+  return cachedPrepare(`SELECT * FROM friendships WHERE id = ?`).get(friendshipId);
 }
 
 export function getFriendshipByPair(userId1: string, userId2: string) {
   if (!_db) return undefined;
-  let row = _db.prepare(`SELECT * FROM friendships WHERE from_user_id = ? AND to_user_id = ?`).get(userId1, userId2);
+  let row = cachedPrepare(`SELECT * FROM friendships WHERE from_user_id = ? AND to_user_id = ?`).get(userId1, userId2);
   if (!row) {
-    row = _db.prepare(`SELECT * FROM friendships WHERE from_user_id = ? AND to_user_id = ?`).get(userId2, userId1);
+    row = cachedPrepare(`SELECT * FROM friendships WHERE from_user_id = ? AND to_user_id = ?`).get(userId2, userId1);
   }
   return row;
 }
@@ -1540,8 +1568,8 @@ export function getFriendRequests(userId: string) {
   let incoming: any[] = [];
   let outgoing: any[] = [];
   for (const v of variants) {
-    const inc = _db.prepare(`SELECT * FROM friendships WHERE to_user_id = ? AND status = 'pending'`).all(v);
-    const out = _db.prepare(`SELECT * FROM friendships WHERE from_user_id = ? AND status = 'pending'`).all(v);
+    const inc = cachedPrepare(`SELECT * FROM friendships WHERE to_user_id = ? AND status = 'pending'`).all(v);
+    const out = cachedPrepare(`SELECT * FROM friendships WHERE from_user_id = ? AND status = 'pending'`).all(v);
     incoming.push(...inc);
     outgoing.push(...out);
   }
@@ -1593,7 +1621,7 @@ export function listFriends(userId: string) {
   const variants = userIdVariants(userId);
   let allRows: any[] = [];
   for (const v of variants) {
-    const rows = _db.prepare(
+    const rows = cachedPrepare(
       `SELECT * FROM friendships WHERE (from_user_id = ? OR to_user_id = ?) AND status = 'accepted'`
     ).all(v, v);
     allRows.push(...rows);
@@ -1628,7 +1656,7 @@ export function listFriends(userId: string) {
 export function respondFriendRequest(friendshipId: string, action: 'accept' | 'reject'): { ok: boolean; status: string } {
   if (!_db) return { ok: false, status: 'error' };
   const status = action === 'accept' ? 'accepted' : 'rejected';
-  _db.prepare(`UPDATE friendships SET status = ?, updated_at = ? WHERE id = ?`).run(status, Date.now(), friendshipId);
+  cachedPrepare(`UPDATE friendships SET status = ?, updated_at = ? WHERE id = ?`).run(status, Date.now(), friendshipId);
   markDirty();
   return { ok: true, status };
 }
@@ -1645,14 +1673,14 @@ export function syncAgentToPrivateChats(userId: string): number {
   const agent = getAgentByUserId(userId);
   if (!agent) return 0;
   // 找到该用户参与的所有私聊
-  const parts = _db.prepare(`SELECT DISTINCT chat_id FROM participants WHERE user_id = ?`).all(userId) as { chat_id: string }[];
+  const parts = cachedPrepare(`SELECT DISTINCT chat_id FROM participants WHERE user_id = ?`).all(userId) as { chat_id: string }[];
   let synced = 0;
   for (const p of parts) {
-    const chat = _db.prepare(`SELECT type, (SELECT COUNT(*) FROM participants WHERE chat_id = ? AND agent_id = ?) AS hasAgent FROM chats WHERE id = ?`)
+    const chat = cachedPrepare(`SELECT type, (SELECT COUNT(*) FROM participants WHERE chat_id = ? AND agent_id = ?) AS hasAgent FROM chats WHERE id = ?`)
       .get(p.chat_id, agent.id, p.chat_id) as { type: string; hasAgent: number } | undefined;
     if (!chat || chat.type !== 'private') continue;
     if (chat.hasAgent > 0) continue;
-    _db.prepare(`INSERT OR IGNORE INTO participants (id, chat_id, user_id, agent_id, role, joined_at) VALUES (?, ?, NULL, ?, 'agent', ?)`)
+    cachedPrepare(`INSERT OR IGNORE INTO participants (id, chat_id, user_id, agent_id, role, joined_at) VALUES (?, ?, NULL, ?, 'agent', ?)`)
       .run(`p-${p.chat_id}-${agent.id}`, p.chat_id, agent.id, Date.now());
     synced++;
   }
@@ -1669,7 +1697,7 @@ export function createLanGroup(
 ) {
   if (!_db) return;
   const now = Date.now();
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO lan_groups (id, name, owner_instance, owner_user_id, chat_mode, member_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(groupId, name, ownerInstance, '', chatMode, 0, now);
   markDirty();
@@ -1677,27 +1705,27 @@ export function createLanGroup(
 
 export function getLanGroup(groupId: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM lan_groups WHERE id = ?`).get(groupId);
+  return cachedPrepare(`SELECT * FROM lan_groups WHERE id = ?`).get(groupId);
 }
 
 export function listLanGroups() {
   if (!_db) return [];
-  return _db.prepare(`SELECT * FROM lan_groups ORDER BY created_at DESC`).all();
+  return cachedPrepare(`SELECT * FROM lan_groups ORDER BY created_at DESC`).all();
 }
 
 export function setLanGroupMode(groupId: string, mode: string) {
   if (!_db) return false;
   // 验证 mode 是否在允许列表中
   if (!CHAT_MODES.includes(mode as ChatModeType)) return false;
-  const result = _db.prepare(`UPDATE lan_groups SET chat_mode = ? WHERE id = ?`).run(mode, groupId);
+  const result = cachedPrepare(`UPDATE lan_groups SET chat_mode = ? WHERE id = ?`).run(mode, groupId);
   markDirty();
   return result.changes > 0;
 }
 
 export function deleteLanGroup(groupId: string) {
   if (!_db) return;
-  _db.prepare(`DELETE FROM lan_groups WHERE id = ?`).run(groupId);
-  _db.prepare(`DELETE FROM lan_group_members WHERE group_id = ?`).run(groupId);
+  cachedPrepare(`DELETE FROM lan_groups WHERE id = ?`).run(groupId);
+  cachedPrepare(`DELETE FROM lan_group_members WHERE group_id = ?`).run(groupId);
   markDirty();
 }
 
@@ -1713,23 +1741,23 @@ export function addLanGroupMember(
   if (!_db) return;
   const now = Date.now();
   const id = `lgm-${groupId}-${userId}`;
-  _db.prepare(
+  cachedPrepare(
     `INSERT OR REPLACE INTO lan_group_members (id, group_id, user_id, numeric_id, display_name, instance_id, role, joined_at, agent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(id, groupId, userId, numericId, displayName, instanceId, role, now, agentId ?? null);
   // 更新成员计数
-  _db.prepare(`UPDATE lan_groups SET member_count = (SELECT COUNT(*) FROM lan_group_members WHERE group_id = ?) WHERE id = ?`).run(groupId, groupId);
+  cachedPrepare(`UPDATE lan_groups SET member_count = (SELECT COUNT(*) FROM lan_group_members WHERE group_id = ?) WHERE id = ?`).run(groupId, groupId);
   markDirty();
 }
 
 export function getLanGroupMembers(groupId: string) {
   if (!_db) return [];
-  return _db.prepare(`SELECT * FROM lan_group_members WHERE group_id = ?`).all(groupId);
+  return cachedPrepare(`SELECT * FROM lan_group_members WHERE group_id = ?`).all(groupId);
 }
 
 export function removeLanGroupMember(groupId: string, userId: string) {
   if (!_db) return;
-  _db.prepare(`DELETE FROM lan_group_members WHERE group_id = ? AND user_id = ?`).run(groupId, userId);
-  _db.prepare(`UPDATE lan_groups SET member_count = (SELECT COUNT(*) FROM lan_group_members WHERE group_id = ?) WHERE id = ?`).run(groupId, groupId);
+  cachedPrepare(`DELETE FROM lan_group_members WHERE group_id = ? AND user_id = ?`).run(groupId, userId);
+  cachedPrepare(`UPDATE lan_groups SET member_count = (SELECT COUNT(*) FROM lan_group_members WHERE group_id = ?) WHERE id = ?`).run(groupId, groupId);
   markDirty();
 }
 
@@ -1743,7 +1771,7 @@ export function upsertLanRemoteIdentity(data: {
 }) {
   if (!_db) return;
   const now = Date.now();
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO lan_remote_identities (user_id, instance_id, numeric_id, display_name, agent_id, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(user_id) DO UPDATE SET
@@ -1758,17 +1786,17 @@ export function upsertLanRemoteIdentity(data: {
 
 export function getLanRemoteIdentity(userId: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM lan_remote_identities WHERE user_id = ?`).get(userId);
+  return cachedPrepare(`SELECT * FROM lan_remote_identities WHERE user_id = ?`).get(userId);
 }
 
 export function getLanRemoteIdentityByNumericId(numericId: number) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM lan_remote_identities WHERE numeric_id = ?`).get(numericId);
+  return cachedPrepare(`SELECT * FROM lan_remote_identities WHERE numeric_id = ?`).get(numericId);
 }
 
 export function listLanRemoteIdentities() {
   if (!_db) return [];
-  return _db.prepare(`SELECT * FROM lan_remote_identities ORDER BY updated_at DESC`).all();
+  return cachedPrepare(`SELECT * FROM lan_remote_identities ORDER BY updated_at DESC`).all();
 }
 
 // ===== LAN Group Invites (局域网群邀请) =====
@@ -1785,7 +1813,7 @@ export function saveLanGroupInvite(data: {
 }) {
   if (!_db) return;
   const now = Date.now();
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO lan_group_invites (id, group_id, group_name, owner_instance, owner_user_id, invited_user_id, invited_user_numeric_id, inviter_name, status, group_def, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
   ).run(
@@ -1798,34 +1826,34 @@ export function saveLanGroupInvite(data: {
 
 export function getLanGroupInvite(inviteId: string) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM lan_group_invites WHERE id = ?`).get(inviteId);
+  return cachedPrepare(`SELECT * FROM lan_group_invites WHERE id = ?`).get(inviteId);
 }
 
 export function listLanGroupInvites(invitedUserId: string, status?: string) {
   if (!_db) return [];
   if (status) {
-    return _db.prepare(`SELECT * FROM lan_group_invites WHERE invited_user_id = ? AND status = ? ORDER BY created_at DESC`).all(invitedUserId, status);
+    return cachedPrepare(`SELECT * FROM lan_group_invites WHERE invited_user_id = ? AND status = ? ORDER BY created_at DESC`).all(invitedUserId, status);
   }
-  return _db.prepare(`SELECT * FROM lan_group_invites WHERE invited_user_id = ? ORDER BY created_at DESC`).all(invitedUserId);
+  return cachedPrepare(`SELECT * FROM lan_group_invites WHERE invited_user_id = ? ORDER BY created_at DESC`).all(invitedUserId);
 }
 
 export function updateLanGroupInviteStatus(inviteId: string, status: string) {
   if (!_db) return;
-  _db.prepare(`UPDATE lan_group_invites SET status = ?, updated_at = ? WHERE id = ?`).run(status, Date.now(), inviteId);
+  cachedPrepare(`UPDATE lan_group_invites SET status = ?, updated_at = ? WHERE id = ?`).run(status, Date.now(), inviteId);
   markDirty();
 }
 
 export function getLanGroupInviteByGroup(groupId: string, invitedUserId?: string) {
   if (!_db) return undefined;
   if (invitedUserId) {
-    return _db.prepare(`SELECT * FROM lan_group_invites WHERE group_id = ? AND invited_user_id = ?`).get(groupId, invitedUserId);
+    return cachedPrepare(`SELECT * FROM lan_group_invites WHERE group_id = ? AND invited_user_id = ?`).get(groupId, invitedUserId);
   }
-  return _db.prepare(`SELECT * FROM lan_group_invites WHERE group_id = ?`).get(groupId);
+  return cachedPrepare(`SELECT * FROM lan_group_invites WHERE group_id = ?`).get(groupId);
 }
 
 export function getUserByNumericId(numericId: number) {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM users WHERE numeric_id = ?`).get(numericId);
+  return cachedPrepare(`SELECT * FROM users WHERE numeric_id = ?`).get(numericId);
 }
 
 export function userIdVariants(userId: string): string[] {
@@ -1852,41 +1880,38 @@ export function userIdVariants(userId: string): string[] {
 }
 
 // ===== 导出查询辅助 =====
+// 2026-12-08：原先用 stmt.bind(params) 把参数“粘”在语句上再执行；改成一次性展开传参，
+// 这样语句可以安全地被缓存复用（bind 的绑定会残留在语句上，下一个调用方可能读到脏参数）。
 export function queryAll(sql: string, params: any[] = []): any[][] {
   if (!_db) return [];
-  const stmt = _db.prepare(sql);
-  if (params.length) stmt.bind(params);
-  const rows: any[][] = [];
-  for (const row of stmt.iterate()) rows.push(row);
-  return rows;
+  const stmt = cachedPrepare(sql);
+  return (params.length ? stmt.all(...params) : stmt.all()) as any[][];
 }
 
 export function queryOne(sql: string, params: any[] = []): any | null {
   if (!_db) return null;
-  const stmt = _db.prepare(sql);
-  if (params.length) stmt.bind(params);
-  return stmt.get() ?? null;
+  const stmt = cachedPrepare(sql);
+  return (params.length ? stmt.get(...params) : stmt.get()) ?? null;
 }
 
 export function queryObjects(sql: string, params: any[] = []): any[] {
   if (!_db) return [];
-  const stmt = _db.prepare(sql);
-  if (params.length) stmt.bind(params);
-  return stmt.all() as any[];
+  const stmt = cachedPrepare(sql);
+  return (params.length ? stmt.all(...params) : stmt.all()) as any[];
 }
 
 export function cleanupExpiredTokens() {
   if (!_db) return;
   const now = Date.now();
-  _db.prepare(`DELETE FROM user_verifications WHERE expires_at < ?`).run(now);
-  _db.prepare(`DELETE FROM verification_codes WHERE expires_at < ?`).run(now);
-  _db.prepare(`DELETE FROM user_sessions WHERE expires_at < ?`).run(now);
+  cachedPrepare(`DELETE FROM user_verifications WHERE expires_at < ?`).run(now);
+  cachedPrepare(`DELETE FROM verification_codes WHERE expires_at < ?`).run(now);
+  cachedPrepare(`DELETE FROM user_sessions WHERE expires_at < ?`).run(now);
   markDirty();
 }
 
 export function createInviteCode(code: string, createdBy: string, maxUses: number = 1, expiresAt?: number) {
   if (!_db) return;
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO invite_codes (code, created_by, max_uses, used_count, expires_at, created_at) VALUES (?, ?, ?, 0, ?, ?)`
   ).run(code, createdBy, maxUses, expiresAt ?? null, Date.now());
   markDirty();
@@ -1894,7 +1919,7 @@ export function createInviteCode(code: string, createdBy: string, maxUses: numbe
 
 export function listInviteCodes() {
   if (!_db) return [];
-  return _db.prepare(`SELECT * FROM invite_codes`).all();
+  return cachedPrepare(`SELECT * FROM invite_codes`).all();
 }
 
 // ── 认证相关缺失函数（从 sql.js 迁移时保留）──
@@ -1902,21 +1927,21 @@ export function listInviteCodes() {
 /** 更新用户密码 */
 export function updateUserPassword(userId: string, newPasswordHash: string): void {
   if (!_db) return;
-  _db.prepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(newPasswordHash, Date.now(), userId);
+  cachedPrepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(newPasswordHash, Date.now(), userId);
   markDirty();
 }
 
 /** 更新用户状态 */
 export function updateUserStatus(userId: string, status: string): void {
   if (!_db) return;
-  _db.prepare(`UPDATE users SET status = ?, last_active_at = ? WHERE id = ?`).run(status, Date.now(), userId);
+  cachedPrepare(`UPDATE users SET status = ?, last_active_at = ? WHERE id = ?`).run(status, Date.now(), userId);
   markDirty();
 }
 
 /** 验证用户邮箱 */
 export function verifyUserEmail(userId: string): void {
   if (!_db) return;
-  _db.prepare(`UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?`).run(Date.now(), userId);
+  cachedPrepare(`UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?`).run(Date.now(), userId);
   markDirty();
 }
 
@@ -1925,7 +1950,7 @@ export function createVerificationToken(params: {
   id: string; userId: string; token: string; type: string; expiresAtMs: number;
 }): void {
   if (!_db) return;
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO user_verifications (id, user_id, token, type, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`
   ).run(params.id, params.userId, params.token, params.type, params.expiresAtMs, Date.now());
   markDirty();
@@ -1934,20 +1959,20 @@ export function createVerificationToken(params: {
 /** 查找验证 token */
 export function getVerificationToken(token: string): any {
   if (!_db) return undefined;
-  return _db.prepare(`SELECT * FROM user_verifications WHERE token = ? AND consumed_at IS NULL`).get(token) || null;
+  return cachedPrepare(`SELECT * FROM user_verifications WHERE token = ? AND consumed_at IS NULL`).get(token) || null;
 }
 
 /** 消费验证 token */
 export function consumeVerificationToken(tokenId: string): void {
   if (!_db) return;
-  _db.prepare(`UPDATE user_verifications SET consumed_at = ? WHERE id = ?`).run(Date.now(), tokenId);
+  cachedPrepare(`UPDATE user_verifications SET consumed_at = ? WHERE id = ?`).run(Date.now(), tokenId);
   markDirty();
 }
 
 /** 验证邀请码 */
 export function validateInviteCode(code: string): { valid: boolean; reason?: string } {
   if (!_db) return { valid: false, reason: "invite_code_not_found" };
-  const row = _db.prepare(`SELECT * FROM invite_codes WHERE code = ?`).get(code);
+  const row = cachedPrepare(`SELECT * FROM invite_codes WHERE code = ?`).get(code);
   if (!row) return { valid: false, reason: "invite_code_not_found" };
   if (row.expires_at && row.expires_at < Date.now()) return { valid: false, reason: "invite_code_expired" };
   if (row.used_count >= row.max_uses) return { valid: false, reason: "invite_code_used_up" };
@@ -1963,7 +1988,7 @@ export function validateInviteCode(code: string): { valid: boolean; reason?: str
 export function getRuntimeState(key: string): string | null {
   if (!_db) return null;
   try {
-    const row = _db.prepare('SELECT value FROM runtime_state WHERE key = ?').get(key) as any;
+    const row = cachedPrepare('SELECT value FROM runtime_state WHERE key = ?').get(key) as any;
     return row && typeof row.value === 'string' ? row.value : null;
   } catch {
     return null;
@@ -1974,7 +1999,7 @@ export function getRuntimeState(key: string): string | null {
 export function setRuntimeState(key: string, value: string): void {
   if (!_db) return;
   try {
-    _db.prepare(
+    cachedPrepare(
       `INSERT INTO runtime_state (key, value, updated_at) VALUES (?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
     ).run(key, String(value), Date.now());
@@ -1986,7 +2011,7 @@ export function setRuntimeState(key: string, value: string): void {
 export function deleteRuntimeState(key: string): void {
   if (!_db) return;
   try {
-    _db.prepare('DELETE FROM runtime_state WHERE key = ?').run(key);
+    cachedPrepare('DELETE FROM runtime_state WHERE key = ?').run(key);
     markDirty();
   } catch { /* ignore */ }
 }
@@ -1995,7 +2020,7 @@ export function deleteRuntimeState(key: string): void {
 export function pruneRuntimeState(prefix: string, cutMs: number): number {
   if (!_db) return 0;
   try {
-    const r = _db.prepare('DELETE FROM runtime_state WHERE key LIKE ? AND updated_at < ?')
+    const r = cachedPrepare('DELETE FROM runtime_state WHERE key LIKE ? AND updated_at < ?')
       .run(`${prefix}%`, cutMs) as any;
     markDirty();
     return Number(r?.changes || 0);
@@ -2008,51 +2033,30 @@ export function createUserSession(params: {
   id: string; userId: string; refreshTokenHash: string; deviceInfo?: string; expiresAtMs: number;
 }): void {
   if (!_db) return;
-  _db.prepare(
+  cachedPrepare(
     `INSERT INTO user_sessions (id, user_id, refresh_token_hash, device_info, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`
   ).run(params.id, params.userId, params.refreshTokenHash, params.deviceInfo || null, Date.now(), params.expiresAtMs);
   markDirty();
 }
 
-/** 通过 refreshToken 找活跃会话（遍历 + bcrypt 比对） */
-export function getActiveSessionByToken(refreshToken: string): any {
-  if (!_db) return null;
-  // 安全：限制最多检查 1000 条，防 DoS
-  const rows = _db.prepare(
-    `SELECT * FROM user_sessions WHERE revoked_at IS NULL AND expires_at > ? LIMIT 1000`
-  ).all(Date.now());
-  // bcrypt.compare 是恒定时间的；遍历常量上限仍是线性，但用户量小的部署可接受
-  for (const row of rows) {
-    try {
-      if (bcrypt.compareSync(refreshToken, row.refresh_token_hash)) {
-        return row;
-      }
-    } catch {
-      // hash 损坏的 session 跳过
-      continue;
-    }
-  }
-  return null;
-}
-
 /** 滚动刷新：替换会话里的 refresh_token_hash */
 export function rotateUserSession(sessionId: string, newRefreshTokenHash: string): void {
   if (!_db) return;
-  _db.prepare(`UPDATE user_sessions SET refresh_token_hash = ? WHERE id = ?`).run(newRefreshTokenHash, sessionId);
+  cachedPrepare(`UPDATE user_sessions SET refresh_token_hash = ? WHERE id = ?`).run(newRefreshTokenHash, sessionId);
   markDirty();
 }
 
 /** 撤销会话 */
 export function revokeSession(sessionId: string): void {
   if (!_db) return;
-  _db.prepare(`UPDATE user_sessions SET revoked_at = ? WHERE id = ?`).run(Date.now(), sessionId);
+  cachedPrepare(`UPDATE user_sessions SET revoked_at = ? WHERE id = ?`).run(Date.now(), sessionId);
   markDirty();
 }
 
 /** 撤销用户的所有会话（用于改密/退出登录） */
 export function revokeUserSessions(userId: string): void {
   if (!_db) return;
-  _db.prepare(`UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`).run(Date.now(), userId);
+  cachedPrepare(`UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`).run(Date.now(), userId);
   markDirty();
 }
 

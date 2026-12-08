@@ -60,8 +60,6 @@
     "extract_*",
     "find_*",
     "fix_*",
-    "probe-*",
-    "ERR",
-    "ConnectTimeout=8"
+    "probe-*"
   ]
 }

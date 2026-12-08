@@ -196,7 +196,7 @@ ${conversationSummary}
 
     // v2 安全校验：skill 名称必须是 kebab-case 字母数字
     if (!/^[a-z][a-z0-9]*(-[a-z0-9]+)*$/.test(skillData.name)) {
-      return { created: false, error: 'AI 生成的技能名无效: ' + skillData.name };
+      return { created: false, error: `AI 生成的技能名无效: ${skillData.name}` };
     }
 
     // ── v2.0.41 去重加固 ──────────────────────────────────────────

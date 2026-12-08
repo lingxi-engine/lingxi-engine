@@ -52,7 +52,14 @@ jobs:
         # 2026-09-17 fix: remove continue-on-error and head pipe (pipe swallows tsc exit code)
         run: npx tsc --noEmit --skipLibCheck
 
-      - name: Vitest suite + coverage ratchet (649 tests)
+      - name: API contract gate (frontend calls vs backend routes)
+        # 2026-12-08: scripts/api-contract-scan.mjs 之前和 check-docs.mts 一样「存在但没接进 CI」。
+        # 结果：986 个测试全绿，生产里却仍有一批「前端在调、后端已退役」的端点。
+        # 同样的教训 —— 没有门禁的扫描器等于不存在。
+        # （vitest 里也有 src/tests/api-contract-scan.test.ts 做同样的断言，这里单独跑一遍是为了给出直白的报错。）
+        run: node scripts/api-contract-scan.mjs
+
+      - name: Vitest suite + coverage ratchet
         id: vitest
         # v2.0.42: runs the FULL suite and collects coverage in one pass.
         # Thresholds in vitest.config.ts act as a ratchet: coverage only goes up.
@@ -128,6 +135,12 @@ jobs:
             echo "::error::too many junk files ($BAK > 100); clean up before merging"
             exit 1
           fi
+      - name: Junk files in src/ (zero tolerance)
+        # 2026-12-08: 上面那个门禁只在 junk > 100 时才红灯，所以像
+        # src/routes/app-connect.ts.bak 这种「只有 1 个」的垃圾文件能长期躺在源码目录里。
+        # scripts/check-junk.cjs 是零容忍版本（只扫 src/ + index.ts + package.json），
+        # 仓库当前是干净的，直接当硬门禁。
+        run: node scripts/check-junk.cjs
       - name: Monolith line ratchet
         # 2026-09-20: ratchet gate. Root index.ts and web/js/app.js are known
         # monoliths; a previous split attempt regressed silently. This gate only

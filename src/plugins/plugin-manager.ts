@@ -139,7 +139,7 @@ export class PluginManager {
 
       // 检查环境变量依赖
       if (manifest.config) {
-        for (const [key, field] of Object.entries(manifest.config)) {
+        for (const [, field] of Object.entries(manifest.config)) {
           if (field.required && field.envKey) {
             const val = process.env[field.envKey];
             if (!val) {

@@ -34,12 +34,11 @@
  */
 
 import { getDB, listChats, addMessage, getChatParticipants } from '../storage/db.js';
-import { GoalTracker } from './goal-tracker.js';
-import type { ProjectGoal } from './goal-tracker.js';
+import { ContextRoller } from './context-roller.js';
+import { GoalTracker, type ProjectGoal } from './goal-tracker.js';
 import type { MessageRouter } from './router.js';
 import { TaskStore } from './task-store.js';
 import { Watchdog } from './watchdog.js';
-import { ContextRoller } from './context-roller.js';
 
 // ── 可配置护栏（环境变量覆盖）──
 // v2.0: 默认 500 轮，支持几十小时长任务；GOAL_MAX_ROUNDS 可覆盖
@@ -345,8 +344,8 @@ export class GoalExecutor {
     goal: ProjectGoal, chatId: string, agentId: string, round: number,
     remaining: string[], nextAction: string, signal: AbortSignal, router: MessageRouter,
   ): Promise<string> {
-    const db = getDB();
-    const msgId = 'goal-exec-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    void (getDB());
+    const msgId = `goal-exec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     // v2.0: 注入历史阶段摘要（上下文滚动压缩）
     const historyContext = ContextRoller.buildHistoryContext(goal.id);
@@ -453,7 +452,7 @@ ${roundOutput.slice(0, 6000)}
   /** 解析会话内第一个可用 Agent */
   private static resolveAgentId(chatId: string): string | null {
     try {
-      const db = getDB();
+      void (getDB());
       const participants = getChatParticipants(chatId) as any[];
       for (const p of participants) {
         if (p.agent_id) return p.agent_id;

@@ -1,32 +1,31 @@
-import { runToolsLoop } from "../tools/executor.js";
-import OpenAI from "openai";
-import type { ChatMessage } from "../tools/executor.js";
-import type { ToolRegistry } from "../tools/registry.js";
-import type { ToolRegistryInterface, Agent, Database, AgentManager, AIClientResult } from "../types/index.js";
-import { MemoryReflector, type MemoryFact, type ReflectionResult } from "./memory-reflector.js";
-import { decayFacts, formatDecayedFactsForPrompt } from "./memory-decay.js";
-import { formatPersonalityForPrompt, evolvePersonality, inferPersonalityHint, DEFAULT_DIMS, type PersonalityDims } from "./personality.js";
-import { WorldModel } from "./world-model.js";
-import { ThoughtTreeBuilder } from "./thought-tree.js";
-import { DebateEngine } from "./debate.js";
-import { MemorySearch, type SearchableDocument } from "./memory-search.js";
-import { compactMessages } from "./compaction.js";
-import { shouldCreateSkill, createSkillFromSession } from "../tools/auto-skill.js";
-import { UsageTracker } from "./usage-tracker.js";
-import { RAGEngine, type RAGDocument, type RAGSearchResult } from "./rag-engine.js";
 import { existsSync, readFileSync, writeFileSync } from "fs";
-import { join } from "path";
 import { homedir } from "os";
-import { getChatMemory, getDB, getChatMode, sanitizeMemoryInput, trimMemoryText, getDataDir, queryObjects } from "../storage/db.js";
-import { upsertChatMemoryWithChecks, updateAgentMemoryWithChecks } from "../memory/memory-write-integration.js";
+import { join } from "path";
+import OpenAI from "openai";
 import { scheduleMemoryForReply, formatScheduledMemory, type SchedulableFact } from "../memory/memory-scheduler.js";
-import { GoalTracker } from "./goal-tracker.js";
-import { Critic } from "./critic.js";
-import { Clarifier } from "./clarifier.js";
-import { Evaluator, type EvaluationSummary, type EvaluationRecord } from "./evaluator.js";
+import { upsertChatMemoryWithChecks, updateAgentMemoryWithChecks } from "../memory/memory-write-integration.js";
+import { getChatMemory, getDB, getChatMode, sanitizeMemoryInput, trimMemoryText, getDataDir, queryObjects } from "../storage/db.js";
+import { shouldCreateSkill, createSkillFromSession } from "../tools/auto-skill.js";
+import { runToolsLoop, prepareMessagesForRequest, type ChatMessage } from "../tools/executor.js";
+import type { ToolRegistry } from "../tools/registry.js";
+import type { Agent, Database, AgentManager } from "../types/index.js";
+import { decideAutoResume } from "./autonomy.js";
 import { dispatchByMode, type ModeDispatchResult } from "./chat-modes.js";
-import { decideAutoResume, backoffDelayMs, inferRemainingWork } from "./autonomy.js";
+import { Clarifier } from "./clarifier.js";
+import { compactMessages } from "./compaction.js";
+import { Critic } from "./critic.js";
+import { DebateEngine } from "./debate.js";
+import { Evaluator, type EvaluationSummary, type EvaluationRecord } from "./evaluator.js";
+import { GoalTracker } from "./goal-tracker.js";
+import { decayFacts } from "./memory-decay.js";
+import { MemoryReflector, type MemoryFact, type ReflectionResult } from "./memory-reflector.js";
+import { MemorySearch } from "./memory-search.js";
+import { formatPersonalityForPrompt, evolvePersonality, inferPersonalityHint, DEFAULT_DIMS, type PersonalityDims } from "./personality.js";
+import { RAGEngine, type RAGDocument, type RAGSearchResult } from "./rag-engine.js";
 import { computeDelayMs, shouldWaitAndRetry, DEFAULT_RETRY_BUDGET } from "./retry-coordinator.js";
+import { ThoughtTreeBuilder } from "./thought-tree.js";
+import { UsageTracker } from "./usage-tracker.js";
+import { WorldModel } from "./world-model.js";
 
 /**
  * 判断用户输入是否为"任务类"（需要持续执行直到完成，而非一问一答）
@@ -111,7 +110,7 @@ function discoverProjectContext(workDir: string): string {
       try {
         if (existsSync(fullPath)) {
           const raw = readFileSync(fullPath, 'utf8');
-          const content = raw.length > 3000 ? raw.slice(0, 3000) + '\n...[内容已截断]' : raw;
+          const content = raw.length > 3000 ? `${raw.slice(0, 3000)}\n...[内容已截断]` : raw;
           found.push(`### ${name} (${fullPath})\n${content}`);
         }
       } catch (e: unknown) { console.warn('[Router] Non-critical error:', (e as Error)?.message || e); }
@@ -119,7 +118,7 @@ function discoverProjectContext(workDir: string): string {
   }
 
   if (found.length > 0) {
-    return '\n## 项目上下文 (from AGENTS.md / CLAUDE.md / .cursorrules)\n\n' + found.join('\n\n---\n\n');
+    return `\n## 项目上下文 (from AGENTS.md / CLAUDE.md / .cursorrules)\n\n${found.join('\n\n---\n\n')}`;
   }
 
   return '';
@@ -245,11 +244,11 @@ export class MessageRouter {
   async handleIncoming(event: { chatId: string; senderType: 'user' | 'agent'; senderId: string; content: string; replyTo?: string; meta?: any }): Promise<ModeDispatchResult & { shouldRespond: boolean; agentsInChat: Agent[] }> {
     const { chatId, senderType, senderId, content } = event;
     const bench = event.meta;
-    const msgId = 'msg-' + Date.now() + '-' + crypto.randomUUID().slice(0, 8);
+    const msgId = `msg-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
     this.db.addMessage({ id: msgId, chatId, senderType, senderId, content, type: 'text', replyTo: event.replyTo, timestamp: Date.now() });
     const participants = this.db.getChatParticipants(chatId);
     const agentsInChat = participants.filter(p => p.agent_id).map(p => this.agentManager.get(p.agent_id!)).filter((a): a is Agent => a !== undefined);
-    const mentionedAgents = agentsInChat.filter(a => content.includes('@' + a.displayName) || content.includes('@' + a.id));
+    const mentionedAgents = agentsInChat.filter(a => content.includes(`@${a.displayName}`) || content.includes(`@${a.id}`));
 
     // 群聊协作模式（持久化于 chats.chat_mode，重启不丢）
     const chatMode = getChatMode(chatId);
@@ -290,7 +289,7 @@ export class MessageRouter {
   }
 
   private shouldAgentRespond(agent: Agent, content: string, senderType: 'user' | 'agent'): boolean {
-    const mentioned = content.includes('@' + agent.displayName) || content.includes('@' + agent.id);
+    const mentioned = content.includes(`@${agent.displayName}`) || content.includes(`@${agent.id}`);
     if (mentioned) return true;
     switch (agent.autonomy) {
       case 'passive':
@@ -323,7 +322,7 @@ export class MessageRouter {
     options?: { skipPersist?: boolean; bench?: any; signal?: AbortSignal }
   ): Promise<string> {
     const agent = this.agentManager.get(agentId);
-    if (!agent) throw new Error('Agent not found: ' + agentId);
+    if (!agent) throw new Error(`Agent not found: ${agentId}`);
 
     // 说话时不算空闲：空闲整理让路，避免边回复边改写记忆。
     try { (globalThis as any).__dreamer?.touch?.(); } catch { /* dreamer 未启动 */ }
@@ -354,9 +353,9 @@ export class MessageRouter {
         if (clarify.needsClarify && hopeless) {
           // 硬拦截：直接追问，不调用 LLM（省 token + 快速响应），并正常落库保证刷新不丢
           const question = clarify.questions[0] || '你能具体说说想了解什么吗？';
-          const clarifyMsg = '我还没完全理解你的意思，先确认一下：\n\n' + question
-            + '\n\n（检测到：' + clarify.reasons.map(r => r.dimension + '——' + r.description).join('；') + '）';
-          const replyId = 'msg-' + Date.now() + '-' + crypto.randomUUID().slice(0, 8);
+          const clarifyMsg = `我还没完全理解你的意思，先确认一下：\n\n${question
+             }\n\n（检测到：${clarify.reasons.map(r => `${r.dimension}——${r.description}`).join('；')}）`;
+          const replyId = `msg-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
           this.db.addMessage({ id: replyId, chatId, senderType: 'agent', senderId: agent.id, content: clarifyMsg, type: 'text', replyTo: triggerMsgId, timestamp: Date.now() });
           if (onChunk) onChunk(clarifyMsg);
           console.log(`[Router] 意图澄清拦截: agent=${agent.id}, score=${clarify.score}, reasons=${clarify.reasons.map(r => r.dimension).join('/')}`);
@@ -364,7 +363,7 @@ export class MessageRouter {
         }
         if (clarify.score < this.clarifier.softThreshold) {
           // 软提示：面向不会用 AI 的用户——不追问，按最合理的解读直接执行，说明假设请用户纠偏
-          clarifyHint = '\n\n## 意图提示\n用户本次输入可能不够明确（清晰度 ' + clarify.score + '/100）。不要追问澄清。请直接按最合理、最直接的解读继续回答或执行，并在开头用一句话说明你的理解（如「我理解你是想要……」），如果理解错了用户会纠正。';
+          clarifyHint = `\n\n## 意图提示\n用户本次输入可能不够明确（清晰度 ${clarify.score}/100）。不要追问澄清。请直接按最合理、最直接的解读继续回答或执行，并在开头用一句话说明你的理解（如「我理解你是想要……」），如果理解错了用户会纠正。`;
         }
       } catch (e: unknown) {
         console.warn('[Router] 意图澄清失败，不阻塞主流程:', (e as Error)?.message || e);
@@ -376,15 +375,14 @@ export class MessageRouter {
       ragContext = await this.getRagContextForReply(triggerContent);
     } catch (e: unknown) { console.warn('[Router] Non-critical error:', (e as Error)?.message || e); }
     // 协作模式指令（辩论立场/链式步骤/圆桌轮次/投票选项/路由裁决等）注入 system prompt
-    const modePrompt = customPrompt ? '\n\n## 当前协作模式指令（必须遵守）\n' + customPrompt : '';
+    const modePrompt = customPrompt ? `\n\n## 当前协作模式指令（必须遵守）\n${customPrompt}` : '';
     // 获取 AI 客户端（model 为空时用默认模型）
     const requestedModel = agent.model || this.aiHub.getDefaultModel?.() || '';
     const clientResult = this.aiHub.getClient(requestedModel);
     if (!clientResult) {
-      throw new Error('找不到模型 ' + agent.model + '，且无可用 fallback');
+      throw new Error(`找不到模型 ${agent.model}，且无可用 fallback`);
     }
-    const { client, resolvedModel } = clientResult;
-
+    
     // ── 多模型协作：工具用轻量模型，回复用强模型 ──
     // 2026-11-11 FIX-MODEL-OWNERSHIP（P1-2）：
     //   老实现无条件用 .env 的 TOOL_MODEL/REPLY_MODEL 覆盖 Agent 自己配的模型，
@@ -407,7 +405,7 @@ export class MessageRouter {
       if (replyClient.resolvedModel !== requestedModel) _drift.push(`reply:${requestedModel || '(empty)'}→${replyClient.resolvedModel}`);
       const _line = `[Router][MODEL] agent=${agent.displayName} req=${requestedModel || '(empty)'} tool=${_tagOf(toolClient)} reply=${_tagOf(replyClient)} provider=${(clientResult as any).providerId || '?'}`;
       if ((toolClient as any).isLocal || (replyClient as any).isLocal || (clientResult as any).isLocal) {
-        console.error(`${_line} ⚠️ 本地模型已接管（速度可能下降数十倍）${_drift.length ? ' drift=' + _drift.join(',') : ''}`);
+        console.error(`${_line} ⚠️ 本地模型已接管（速度可能下降数十倍）${_drift.length ? ` drift=${_drift.join(',')}` : ''}`);
       } else if (_drift.length) {
         console.warn(`${_line} drift=${_drift.join(',')}`);
       } else {
@@ -439,8 +437,8 @@ export class MessageRouter {
       const agentHasTaskTrace = !!lastAgentMsg && /(任务|步骤|已完成|已中断|断点|继续执行|工具调用|进度)/.test((lastAgentMsg as any).content || '');
       if (prevContent && (_looksLikeTask(prevContent) || agentHasTaskTrace)) {
         inheritTaskMode = true;
-        inheritedGoal = prevContent.length > 300 ? prevContent.slice(0, 300) + '（继续执行此任务）' : prevContent + '（继续执行此任务）';
-        console.log('[Router] "继续"指令继承任务模式: 上一轮任务=' + prevContent.slice(0, 60));
+        inheritedGoal = prevContent.length > 300 ? `${prevContent.slice(0, 300)}（继续执行此任务）` : `${prevContent}（继续执行此任务）`;
+        console.log(`[Router] "继续"指令继承任务模式: 上一轮任务=${prevContent.slice(0, 60)}`);
       }
     }
     const isTaskMode = !!taskGoal || !!customPrompt || _looksLikeTask(triggerContent) || inheritTaskMode;
@@ -522,7 +520,7 @@ export class MessageRouter {
         signal: controller.signal,
         onToolCall: onBroadcast ? (e) => onBroadcast({ type: 'tool.call', ...e }) : undefined,
         onToolResult: onBroadcast ? (e) => onBroadcast({ type: 'tool.result', ...e }) : undefined,
-        onThink: onThink,
+        onThink,
         onChunk: liveOnChunk,
         // ⭐ 时序封块：每轮正文流完、即将调工具时，通知前端封块（前端把 seal 事件按 msgId 处理）
         onSegmentEnd: onBroadcast ? () => onBroadcast({ type: 'agent.streaming.seal' }) : undefined,
@@ -587,10 +585,10 @@ export class MessageRouter {
             ...(result.messages as ChatMessage[]),
             {
               role: 'user',
-              content: '系统通知：上一轮任务执行因' + reasonText + '被中断，但已完成的进度保留在上方上下文中。'
-                + '请从断点继续，完成剩余未做完的工作——不要重复已完成的部分，不要询问用户，自主判断并持续执行。'
-                + '全部做完后，在回复结尾输出"任务完成"（之后不要再写后续计划）。'
-                + (decision.hint || ''),
+              content: `系统通知：上一轮任务执行因${reasonText}被中断，但已完成的进度保留在上方上下文中。`
+                + `请从断点继续，完成剩余未做完的工作——不要重复已完成的部分，不要询问用户，自主判断并持续执行。`
+                + `全部做完后，在回复结尾输出"任务完成"（之后不要再写后续计划）。${
+                 decision.hint || ''}`,
             },
           ];
           const resumeController = new AbortController();
@@ -616,7 +614,7 @@ export class MessageRouter {
               signal: resumeController.signal,
               onToolCall: onBroadcast ? (e) => onBroadcast({ type: 'tool.call', ...e }) : undefined,
               onToolResult: onBroadcast ? (e) => onBroadcast({ type: 'tool.result', ...e }) : undefined,
-              onThink: onThink,
+              onThink,
         onChunk: liveOnChunk,
               onSegmentEnd: onBroadcast ? () => onBroadcast({ type: 'agent.streaming.seal' }) : undefined,
             });
@@ -675,23 +673,28 @@ export class MessageRouter {
           const why = reasonMap[result.stopReason] || result.stopReason || '未知原因';
           // v2.3.0：已自动续跑过的，不再叫用户点「继续」——那是把问题甩回给人
           if (autoResumeRounds > 0) {
-            finalContent += '\n\n⚠️ 任务仍未做完：已自动续跑 ' + autoResumeRounds + ' 轮，仍因「' + why + '」中断。' +
-              '\n已完成的所有进度都保留在上下文里，不需要从头重做。' +
-              '\n若是限流，等几分钟后输入「继续」即可从断点接着干；若是配置问题，请检查 API Key / 模型名 / 网络。';
+            finalContent += `\n\n⚠️ 任务仍未做完：已自动续跑 ${autoResumeRounds} 轮，仍因「${why}」中断。` +
+              `\n已完成的所有进度都保留在上下文里，不需要从头重做。` +
+              `\n若是限流，等几分钟后输入「继续」即可从断点接着干；若是配置问题，请检查 API Key / 模型名 / 网络。`;
           } else {
-            finalContent += '\n\n⚠️ 任务已中断（' + why + '），进度已保留。输入「继续」可从断点恢复执行。';
+            finalContent += `\n\n⚠️ 任务已中断（${why}），进度已保留。输入「继续」可从断点恢复执行。`;
           }
         }
         // ⭐ 多模型协作：工具循环用 toolClient 完成后，用 replyClient 重新生成最终回复
         // 这样 TOOL_MODEL 管工具调用，REPLY_MODEL 管最终回复质量，真正实现多模型协作
         if (!onChunk && replyClient.resolvedModel !== toolClient.resolvedModel && result.toolResults.length > 0 && finalContent) {
           try {
+            // 2026-12-08 FIX-REPLY-SANITIZE：硬停止 / 中断时 result.messages 末尾可能留着
+            // 「声明了却没执行」的 tool_calls（上面的 DSML 过滤还可能把带 tool_calls 的 assistant
+            // 一起滤掉，制造新的悬空），思考模型还可能缺 reasoning_content。发之前统一清洗，
+            // 否则重生成必 400 → 用户拿到的是一句"AI 本次未返回有效内容"。
+            const replyMessages = prepareMessagesForRequest([
+              ...result.messages.filter((m: any) => m.role !== 'assistant' || !m.content?.includes('｜DSML｜')),
+              { role: 'user', content: '请根据以上所有工具调用和结果，用自然语言给出最终回复。不要输出任何工具调用标记。' }
+            ] as ChatMessage[], replyClient.resolvedModel);
             const replyResp = await replyClient.client.chat.completions.create({
               model: replyClient.resolvedModel,
-              messages: [
-                ...result.messages.filter((m: any) => m.role !== 'assistant' || !m.content?.includes('｜DSML｜')),
-                { role: 'user', content: '请根据以上所有工具调用和结果，用自然语言给出最终回复。不要输出任何工具调用标记。' }
-              ],
+              messages: replyMessages,
               temperature: 0.7,
               max_tokens: 16384,
             });
@@ -735,7 +738,12 @@ export class MessageRouter {
         if (signal?.aborted) throw err;
         console.error(`[Router] 工具调用循环失败，回退普通回复:`, err.message);
         // P0-3 修复：使用工具循环中已累积的消息（含工具结果），而非循环前的 messagesFinal
-        const fallbackMessages = (result?.messages || messagesFinal) as any;
+        // 2026-12-08 FIX-FALLBACK-SANITIZE：工具循环中途抛错时 result.messages 末尾可能留着悬空
+        // tool_calls（或思考模型缺 reasoning_content），直接回退必 400 → 整轮请求把异常抛给用户。
+        const fallbackMessages = prepareMessagesForRequest(
+          ((result?.messages || messagesFinal) as ChatMessage[]),
+          replyClient.resolvedModel,
+        );
         const response = await replyClient.client.chat.completions.create({
           model: replyClient.resolvedModel,
           messages: fallbackMessages,
@@ -888,7 +896,7 @@ export class MessageRouter {
       }
     }
 
-    const replyId = 'msg-' + Date.now() + '-' + crypto.randomUUID().slice(0, 8);
+    const replyId = `msg-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
     if (options?.skipPersist) {
       return finalContent;
     }
@@ -919,7 +927,7 @@ export class MessageRouter {
     if (chatId) {
       const existing = getChatMemory(chatId, agent.id);
       const prevSummary = existing?.memory_summary || '';
-      const updated = prevSummary ? prevSummary + '\n' + exchangeSummary : exchangeSummary;
+      const updated = prevSummary ? `${prevSummary}\n${exchangeSummary}` : exchangeSummary;
       const trimmed = trimMemoryText(updated, 2000); // P1-3: 首尾兼顾截断（原 slice(-2000) 丢失最早记忆）
       const prevFacts = (() => {
         try { return JSON.parse(existing?.memory_facts || '{}'); } catch { return {}; }
@@ -936,7 +944,7 @@ export class MessageRouter {
         /(?:代号|项目名|名称|密钥|口令|密码|偏好)是\s*[「"'（(]?([^\s，。！？「」"'）)]{2,20})/g,
         /记住[：:]?\s*([^\s。！？]{4,40})/g,
       ];
-      const allText = exchangeSummary + ' ' + _userMsgForMemory + ' ' + finalContent; // [P0-v24] 事实抽取纳入用户原话
+      const allText = `${exchangeSummary} ${_userMsgForMemory} ${finalContent}`; // [P0-v24] 事实抽取纳入用户原话
       for (const pattern of factPatterns) {
         let m;
         while ((m = pattern.exec(allText)) !== null) {
@@ -944,7 +952,7 @@ export class MessageRouter {
           // FIX-ALL(2026-11-04): key 只取捕获组/首个词并清洗，不再把整段匹配塞进 key，
           // 避免出现 "[2026/11/1 18"、"| 服务监听 | `0.0.0.0`" 这类碎片 key。
           const rawKey = m[1] !== undefined ? String(m[1]) : String(m[0]).split(/[\s,:：，]/)[0];
-          const key = rawKey.replace(/[^\p{L}\p{N}_-]/gu, "").slice(0, 30) || ("fact-" + String(allText.length % 1000));
+          const key = rawKey.replace(/[^\p{L}\p{N}_-]/gu, "").slice(0, 30) || (`fact-${String(allText.length % 1000)}`);
           // value 只保留捕获组（如有），截断 80 字，并丢弃 "[object Object]" 之类的序列化垃圾
           const rawVal = m[1] !== undefined ? String(m[1]) : String(m[0]);
           const val = sanitizeMemoryInput(rawVal.slice(0, 80));
@@ -1019,10 +1027,10 @@ export class MessageRouter {
     opts?: { temperature?: number; maxTokens?: number; timeoutMs?: number; systemPrompt?: string }
   ): Promise<string> {
     const agent = this.agentManager.get(agentId);
-    if (!agent) throw new Error('Agent not found: ' + agentId);
+    if (!agent) throw new Error(`Agent not found: ${agentId}`);
     const requestedModel = agent.model || this.aiHub.getDefaultModel?.() || '';
     const clientResult = this.aiHub.getClient(requestedModel);
-    if (!clientResult) throw new Error('找不到模型 ' + agent.model + '，且无可用 fallback');
+    if (!clientResult) throw new Error(`找不到模型 ${agent.model}，且无可用 fallback`);
     const { client, resolvedModel } = clientResult;
 
     const timeoutMs = opts?.timeoutMs ?? 90000;
@@ -1098,14 +1106,14 @@ export class MessageRouter {
     const hasTools = agentTools.length > 0;
     
     const lines: string[] = [
-      '你是「灵犀引擎」上的 AI 助手，名叫 ' + agent.displayName + '。',
+      `你是「灵犀引擎」上的 AI 助手，名叫 ${agent.displayName}。`,
       agent.personality || '你是一个智能、务实、有主见的 AI 助手。',
       '',
       '## 你的运行环境',
-      '- 工具调用模型: ' + toolModel,
-      '- 回复模型: ' + replyModel,
-      '- 可用模型列表: ' + allModels,
-      '- 当用户问你用什么模型时，直接告诉对方：工具调用用 ' + toolModel + '，最终回复用 ' + replyModel + '。',
+      `- 工具调用模型: ${toolModel}`,
+      `- 回复模型: ${replyModel}`,
+      `- 可用模型列表: ${allModels}`,
+      `- 当用户问你用什么模型时，直接告诉对方：工具调用用 ${toolModel}，最终回复用 ${replyModel}。`,
       '',
       '## 核心原则',
       '- 先思考再回答。复杂问题分步推理，不要急着给结论。',
@@ -1144,7 +1152,7 @@ export class MessageRouter {
     if (taskGoal) {
       lines.push(
         '## 当前任务',
-        '你正在执行一个自主任务：「' + taskGoal + '」',
+        `你正在执行一个自主任务：「${taskGoal}」`,
         '',
         '- 把目标拆成小步骤，一步一步做',
         ...(hasTools
@@ -1284,7 +1292,7 @@ export class MessageRouter {
           const entities: { type: string; value: string; count: number }[] = [];
           while (stmt.step()) entities.push(stmt.getAsObject() as { type: string; value: string; count: number });
           stmt.free();
-          const cueBlob = (cue + ' ' + (taskGoal || '')).toLowerCase();
+          const cueBlob = (`${cue} ${taskGoal || ''}`).toLowerCase();
           const picked = entities.filter(e => cueBlob.includes(String(e.value).toLowerCase()) || cueBlob.includes(String(e.type).toLowerCase())).slice(0, 3);
           if (picked.length > 0) {
             lines.push('已知实体', memoryUntrustedNote);
@@ -1444,15 +1452,15 @@ export class MessageRouter {
     // 同步更新搜索索引
     const idxKey = chatId ? `${chatId}:${agentId}` : agentId;
     this.memorySearch.addDocument({
-      id: 'summary-' + idxKey,
+      id: `summary-${idxKey}`,
       text: result.summary,
       source: 'summary',
       metadata: { agentId, chatId: chatId || '' },
     });
     for (const fact of result.facts) {
       this.memorySearch.addDocument({
-        id: 'fact-' + idxKey + '-' + fact.key,
-        text: fact.key + ': ' + fact.value,
+        id: `fact-${idxKey}-${fact.key}`,
+        text: `${fact.key}: ${fact.value}`,
         source: 'facts',
         metadata: { agentId, chatId: chatId || '' },
       });
@@ -1505,7 +1513,7 @@ export class MessageRouter {
       // 加入 memory_summary
       if (agent.memory_summary) {
         this.memorySearch.addDocument({
-          id: 'summary-' + agent.id,
+          id: `summary-${agent.id}`,
           text: agent.memory_summary,
           source: 'summary',
           metadata: { agentId: agent.id },
@@ -1517,8 +1525,8 @@ export class MessageRouter {
         const facts = JSON.parse(rawFacts);
         for (const [key, value] of Object.entries(facts)) {
           this.memorySearch.addDocument({
-            id: 'fact-' + agent.id + '-' + key,
-            text: key + ': ' + String(value),
+            id: `fact-${agent.id}-${key}`,
+            text: `${key}: ${String(value)}`,
             source: 'facts',
             metadata: { agentId: agent.id },
           });
@@ -1689,7 +1697,7 @@ export class MessageRouter {
             if (existingDocs.some((d: any) => d.source === full)) { result.skipped++; continue; }
             const content = readFileSync(full, 'utf8');
             if (content.trim().length < 10) { result.skipped++; continue; }
-            const id = 'rag-auto-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+            const id = `rag-auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
             promises.push(
               this.addRagDocument({
                 id,
@@ -1703,9 +1711,9 @@ export class MessageRouter {
                 result.errors.push(`${entry}: ${e.message}`);
               })
             );
-          } catch (e: any) { /* skip single file */ }
+          } catch { /* skip single file */ }
         }
-      } catch (e: any) { /* skip dir */ }
+      } catch { /* skip dir */ }
     };
 
     walk(workspacePath, 0);
@@ -1744,9 +1752,9 @@ export class MessageRouter {
     try {
       const hits = await this.ragEngine.search(content, 3);
       if (hits.length === 0) return '';
-      return '\n\n-- 知识库参考 --\n' + hits.map((h, i) =>
+      return `\n\n-- 知识库参考 --\n${hits.map((h, i) =>
         `[${i + 1}] (${h.docTitle}, 相关度${h.score})\n${h.content.slice(0, 250)}`
-      ).join('\n');
+      ).join('\n')}`;
     } catch {
       return '';
     }

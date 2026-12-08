@@ -12,7 +12,7 @@
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>灵犀引擎</title>
-<link rel="stylesheet" href="/css/style.css?v=20261002a">
+<link rel="stylesheet" href="/css/style.css?v=20261208a">
 <link rel="stylesheet" href="/css/mobile.css?v=20261002a">
 <link rel="stylesheet" href="/css/friends-ui.css?v=20261118a">
 <style>
@@ -495,6 +495,19 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
 </style>
 </head>
 <body class="theme-dark">
+<script>
+/* 主题早期恢复：避免刷新后先闪一下默认深海色；app.js 加载后会再统一校准（校验 + 按钮高亮 + 持久化） */
+(function () {
+  try {
+    var t = localStorage.getItem('theme');
+    if (/^(dark|glass|light|retro|minimal|pink)$/.test(t || '')) {
+      document.body.classList.remove('theme-dark');
+      document.body.classList.add('theme-' + t);
+      document.documentElement.removeAttribute('data-theme');
+    }
+  } catch (e) { /* 隐私模式下 localStorage 可能抛错 */ }
+})();
+</script>
 
 <!-- ═══ 顶部导航 ═══ -->
 <nav class="topnav">
@@ -688,8 +701,6 @@ body.theme-minimal .logo-mark .nucleus-dot{animation:none}
           <button class="btn" onclick="switchMarketTab('browse')" id="marketTabBrowse" data-i18n="market.browse" style="background:var(--accent);color:#fff">浏览</button>
           <button class="btn" onclick="switchMarketTab('mine')" id="marketTabMine" data-i18n="market.mine">我的</button>
           <button class="btn primary" onclick="showPublishForm()" data-i18n="market.publish">+ 发布</button>
-          <button class="btn" onclick="location.href='/market.html?tab=mylistings'" title="管理我发布的AI员工" data-feature="market" style="display:none">📦 我的发布</button>
-          <button class="btn" onclick="location.href='/market.html?tab=employees'" title="管理雇佣关系/评价" data-feature="market" style="display:none">👥 我的员工</button>
         </div>
         <!-- 发布表单 -->
         <div id="publishForm" style="display:none;background:var(--bg2);border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin-bottom:16px">
@@ -951,9 +962,13 @@ function toggleRightbar(force){
   if(show){ try{ loadTaskMonitor(); }catch(e){} }
 }
 function switchTheme(name,btn){
-  document.body.className = 'theme-' + name;
-  document.querySelectorAll('.theme-switch button').forEach(function(x){x.classList.remove('active')});
-  btn.classList.add('active');
+  // app.js 已加载时统一交给 setTheme（校验 + 持久化 + 按钮高亮）；未加载时在此兜底，保证刷新后主题不丢
+  if (typeof setTheme === 'function') { setTheme(name); return; }
+  document.documentElement.removeAttribute('data-theme');
+  ['dark','glass','light','retro','minimal','pink'].forEach(function(n){ document.body.classList.remove('theme-' + n); });
+  document.body.classList.add('theme-' + name);
+  document.querySelectorAll('.theme-switch button').forEach(function(x){ x.classList.toggle('active', x === btn); });
+  try { localStorage.setItem('theme', name); } catch(e) {}
 }
 </script>
 
@@ -1221,7 +1236,7 @@ if (ov) ov.classList.remove('show');
 <script src="/js/i18n.js?v=20261002a"></script>
 <script src="/chat/platform-config.js"></script>
 <script src="/js/auth-refresh.js?v=20261119a"></script>
-<script src="/js/app.js?v=20261201a"></script>
+<script src="/js/app.js?v=20261208a"></script>
 <script src="/js/friends-ui.js?v=20261118a"></script>
 <script>
 // ── 包装 switchPanel 同步更新底部工具栏 ──

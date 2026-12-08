@@ -51,7 +51,7 @@ export interface JsonErrorBody {
 /**
  * Express handler 包装 — async 异常自动捕获
  */
-import type { Request, Response, NextFunction, RequestHandler } from 'express';
+import type { RequestHandler } from 'express';
 export const asyncHandler =
   <T extends RequestHandler>(fn: T): RequestHandler =>
   (req, res, next) => {

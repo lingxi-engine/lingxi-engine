@@ -3,9 +3,9 @@
  * 用法：替换原有的 updateAgentMemory / upsertChatMemory 调用
  */
 
-import { getDB, updateAgentMemory as rawUpdateAgentMemory, upsertChatMemory as rawUpsertChatMemory, getAgent, getChatMemory } from '../storage/db.js';
+import { getDB, updateAgentMemory as rawUpdateAgentMemory, upsertChatMemory as rawUpsertChatMemory, getAgent } from '../storage/db.js';
+import { globalConflictDetector, FactConflictDetector, type FactEntry } from './fact-conflict-detector.js';
 import { globalDedup, SemanticDedup } from './semantic-dedup.js';
-import { globalConflictDetector, FactEntry, FactConflictDetector } from './fact-conflict-detector.js';
 
 /**
  * 去重索引的命名空间（scope）。
@@ -179,7 +179,7 @@ export function rebuildDedupIndex(entries: Array<{ key: string; value: string; s
   const db = getDB();
   initDedupSignaturesTable();
 
-  for (const { key, value, scope } of entries) {
+  for (const { key, scope } of entries) {
     const scopeKey = scope ? `${scope}::${key}` : key;
     const sig = globalDedup['lsh'].getSignature(scopeKey);
     if (sig) {

@@ -21,15 +21,15 @@
  * 用户消息与 agent 回复都走 db.addMessage，重启后 tasks/get 仍可读历史。
  */
 
-import { Router, type Express, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import { existsSync, readFileSync } from 'fs';
 import path from 'path';
+import { Router, type Express, type Request, type Response } from 'express';
 
-import { verifyAccessToken } from '../auth/index.js';
-import * as db from '../storage/db.js';
-import type { MessageRouter } from '../core/router.js';
 import type { AgentManager } from '../agents/manager.js';
+import { verifyAccessToken } from '../auth/index.js';
+import type { MessageRouter } from '../core/router.js';
+import * as db from '../storage/db.js';
 
 // ── 类型 ──
 
@@ -117,13 +117,19 @@ export function parseJsonRpc(body: any): { jsonrpc: string; id: string | number 
 
 // ── 鉴权中间件 ──
 
-function a2aAuth(req: Request, res: Response, next: any): void {
+/** A2A 鉴权中间件（导出以便单测覆盖：长度不等 / 空凭证 / 无效 JWT 都不能变成 500） */
+export function a2aAuth(req: Request, res: Response, next: any): void {
   // 1) x-api-key 机器凭证
   const apiKey = process.env.A2A_API_KEY;
   const presented = String(req.headers['x-api-key'] || '');
-  if (apiKey && presented && crypto.timingSafeEqual(Buffer.from(presented), Buffer.from(apiKey))) {
-    (req as any).a2aCaller = { kind: 'apiKey' };
-    return next();
+  if (apiKey && presented) {
+    const a = Buffer.from(presented);
+    const b = Buffer.from(apiKey);
+    // timingSafeEqual 要求两侧字节长度一致，长度不同会直接抛 RangeError -> 变成 500 而非 401
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      (req as any).a2aCaller = { kind: 'apiKey' };
+      return next();
+    }
   }
   // 2) Bearer JWT —— 解析出 userId，再映射到该用户的 agent
   const auth = String(req.headers.authorization || '');
@@ -186,7 +192,7 @@ async function runTask(ctx: A2AContext, task: A2ATask, agentId: string, onEvent?
     task.status = { state: 'working', timestamp: nowIso() };
     onEvent?.({ kind: 'status', state: 'working' });
 
-    const userMsgId = 'a2a-u-' + crypto.randomUUID().slice(0, 8);
+    const userMsgId = `a2a-u-${crypto.randomUUID().slice(0, 8)}`;
     const userText = task.history.find((m: any) => m.role === 'user')?.parts?.[0]?.text || '';
     db.addMessage({
       id: userMsgId, chatId: task.contextId, senderType: 'user', senderId: 'a2a-caller',
@@ -241,7 +247,7 @@ export function registerA2ARoutes(app: Express, ctx: A2AContext): void {
     const primary = agents[0];
     res.json(buildAgentCard({
       agentId: primary?.id || 'lingxi',
-      name: '灵犀引擎' + (primary?.displayName ? ` · ${primary.displayName}` : ''),
+      name: `灵犀引擎${primary?.displayName ? ` · ${primary.displayName}` : ''}`,
       description: '本地优先的 AI 助手引擎：9 渠道接入、56 工具、记忆系统、多智能体协作。支持 A2A 协议互操作。',
       url: `${baseUrl(req)}/a2a`,
       version: readVersion(),

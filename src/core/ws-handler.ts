@@ -1,9 +1,9 @@
-import type { MessageRouter } from "./router.js";
-import { canUseAgent } from '../routes/agent-grants.js';
 import type { WebSocket } from "ws";
+import { canUseAgent } from '../routes/agent-grants.js';
 import { dispatchDebateSummary, dispatchRoundtableNext, dispatchVoteSummary, dispatchBrainstormNext } from "./chat-modes.js";
 import { Orchestrator, ORCHESTRATOR_DEFAULT_TIMEOUT_MS, type TaskNode } from "./orchestrator.js";
-import { SubAgentManager } from "./subagent-manager.js";
+import type { MessageRouter } from "./router.js";
+import type { SubAgentManager } from "./subagent-manager.js";
 
 // === 长任务状态追踪（支持断点续做）===
 interface TaskPlan {
@@ -83,7 +83,7 @@ export function handleWSMessage(
   ws?: WebSocket
 ) {
   let event: any;
-  let heartbeatId: ReturnType<typeof setInterval> | undefined;
+  
   try {
     event = JSON.parse(raw.toString());
   } catch {
@@ -190,8 +190,8 @@ export function handleWSMessage(
         break;
       }
 
-      const taskMsgId = 'task-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-      const agentSenderId = 'agent:' + agentId;
+      const taskMsgId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const agentSenderId = `agent:${agentId}`;
 
       // 1. broadcast task start
       broadcast({
@@ -205,7 +205,7 @@ export function handleWSMessage(
       });
 
       // 2. async: plan -> orchestrate -> progress
-      (async () => {
+      void (async () => {
         // ⭐ 停止生成：注册后用户点"停止"可中断整个任务（否则任务无法被停止）
         const taskCtrl = new AbortController();
         registerGeneration(chatId, taskCtrl);
@@ -231,7 +231,7 @@ export function handleWSMessage(
           }, 3000);
           if (taskHeartbeatId.unref) taskHeartbeatId.unref();
 
-          const planPrompt = "你是灵犀引擎的任务规划器。请将以下任务拆分为 2-6 个可执行的子步骤。\n\n任务目标：" + goal + "\n\n要求：\n- 返回纯 JSON 数组，不要有其他文字\n- 每个步骤包含：id（step-1, step-2...）、name（简短名称）、prompt（具体执行指令）、dependsOn（依赖的前置步骤 id 数组，无依赖则为空数组）\n- 步骤之间可以有依赖关系（DAG），无依赖的步骤将并行执行\n- 第一步通常无依赖，最后一步通常是汇总\n\n示例格式：[{\"id\":\"step-1\",\"name\":\"搜索\",\"prompt\":\"搜索XX\",\"dependsOn\":[]},{\"id\":\"step-2\",\"name\":\"分析\",\"prompt\":\"分析结果\",\"dependsOn\":[\"step-1\"]}]\n\n请返回 JSON：";
+          const planPrompt = `你是灵犀引擎的任务规划器。请将以下任务拆分为 2-6 个可执行的子步骤。\n\n任务目标：${goal}\n\n要求：\n- 返回纯 JSON 数组，不要有其他文字\n- 每个步骤包含：id（step-1, step-2...）、name（简短名称）、prompt（具体执行指令）、dependsOn（依赖的前置步骤 id 数组，无依赖则为空数组）\n- 步骤之间可以有依赖关系（DAG），无依赖的步骤将并行执行\n- 第一步通常无依赖，最后一步通常是汇总\n\n示例格式：[{"id":"step-1","name":"搜索","prompt":"搜索XX","dependsOn":[]},{"id":"step-2","name":"分析","prompt":"分析结果","dependsOn":["step-1"]}]\n\n请返回 JSON：`;
 
           // 规划阶段：无工具一次性调用（修复：原先把 planPrompt 传到 generateReply 的 taskGoal 参数位，
           // 被包成"自主执行任务"模式与"只返回 JSON"指令冲突，且会误触发工具循环）
@@ -259,13 +259,13 @@ export function handleWSMessage(
           }
           const seenIds = new Set<string>();
           steps = steps.map((s: any, i: number) => {
-            let id = (typeof s.id === 'string' && s.id.trim()) ? s.id.trim() : ('step-' + (i + 1));
-            while (seenIds.has(id)) id = id + '-' + Math.random().toString(36).slice(2, 5);
+            let id = (typeof s.id === 'string' && s.id.trim()) ? s.id.trim() : (`step-${i + 1}`);
+            while (seenIds.has(id)) id = `${id}-${Math.random().toString(36).slice(2, 5)}`;
             seenIds.add(id);
             return {
               ...s,
               id,
-              name: (typeof s.name === 'string' && s.name.trim()) ? s.name.trim() : ('步骤 ' + (i + 1)),
+              name: (typeof s.name === 'string' && s.name.trim()) ? s.name.trim() : (`步骤 ${i + 1}`),
               dependsOn: Array.isArray(s.dependsOn) ? [...new Set(s.dependsOn.filter((d: any) => typeof d === 'string'))] : [],
             };
           });
@@ -293,7 +293,7 @@ export function handleWSMessage(
             type: "task.progress",
             chatId, from: agentSenderId, msgId: taskMsgId,
             phase: "plan_ready",
-            message: "任务已拆分为 " + steps.length + " 个步骤",
+            message: `任务已拆分为 ${steps.length} 个步骤`,
             step: 0, total: steps.length,
             steps: steps.map((s: any) => ({ id: s.id, name: s.name, dependsOn: s.dependsOn })),
             timestamp: Date.now(),
@@ -314,7 +314,7 @@ export function handleWSMessage(
                 type: "task.progress",
                 chatId, from: agentSenderId, msgId: taskMsgId,
                 phase: "step_start",
-                message: "派发子代理：" + task.name,
+                message: `派发子代理：${task.name}`,
                 step: stepIdx + 1, total: steps.length,
                 stepId: task.id, stepName: task.name,
                 timestamp: Date.now(),
@@ -336,7 +336,7 @@ export function handleWSMessage(
                         type: "task.progress",
                         chatId, from: agentSenderId, msgId: taskMsgId,
                         phase: "subagent_progress",
-                        message: "[子代理] " + step + "：" + status,
+                        message: `[子代理] ${step}：${status}`,
                         step: stepIdx + 1, total: steps.length,
                         stepId: task.id, stepName: task.name,
                         output: output?.slice(0, 800),
@@ -353,7 +353,7 @@ export function handleWSMessage(
                     type: "task.progress",
                     chatId, from: agentSenderId, msgId: taskMsgId,
                     phase: "step_done",
-                    message: "子代理完成：" + task.name,
+                    message: `子代理完成：${task.name}`,
                     step: stepIdx + 1, total: steps.length,
                     stepId: task.id, stepName: task.name,
                     success: true,
@@ -371,13 +371,13 @@ export function handleWSMessage(
 
                 // FIX-SUBAGENT-FALLBACK: 子代理失败不再直接判死 → 回退主对话模型 inline 重试一次。
                 // 根因场景：DEFAULT_MODEL 通道欠费(402)时，第一步子代理必挂并级联跳过全部后续步骤。
-                const subErrText = subResult?.error || ('状态 ' + (subResult?.status || 'unknown'));
+                const subErrText = subResult?.error || (`状态 ${subResult?.status || 'unknown'}`);
                 console.warn('[WS] subagent failed, fallback to main model:', task.id, subErrText);
                 broadcast({
                   type: "task.progress",
                   chatId, from: agentSenderId, msgId: taskMsgId,
                   phase: "subagent_progress",
-                  message: "[子代理] 失败（" + subErrText + "），回退主模型重试",
+                  message: `[子代理] 失败（${subErrText}），回退主模型重试`,
                   step: stepIdx + 1, total: steps.length,
                   stepId: task.id, stepName: task.name,
                   timestamp: Date.now(),
@@ -390,7 +390,7 @@ export function handleWSMessage(
                   type: "task.progress",
                   chatId, from: agentSenderId, msgId: taskMsgId,
                   phase: "subagent_progress",
-                  message: "[子代理] 异常（" + (subErr.message || '未知错误') + "），回退主模型重试",
+                  message: `[子代理] 异常（${subErr.message || '未知错误'}），回退主模型重试`,
                   step: stepIdx + 1, total: steps.length,
                   stepId: task.id, stepName: task.name,
                   timestamp: Date.now(),
@@ -406,7 +406,7 @@ export function handleWSMessage(
               type: "task.progress",
               chatId, from: agentSenderId, msgId: taskMsgId,
               phase: "step_start",
-              message: "执行步骤 " + (stepIdx + 1) + "/" + steps.length + "：" + task.name,
+              message: `执行步骤 ${stepIdx + 1}/${steps.length}：${task.name}`,
               step: stepIdx + 1, total: steps.length,
               stepId: task.id, stepName: task.name,
               timestamp: Date.now(),
@@ -419,7 +419,7 @@ export function handleWSMessage(
               fullPrompt += "\n\n## 前置步骤结果\n";
               for (const [depId, depOutput] of depOutputs) {
                 const depStep = steps.find((s: any) => s.id === depId);
-                fullPrompt += "### " + (depStep?.name || depId) + "\n" + depOutput.slice(0, 3000) + "\n\n";
+                fullPrompt += `### ${depStep?.name || depId}\n${depOutput.slice(0, 3000)}\n\n`;
               }
             }
 
@@ -452,11 +452,11 @@ export function handleWSMessage(
               if (taskCtrl.signal.aborted) {
                 stepResult = "步骤被用户停止中断";
               } else if (abortedByTimeout || signal?.aborted) {
-                stepResult = "步骤执行超时（" + (task.timeout || ORCHESTRATOR_DEFAULT_TIMEOUT_MS) + "ms）被中断";
+                stepResult = `步骤执行超时（${task.timeout || ORCHESTRATOR_DEFAULT_TIMEOUT_MS}ms）被中断`;
               } else {
-                stepResult = "步骤执行失败：" + (stepErr.message || '未知错误');
+                stepResult = `步骤执行失败：${stepErr.message || '未知错误'}`;
               }
-              console.error('[WS] step ' + task.id + ' failed:', stepErr);
+              console.error(`[WS] step ${task.id} failed:`, stepErr);
             }
 
             if (signal) signal.removeEventListener('abort', onAbort);
@@ -465,7 +465,7 @@ export function handleWSMessage(
               type: "task.progress",
               chatId, from: agentSenderId, msgId: taskMsgId,
               phase: "step_done",
-              message: (stepSuccess ? "步骤 " : "步骤失败 ") + (stepIdx + 1) + "：" + task.name,
+              message: `${(stepSuccess ? "步骤 " : "步骤失败 ") + (stepIdx + 1)}：${task.name}`,
               step: stepIdx + 1, total: steps.length,
               stepId: task.id, stepName: task.name,
               success: stepSuccess,
@@ -508,7 +508,7 @@ export function handleWSMessage(
               type: "task.progress",
               chatId, from: agentSenderId, msgId: taskMsgId,
               phase: "step_done",
-              message: "已跳过（依赖失败）：" + sName,
+              message: `已跳过（依赖失败）：${sName}`,
               step: sIdx + 1, total: steps.length,
               stepId: r.id, stepName: sName,
               success: false, skipped: true,
@@ -536,9 +536,9 @@ export function handleWSMessage(
             } else {
               const failed = allResults.filter(r => r.status === 'failed');
               const skipped = allResults.filter(r => r.status === 'skipped');
-              finalResult = "任务部分完成。成功 " + completed.length + "/" + allResults.length + "，失败 " + failed.length + "，跳过 " + skipped.length + "。";
+              finalResult = `任务部分完成。成功 ${completed.length}/${allResults.length}，失败 ${failed.length}，跳过 ${skipped.length}。`;
               if (failed.length > 0) {
-                finalResult += "\n失败步骤：" + failed.map(f => f.id + "(" + (f.error || "") + ")").join(", ");
+                finalResult += `\n失败步骤：${failed.map(f => `${f.id}(${f.error || ""})`).join(", ")}`;
               }
             }
           }
@@ -583,7 +583,7 @@ export function handleWSMessage(
             type: "task.progress",
             chatId, from: agentSenderId, msgId: taskMsgId,
             phase: "failed",
-            message: "任务执行失败：" + (err.message || '未知错误'),
+            message: `任务执行失败：${err.message || '未知错误'}`,
             timestamp: Date.now(),
           });
           broadcast({ type: "agent.streaming.end", chatId, from: agentSenderId, msgId: taskMsgId, error: err.message });
@@ -591,14 +591,14 @@ export function handleWSMessage(
           broadcast({
             type: "message.new", chatId,
             from: agentSenderId, senderId: agentSenderId, senderType: "agent",
-            content: "❌ 任务执行失败：" + (err.message || '未知错误'),
+            content: `❌ 任务执行失败：${err.message || '未知错误'}`,
             msgId: taskMsgId, timestamp: Date.now(),
           });
         } finally {
           if (taskHeartbeatId) clearInterval(taskHeartbeatId);
           unregisterGeneration(chatId, taskCtrl);
         }
-      })();
+      })().catch((err: any) => { console.error('[WS] 任务执行未捕获异常:', err?.message || err); });
       break;
     }
 
@@ -733,12 +733,12 @@ export function processUserMessage(
       // 没有 Agent，回退到普通回复
       const nameOf = (agentId: string) =>
         agents.find((a: any) => a.id === agentId)?.displayName || agentId;
-      const collected = await runResponses(
+      await runResponses(
         chatId, senderId, result.responses, broadcast, router, nameOf, false
       );
     }).catch((err: any) => {
       console.error('[WS] auto-decompose error:', err);
-      try { broadcast({ type: 'error', message: err?.message || '处理失败' }); } catch (_) {}
+      try { broadcast({ type: 'error', message: err?.message || '处理失败' }); } catch {}
     });
     return;
   }
@@ -820,7 +820,7 @@ export function processUserMessage(
         }
   }).catch((err: any) => {
     console.error('[WS] handleIncoming error:', err);
-    try { broadcast({ type: 'error', message: err?.message || '处理失败' }); } catch (_) {}
+    try { broadcast({ type: 'error', message: err?.message || '处理失败' }); } catch {}
   });
 }
 
@@ -840,7 +840,7 @@ async function triggerAgentReply(
   customPrompt?: string,
   bench?: any
 ): Promise<string> {
-  const msgId = 'msg-agent-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+  const msgId = `msg-agent-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   let fullContent = '';
   const agentSenderId = `agent:${agentId}`;
   // ⭐ 停止生成：为本次回复注册 AbortController，stop 指令可中断它
@@ -928,7 +928,7 @@ async function triggerAgentReply(
       if (!ctrl.signal.aborted) {
         console.error(`[WS] Agent ${agentId} generateReply returned empty/failed:`, genErr?.message || '(empty reply)');
         broadcast({ type: 'agent.streaming.end', chatId, from: agentSenderId, msgId, error: genErr?.message || 'AI 未返回有效内容' });
-        broadcast({ type: 'error', message: 'AI 调用失败: ' + (genErr?.message || '未返回有效内容') });
+        broadcast({ type: 'error', message: `AI 调用失败: ${genErr?.message || '未返回有效内容'}` });
       }
       return '';
     }
@@ -973,7 +973,7 @@ async function triggerAgentReply(
     }
     console.error(`[WS] Agent ${agentId} reply failed:`, err);
     // 构建用户可读的错误信息
-    let errorMsg = err.message || '未知错误';
+    const errorMsg = err.message || '未知错误';
     let errorDetail = '';
     if (err.status) {
       errorDetail += `HTTP ${err.status}`;
@@ -983,8 +983,8 @@ async function triggerAgentReply(
       else if (err.status === 429) errorDetail += ' 请求频率超限（Rate Limit）';
       else if (err.status === 500) errorDetail += ' 服务端错误';
     }
-    if (err.error?.message) errorDetail += ' | ' + err.error.message;
-    if (err.code) errorDetail += ' | code: ' + err.code;
+    if (err.error?.message) errorDetail += ` | ${err.error.message}`;
+    if (err.code) errorDetail += ` | code: ${err.code}`;
     // FIX-ALL: never persist error text as agent message; only broadcast
     const fullError = errorDetail ? `${errorMsg} (${errorDetail})` : errorMsg;
     // 流式失败也要关闭打字气泡
@@ -1030,7 +1030,7 @@ async function runResponses(
   const collected: Array<{ agentId: string; agentName: string; content: string }> = [];
   if (!responses || responses.length === 0) return collected;
 
-  // 鈹€鈹€ AI 浣跨敤鏉冩巿鏉冩嫤鎴紙榛樿鎷掔粷锛氭病鏈変富浜哄悓鎰忥紝涓嶅緱璋冪敤浠栦汉 AI锛夆攢鈹€
+  // ── AI 使用权授权拦截（默认拒绝：没有主人同意，不得调用他人 AI）──
   // AI usage grant enforcement (default deny: no owner consent, no call)
   const denied: string[] = [];
   responses = responses.filter((resp: any) => {
@@ -1048,13 +1048,13 @@ async function runResponses(
             ? '\u8be5 AI \u7684\u6388\u6743\u7533\u8bf7\u6b63\u5728\u7b49\u5f85\u4e3b\u4eba\u540c\u610f'
             : '\u8be5 AI \u5c1a\u672a\u6388\u6743\u7ed9\u4f60\u4f7f\u7528',
         });
-      } catch (_e) { /* broadcast failure must not affect enforcement */ }
+      } catch { /* broadcast failure must not affect enforcement */ }
       return false;
     }
     return true;
   });
   if (denied.length > 0) {
-    console.warn('[grants] blocked agent(s) in chat ' + chatId + ': ' + denied.join(','));
+    console.warn(`[grants] blocked agent(s) in chat ${chatId}: ${denied.join(',')}`);
   }
   if (responses.length === 0) return collected;
 

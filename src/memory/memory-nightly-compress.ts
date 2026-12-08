@@ -5,7 +5,7 @@
  */
 
 import { getDB } from '../storage/db.js';
-import { globalImportanceScorer, ScoredFact, inferEntityType } from './memory-importance.js';
+import { globalImportanceScorer, inferEntityType, type ScoredFact } from './memory-importance.js';
 import { globalDedup } from './semantic-dedup.js';
 
 export interface CompressionResult {
@@ -234,7 +234,7 @@ export class NightlyCompressor {
     keptKeys: string[],
     removedKeys: string[],
     summaryText: string,
-    summaryVector: number[] | null
+    _summaryVector: number[] | null
   ): Promise<void> {
     const db = getDB();
     
@@ -257,7 +257,7 @@ export class NightlyCompressor {
       
       // 追加摘要到 memory_summary
       const newSummary = existingSummary 
-        ? existingSummary + '\n\n' + summaryText
+        ? `${existingSummary}\n\n${summaryText}`
         : summaryText;
       
       db.run(
@@ -283,7 +283,7 @@ export class NightlyCompressor {
       }
       
       const newSummary = existingSummary 
-        ? existingSummary + '\n\n' + summaryText
+        ? `${existingSummary}\n\n${summaryText}`
         : summaryText;
       
       db.run(
@@ -355,7 +355,7 @@ export function registerNightlyCompressionJob(hour: number = 3): void {
   if (nightlyTimer) return;
   const arm = () => {
     const delay = msUntilHour(hour);
-    nightlyTimer = setTimeout(async () => {
+    nightlyTimer = setTimeout(() => { void (async () => {
       try {
         await runNightlyCompression();
       } catch (e) {
@@ -363,7 +363,7 @@ export function registerNightlyCompressionJob(hour: number = 3): void {
       } finally {
         arm();
       }
-    }, delay);
+    })(); }, delay);
     const at = new Date(Date.now() + delay).toLocaleString("zh-CN");
     console.log(`[NightlyCompress] next run at ${at}`);
   };

@@ -126,7 +126,7 @@ export function renderMetrics(): string {
     }
     lines.push(`${name} ${v}`);
   }
-  return lines.join('\n') + '\n';
+  return `${lines.join('\n')}\n`;
 }
 
 /** Express 中间件：记录 http 请求耗时与状态码（METRICS_ENABLED=false 时零开销跳过） */

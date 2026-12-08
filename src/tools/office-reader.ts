@@ -16,24 +16,6 @@ function decompressPdfStream(buf: Buffer, filter: string): Buffer {
   } catch { return buf; }
 }
 
-function pdfFindObjects(buffer: Buffer): Map<number, { offset: number }> {
-  const objs = new Map<number, { offset: number }>();
-  // 简单 xref 表解析
-  const text = buffer.toString('latin1');
-  const xrefMatch = text.match(/startxref\s*(\d+)/);
-  if (!xrefMatch) return objs;
-  const xrefOffset = parseInt(xrefMatch[1]);
-  const xrefSection = text.substring(xrefOffset);
-  // 解析 xref table: "0000000001 00000 n" 格式
-  const xrefLines = xrefSection.match(/xref[\s\S]*?trailer/i) || [];
-  const entryRegex = /(\d{10}) (\d{5}) ([nf])/g;
-  let m;
-  while ((m = entryRegex.exec(xrefLines[0] || '')) !== null) {
-    const offset = parseInt(m[1]);
-    if (offset > 0 && offset < buffer.length) objs.set(offset, { offset });
-  }
-  return objs;
-}
 
 function pdfExtractTextFromStream(streamData: Buffer): string {
   const text = streamData.toString('latin1');
@@ -43,7 +25,7 @@ function pdfExtractTextFromStream(streamData: Buffer): string {
   const tjRegex = /\(([^)]*(?:\\.[^)]*)*)\)\s*Tj/g;
   let m;
   while ((m = tjRegex.exec(text)) !== null) {
-    let t = m[1].replace(/\\([()\\])/g, '$1').replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t');
+    const t = m[1].replace(/\\([()\\])/g, '$1').replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t');
     if (t.trim()) parts.push(t);
   }
 
@@ -54,7 +36,7 @@ function pdfExtractTextFromStream(streamData: Buffer): string {
     const strRegex = /\(([^)]*(?:\\.[^)]*)*)\)/g;
     let s;
     while ((s = strRegex.exec(inner)) !== null) {
-      let t2 = s[1].replace(/\\([()\\])/g, '$1');
+      const t2 = s[1].replace(/\\([()\\])/g, '$1');
       if (t2.trim()) parts.push(t2);
     }
   }
@@ -62,7 +44,7 @@ function pdfExtractTextFromStream(streamData: Buffer): string {
   // ': (text) ' — 简写
   const quoteRegex = /'([^']*(?:\\.[^']*)*)'/g;
   while ((m = quoteRegex.exec(text)) !== null) {
-    let t3 = m[1].replace(/\\/g, '');
+    const t3 = m[1].replace(/\\/g, '');
     if (t3.trim() && t3.length < 500) parts.push(t3);
   }
 

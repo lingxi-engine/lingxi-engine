@@ -8,14 +8,39 @@
  * BUG-3: manager.update 变 async 后调用点漏 await → 异常被静默吞掉
  * BUG-4: parseResponse 贪婪正则 → 真实 LLM 输出带围栏时静默降级为「无冲突」
  */
+import { readFileSync, readdirSync, statSync, existsSync } from 'fs';
+import { join, relative } from 'path';
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'fs';
-import { join } from 'path';
 
 const ROOT = join(__dirname, '..', '..', '..');
 
 function readSrc(rel: string): string {
   return readFileSync(join(ROOT, rel), 'utf8');
+}
+
+/**
+ * 生产代码里所有 .ts 文件（返回相对 ROOT 的 POSIX 路径）。
+ * 排除 node_modules / dist / 隐藏目录 / 测试目录 / *.test.ts / *.d.ts。
+ *
+ * 为什么需要它：BUG-3 守卫原本硬编码 3 个路由文件（agent.ts / auth-main.ts / auth.ts），
+ * 2026-12-08 这 3 个文件随死路由清理被删除，守卫差一点跟着一起消失（读文件直接 ENOENT）。
+ * 改成「全仓库扫描 + 只筛出真正含调用点的文件」后，
+ * 任何新增的 manager.update 调用点都会自动进入守卫范围。
+ */
+function prodTsFiles(): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of readdirSync(dir)) {
+      if (e === 'node_modules' || e === 'dist' || e === '__tests__' || e === '__mocks__' || e.startsWith('.')) continue;
+      const p = join(dir, e);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (p.endsWith('.ts') && !p.endsWith('.d.ts') && !p.endsWith('.test.ts') && !p.endsWith('.spec.ts')) out.push(p);
+    }
+  };
+  walk(join(ROOT, 'src'));
+  const entry = join(ROOT, 'index.ts');
+  if (existsSync(entry)) out.push(entry);
+  return out.map(p => relative(ROOT, p).replace(/\\/g, '/'));
 }
 
 describe('BUG-1: db.ts 中 markDirty() 不得混入 SQL 字符串', () => {
@@ -32,7 +57,7 @@ describe('BUG-1: db.ts 中 markDirty() 不得混入 SQL 字符串', () => {
         offenders.push(`line ${i + 1}: prev=[${prev}] cur=[${lines[i].trim()}]`);
       }
     }
-    expect(offenders, 'markDirty() 被写进了 SQL 模板字符串:\n' + offenders.join('\n')).toEqual([]);
+    expect(offenders, `markDirty() 被写进了 SQL 模板字符串:\n${offenders.join('\n')}`).toEqual([]);
   });
 
   it('lan_group_members 插入语句结构完整', () => {
@@ -119,20 +144,29 @@ describe('BUG-4: extractJsonObject 必须稳健处理真实 LLM 输出', () => {
   });
 });
 
-describe('BUG-3: manager.update 的所有调用点必须 await', () => {
-  const files = ['src/routes/agent.ts', 'src/routes/auth-main.ts', 'src/routes/auth.ts'];
+describe('BUG-3: manager.update 的所有调用点必须 await 或显式 .catch', () => {
+  // 2026-12-08：守卫从「硬编码 3 个路由文件」升级为「全仓库扫描生产代码」。
+  // 原先盯的 agent.ts / auth-main.ts / auth.ts 属于死路由，已删除；
+  // 若不改，这里会因 ENOENT 直接失败，等于回归守卫随文件一起消失。
+  const files = prodTsFiles().filter(f => /manager\.update\s*\(/.test(readSrc(f)));
 
-  it('每个 manager.update 调用点都带 await', () => {
+  it('守卫自身没失效（至少能找到一个调用点）', () => {
+    expect(files.length, '全仓库找不到任何 manager.update 调用点，守卫扫描范围可能坏了').toBeGreaterThan(0);
+  });
+
+  it('每个 manager.update 调用点都带 await 或显式 .catch/.then', () => {
     const offenders: string[] = [];
     for (const f of files) {
       const lines = readSrc(f).split(/\r?\n/);
       lines.forEach((l, i) => {
-        if (/manager\.update\s*\(/.test(l) && !/await\s+manager\.update\s*\(/.test(l)) {
-          offenders.push(`${f}:${i + 1} ${l.trim()}`);
-        }
+        if (!/manager\.update\s*\(/.test(l)) return;
+        if (/await\s+[\w.]*manager\.update\s*\(/.test(l)) return;
+        // 有 .catch/.then 说明 rejection 已被显式处理，不属于「静默吞掉」
+        if (/\.(catch|then)\s*\(/.test(l)) return;
+        offenders.push(`${f}:${i + 1} ${l.trim()}`);
       });
     }
-    expect(offenders, '漏 await 会让异常变成 unhandled rejection:\n' + offenders.join('\n')).toEqual([]);
+    expect(offenders, `漏 await 又没 .catch，异常会变成 unhandled rejection:\n${offenders.join('\n')}`).toEqual([]);
   });
 
   it('含 await 的调用点所在 handler 必须是 async', () => {
@@ -140,7 +174,7 @@ describe('BUG-3: manager.update 的所有调用点必须 await', () => {
     for (const f of files) {
       const lines = readSrc(f).split(/\r?\n/);
       lines.forEach((l, i) => {
-        if (!/await\s+manager\.update\s*\(/.test(l)) return;
+        if (!/await\s+[\w.]*manager\.update\s*\(/.test(l)) return;
         for (let j = i; j >= 0; j--) {
           if (/^\s*(router|app)\.(get|post|put|patch|delete)\s*\(/.test(lines[j])) {
             if (!/async\s*\(/.test(lines[j])) {
@@ -151,6 +185,6 @@ describe('BUG-3: manager.update 的所有调用点必须 await', () => {
         }
       });
     }
-    expect(offenders, '非 async handler 里出现 await 是语法错误:\n' + offenders.join('\n')).toEqual([]);
+    expect(offenders, `非 async handler 里出现 await 是语法错误:\n${offenders.join('\n')}`).toEqual([]);
   });
 });

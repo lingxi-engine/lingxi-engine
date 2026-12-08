@@ -154,7 +154,7 @@ export class DebugPanel {
   private truncate(obj: any, maxLen = 500): any {
     const str = JSON.stringify(obj);
     if (str.length <= maxLen) return obj;
-    return str.slice(0, maxLen) + '...';
+    return `${str.slice(0, maxLen)}...`;
   }
 
   /**

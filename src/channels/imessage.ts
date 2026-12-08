@@ -4,10 +4,10 @@
  * 接收消息需要使用 macOS 的 Messages app + AppleScript 监控
  */
 
-import { MessageRouter } from '../core/router.js';
-import { AgentManager } from '../agents/manager.js';
-import { DB } from '../storage/db.js';
 import { exec, execFile } from 'child_process';
+import type { AgentManager } from '../agents/manager.js';
+import type { MessageRouter } from '../core/router.js';
+import type { DB } from '../storage/db.js';
 
 export interface IMessageConfig {
   appleScript: string;      // AppleScript 脚本路径

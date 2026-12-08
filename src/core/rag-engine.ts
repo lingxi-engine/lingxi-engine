@@ -3,7 +3,7 @@
  * v2: 语义分块 + 混合检索 + 重排序
  */
 
-import OpenAI from "openai";
+import type OpenAI from "openai";
 
 export interface RAGDocument {
   id: string;
@@ -350,7 +350,7 @@ export class RAGEngine {
       const response = await client.chat.completions.create({ model, messages: [{ role: 'user', content: fullPrompt }], temperature: options?.temperature ?? 0.3, max_tokens: options?.maxTokens ?? 2048 });
       return { answer: response.choices[0].message.content || '', sources: searchResults.map(r => ({ docId: r.docId, docTitle: r.docTitle, chunkContent: r.content.slice(0, 200), score: r.score })), contextUsed: searchResults.length };
     } catch (err: any) {
-      return { answer: '生成回答时出错: ' + err.message, sources: [], contextUsed: 0 };
+      return { answer: `生成回答时出错: ${err.message}`, sources: [], contextUsed: 0 };
     }
   }
 

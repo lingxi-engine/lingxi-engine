@@ -9,6 +9,8 @@
  *   await runOnboarding({ aiHub, requireAll: false });
  */
 
+import { existsSync, readFileSync } from 'fs';
+import { join } from 'path';
 import type { AIHub } from '../ai/hub.js';
 
 export interface OnboardingCheck {
@@ -35,7 +37,7 @@ export interface OnboardingReport {
 
 const mask = (s: string | undefined): string => {
   if (!s) return '(未设置)';
-  return s.length <= 10 ? s.slice(0, 3) + '***' : s.slice(0, 8) + '***';
+  return s.length <= 10 ? `${s.slice(0, 3)}***` : `${s.slice(0, 8)}***`;
 };
 
 /** 检测 1：.env 文件存在且可读 */
@@ -43,8 +45,6 @@ function checkEnvFile(): OnboardingCheck {
   const id = 'env_file';
   const name = '.env 配置文件';
   try {
-    const { existsSync, readFileSync } = require('fs');
-    const { join } = require('path');
     const envPath = join(process.cwd(), '.env');
     if (!existsSync(envPath)) {
       return {
@@ -73,7 +73,7 @@ function checkApiKey(): OnboardingCheck {
   if (found.length === 0) {
     return {
       id, name, ok: false,
-      fix: '在 .env 中配置至少一个 API Key（如 DEEPSEEK_API_KEY=sk-...）。支持: ' + keyVars.join(' / '),
+      fix: `在 .env 中配置至少一个 API Key（如 DEEPSEEK_API_KEY=sk-...）。支持: ${keyVars.join(' / ')}`,
     };
   }
   return { id, name, ok: true, detail: `已配置: ${found.join(', ')}（值: ${found.map(k => mask(process.env[k])).join(' / ')}）` };
@@ -125,7 +125,7 @@ async function checkBrowser(): Promise<OnboardingCheck> {
   try {
     const puppeteer = await import('puppeteer');
     if (!puppeteer) throw new Error('puppeteer 未安装');
-    return { id, name, ok: true, detail: `puppeteer ${ (puppeteer as any).default?.version || '已安装' }` };
+    return { id, name, ok: true, detail: `puppeteer ${(puppeteer as any).default?.version || '已安装'}` };
   } catch {
     return {
       id, name, ok: false,
@@ -155,7 +155,7 @@ export async function runOnboarding(opts: { aiHub?: AIHub; requireAll?: boolean 
   console.log('╚════════════════════════════════════════════════════════════╝');
   for (const c of checks) {
     const icon = c.ok ? '✅' : '❌';
-    console.log(`  ${icon} ${c.name}${c.detail ? ' — ' + c.detail : ''}`);
+    console.log(`  ${icon} ${c.name}${c.detail ? ` — ${c.detail}` : ''}`);
     if (!c.ok && c.fix) console.log(`     ↳ 修复指引: ${c.fix}`);
   }
   console.log(`  ── ${passed}/${checks.length} 项通过${fatal ? ' ⚠️ 存在致命项，AI 对话不可用' : ''}`);

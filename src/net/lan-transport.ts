@@ -9,11 +9,10 @@
  * 真正的信任关系由上层好友/群组握手建立，传输层只负责把请求可靠地送达邻居。
  */
 
-import type { LanPeer } from './lan-discovery.js';
-import { getLanInstanceId } from './lan-discovery.js';
 import { createHmac } from 'crypto';
-import { timingSafeTokenEqual } from '../security/token-compare.js';
 import { isMeshConnected, sendLanRpc } from '../core/instance-mesh.js';
+import { timingSafeTokenEqual } from '../security/token-compare.js';
+import { getLanInstanceId, type LanPeer } from './lan-discovery.js';
 
 /** 协议标识头 */
 const PROTO_HEADER = 'x-lingxi-lan-proto';
@@ -47,7 +46,7 @@ export function neutralizeAutoLanSecret(envText: string): { text: string; migrat
     const isAuto = j >= 0 && /Auto-generated on first boot \(P1-B/.test(lines[j]);
     if (!isAuto) continue; // 用户手动设置的共享密钥，保留
     lines[j] = '# [migrated 2026-11-18] 原 P1-B 自动生成的 per-instance 密钥已停用（跨引擎 HMAC 必失败）。';
-    lines[i] = '# 如需私有局域网鉴权：在所有引擎手动设置相同的 LAN_SECRET=<共享密钥>。' + eol + 'LAN_LOCAL_SECRET=' + m[1];
+    lines[i] = `# 如需私有局域网鉴权：在所有引擎手动设置相同的 LAN_SECRET=<共享密钥>。${eol}LAN_LOCAL_SECRET=${m[1]}`;
     migrated = true;
   }
   return { text: migrated ? lines.join(eol) : envText, migrated };
@@ -110,7 +109,7 @@ export async function sendToPeer<T = any>(
       const timestamp = Date.now().toString();
       const nonce = randomBytes(16).toString('hex');
       const payload = JSON.stringify(body);
-      const sig = createHmac('sha256', secret).update(timestamp + ':' + nonce + ':' + path + ':' + payload).digest('hex');
+      const sig = createHmac('sha256', secret).update(`${timestamp}:${nonce}:${path}:${payload}`).digest('hex');
       headers[SECRET_HEADER] = sig;
       headers['x-lingxi-ts'] = timestamp;
       headers[NONCE_HEADER] = nonce;
@@ -177,7 +176,7 @@ export async function getFromPeer<T = any>(
     const { createHmac, randomBytes } = await import('crypto');
     const timestamp = Date.now().toString();
     const nonce = randomBytes(16).toString('hex');
-    const sig = createHmac('sha256', secret).update(timestamp + ':' + nonce + ':' + path + ':').digest('hex');
+    const sig = createHmac('sha256', secret).update(`${timestamp}:${nonce}:${path}:`).digest('hex');
     headers[SECRET_HEADER] = sig;
     headers['x-lingxi-ts'] = timestamp;
     headers[NONCE_HEADER] = nonce;
@@ -244,7 +243,7 @@ export function verifyLanRequest(req: any, res: any): string | null {
     const body = req.method === 'GET' ? '' : (typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
     const reqPath = req.path || req.url || '';
     // ESM 修复(2026-09-14): createHmac 改用文件顶部 import
-    const expectedSig = createHmac('sha256', secret).update(timestamp + ':' + nonce + ':' + reqPath + ':' + body).digest('hex');
+    const expectedSig = createHmac('sha256', secret).update(`${timestamp}:${nonce}:${reqPath}:${body}`).digest('hex');
     if (!timingSafeTokenEqual(String(provided), expectedSig)) {
       res.status(403).json({ error: '局域网签名校验失败' });
       return null;

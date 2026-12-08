@@ -42,7 +42,7 @@ export class STTManager {
     try {
       const ext = mimeType.includes('webm') ? 'webm' : mimeType.includes('wav') ? 'wav' : 'mp3';
       const audioBuffer = Buffer.from(audioBase64, 'base64');
-      const boundary = '----FormBoundary' + Math.random().toString(36).slice(2);
+      const boundary = `----FormBoundary${Math.random().toString(36).slice(2)}`;
       const body = Buffer.concat([
         Buffer.from(`--${boundary}\r\n`),
         Buffer.from(`Content-Disposition: form-data; name="model"\r\n\r\n`),
@@ -77,7 +77,7 @@ export class STTManager {
     try {
       writeFileSync(tmpFile, Buffer.from(audioBase64, 'base64'));
       return await new Promise((resolve) => {
-        execFile('whisper-cli', ['-m', modelPath, '-l', 'zh', '-f', tmpFile, '--output-txt', '--output-file', tmpFile + '.txt'], { timeout: 120000 }, (err: any, stdout: string) => {
+        execFile('whisper-cli', ['-m', modelPath, '-l', 'zh', '-f', tmpFile, '--output-txt', '--output-file', `${tmpFile}.txt`], { timeout: 120000 }, (err: any, stdout: string) => {
           try { unlinkSync(tmpFile); } catch {}
           if (err) { resolve({ ok: false, error: `whisper-cli 错误: ${err.message}。请安装 whisper.cpp` }); return; }
           try {

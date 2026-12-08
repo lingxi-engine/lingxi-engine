@@ -3,10 +3,10 @@
  * 支持微信公众号和企业微信两种模式
  */
 
-import { MessageRouter } from '../core/router.js';
-import { AgentManager } from '../agents/manager.js';
-import { DB } from '../storage/db.js';
 import { createHash } from 'crypto';
+import type { AgentManager } from '../agents/manager.js';
+import type { MessageRouter } from '../core/router.js';
+import type { DB } from '../storage/db.js';
 
 export interface WeChatConfig {
   mode: 'mp' | 'wecom';    // 公众号 or 企业微信
@@ -83,7 +83,7 @@ export class WeChatAdapter {
         if (!agent) return this.formatReply(fromUser, 'AI 智能体未配置');
         
         try {
-          const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, 'wechat-' + body.MsgId);
+          const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, `wechat-${body.MsgId}`);
           if (reply) return this.formatReply(fromUser, reply);
         } catch (err: any) {
           console.error('[WeChat] 回复失败:', err.message);
@@ -109,7 +109,7 @@ export class WeChatAdapter {
         if (!agent) return 'success';
         
         try {
-          const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, 'wecom-' + body.MsgId);
+          const reply = await this.router.generateReply(chatId, agent.agent_id || agent.id, `wecom-${body.MsgId}`);
           if (reply) await this.sendWecomReply(fromUser, reply);
         } catch (err: any) {
           console.error('[WeChat] 企业微信回复失败:', err.message);

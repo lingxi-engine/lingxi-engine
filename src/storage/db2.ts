@@ -2,10 +2,9 @@
  * SQLite (better-sqlite3) - 高性能持久化层
  * 替代 sql.js 的全量导出落盘，支持索引、事务、WAL 模式
  */
-import Database from 'better-sqlite3';
-import bcrypt from 'bcryptjs';
 import * as fs from 'fs';
 import * as path from 'path';
+import Database from 'better-sqlite3';
 
 let _db: Database.Database | null = null;
 let _dbPath: string = '';
@@ -71,7 +70,7 @@ export async function initDB(dbPath: string) {
   try {
     const _schemaStatus = runMigrations({ autoAddMissingColumns: true, failFast: false });
     if (_schemaStatus.drift.length) console.warn('[schema] 迁移后仍有漂移:', JSON.stringify(_schemaStatus.drift));
-    else console.log('[schema] ✅ 迁移账本一致 · 漂移 0 处 · checksum=' + _schemaStatus.checksum);
+    else console.log(`[schema] ✅ 迁移账本一致 · 漂移 0 处 · checksum=${_schemaStatus.checksum}`);
   } catch (e: any) { console.error('[schema] runMigrations 失败:', e.message); }
 
   // 重建去重索引
@@ -106,7 +105,7 @@ export function sanitizeMemoryInput(text: string): string {
 export function trimMemoryText(text: string, maxLen: number = 2000): string {
   if (text.length <= maxLen) return text;
   const headLen = Math.floor(maxLen * 0.25);
-  return text.slice(0, headLen) + '\n…\n' + text.slice(-(maxLen - headLen));
+  return `${text.slice(0, headLen)}\n…\n${text.slice(-(maxLen - headLen))}`;
 }
 
 // ===== 作废机制（保持兼容）=====
@@ -160,7 +159,7 @@ export function isRevocationText(text: string): boolean {
 }
 
 function revokedId(): string {
-  return 'rev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  return `rev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export function revokeMemoryPattern(
@@ -265,14 +264,14 @@ function _dbInit(db: Database.Database) {
       agent_id TEXT,
       created_at INTEGER NOT NULL,
       email_verified INTEGER NOT NULL DEFAULT 0,
-      password_hash TEXT NOT NULL DEFAULT "",
-      status TEXT NOT NULL DEFAULT "offline",
+      password_hash TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'offline',
       legacy_user_id TEXT,
       invite_code TEXT,
       updated_at INTEGER NOT NULL DEFAULT 0,
       last_active_at INTEGER,
-      avatar_url TEXT DEFAULT "",
-      bio TEXT DEFAULT ""
+      avatar_url TEXT DEFAULT '',
+      bio TEXT DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS agents (
@@ -611,7 +610,7 @@ function _dbInit(db: Database.Database) {
     if (!row || row.seq < 9999) {
       db.prepare(`INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES ('users', 9999)`).run();
     }
-  } catch (_e) { /* ignore */ }
+  } catch { /* ignore */ }
 }
 
 // 迁移系统（简化版，保持兼容）
@@ -720,7 +719,7 @@ export function listUsers() {
 
 export function searchUsers(keyword: string, limit: number = 50): any[] {
   if (!_db) return [];
-  const like = '%' + keyword + '%';
+  const like = `%${keyword}%`;
   return _db.prepare(
     `SELECT id, numeric_id, display_name FROM users WHERE display_name LIKE ? OR CAST(numeric_id AS TEXT) LIKE ? LIMIT ?`
   ).all(like, like, limit);
@@ -820,11 +819,11 @@ export function appendMemorySummary(agentId: string, newContent: string) {
 
   const known = listRevokedPatterns(null, agentId);
   const allPatterns = Array.from(new Set([...known, ...revokedPatterns]));
-  let base = allPatterns.length > 0 ? applyRevocations(existing, allPatterns) : existing;
+  const base = allPatterns.length > 0 ? applyRevocations(existing, allPatterns) : existing;
 
   if (base.includes(safeContent)) return;
 
-  const updated = base ? base + '\n' + safeContent : safeContent;
+  const updated = base ? `${base}\n${safeContent}` : safeContent;
   const trimmed = trimMemoryText(updated, 2000);
   _db.prepare(`UPDATE agents SET memory_summary = ? WHERE id = ?`).run(trimmed, agentId);
   markDirty();
@@ -989,7 +988,7 @@ export function sendFriendRequest(fromUserId: string, toUserId: string, message:
   }
 
   const now = Date.now();
-  const id = 'friend-' + now + '-' + Math.random().toString(36).slice(2, 6);
+  const id = `friend-${now}-${Math.random().toString(36).slice(2, 6)}`;
   
   let existingRow = _db.prepare(`SELECT id, status FROM friendships WHERE from_user_id = ? AND to_user_id = ?`).get(fromUserId, toUserId);
   if (!existingRow) {
@@ -1015,11 +1014,11 @@ export function getLanRemoteIdentity(userId: string) {
 }
 
 // 需要补充的其他函数占位（保持接口兼容）
-export function getFriendships(userId: string) { return []; }
-export function acceptFriendRequest(friendshipId: string) { }
-export function rejectFriendRequest(friendshipId: string) { }
-export function blockFriendship(friendshipId: string) { }
-export function removeFriendship(userId1: string, userId2: string) { }
+export function getFriendships(_userId: string) { return []; }
+export function acceptFriendRequest(_friendshipId: string) { }
+export function rejectFriendRequest(_friendshipId: string) { }
+export function blockFriendship(_friendshipId: string) { }
+export function removeFriendship(_userId1: string, _userId2: string) { }
 
 // ===== 导出查询辅助 =====
 export function queryAll(sql: string, params: any[] = []): any[][] {

@@ -38,7 +38,7 @@ export class GoalTracker {
    */
   static create(projectId: string, title: string, acceptanceCriteria?: string, parentId?: string): ProjectGoal {
     const db = getDB();
-    const id = 'goal-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+    const id = `goal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     const maxOrder = GoalTracker.list(projectId).length;
     
     db.run(
@@ -122,7 +122,7 @@ export class GoalTracker {
     if (fields.acceptanceCriteria !== undefined) { sets.push('acceptance_criteria = ?'); vals.push(fields.acceptanceCriteria); }
     if (fields.status !== undefined) {
       sets.push('status = ?'); vals.push(fields.status);
-      if (fields.status === 'done') sets.push('done_at = ?'), vals.push(Date.now());
+      if (fields.status === 'done') { sets.push('done_at = ?'); vals.push(Date.now()); }
       else sets.push('done_at = NULL');
     }
     if (sets.length === 0) return true;

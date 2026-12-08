@@ -12,22 +12,13 @@
  *   - 连续可重试失败超过上限才置 ai_errors，且不立即放弃（由 autonomy 续跑兜底）
  *   - 致命错误（400/401/403/404/410/422）立刻停，避免无意义空转
  */
-import type { ToolDefinition, ToolCallRequest, ToolCallResult } from "./types.js";
-import {
-  isRecord,
-  isToolCallInMessage,
-  hasToolCalls,
-  safeJsonParse,
-} from "./types.js";
-import { setDelegateContext } from "./builtin.js";
-import { UsageTracker } from "../core/usage-tracker.js";
+import "../core/autonomy.js";
 import { estimateMessagesTokens } from "../core/compaction.js";
-import type { ToolRegistry } from "./registry.js";
-import {
-  isRetryableError,
-  backoffDelayMs,
-} from "../core/autonomy.js";
 import { runWithRetry, retryBudgetFromEnv, describeRetryEvents } from "../core/retry-coordinator.js";
+import { UsageTracker } from "../core/usage-tracker.js";
+import { setDelegateContext } from "./builtin.js";
+import type { ToolRegistry } from "./registry.js";
+import { isToolCallInMessage, safeJsonParse, type ToolDefinition, type ToolCallRequest, type ToolCallResult } from "./types.js";
 
 // ═══════════════════════════════════════════════
 // 类型定义
@@ -151,28 +142,6 @@ const AI_RETRY_PER_ITER = parseInt(process.env.AI_RETRY_PER_ITER || '4', 10);
 /** 连续多少轮都遇到可重试错误才判定 ai_errors（比旧版的 5 更宽松） */
 const AI_ERROR_ROUNDS_LIMIT = parseInt(process.env.AI_ERROR_ROUNDS_LIMIT || '8', 10);
 
-/** 可中断的 sleep：abort 立刻醒，不浪费剩余退避时间 */
-function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => {
-    if (signal?.aborted) return resolve();
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-/** 判断是否为"压缩类"工具结果需要高亮 */
-function isCompactionTool(name: string): boolean {
-  return /compact|summar/i.test(name);
-}
-
 export function isSearchTool(name: string): boolean {
   return /search|scrape|fetch|browse|web/i.test(name);
 }
@@ -227,7 +196,7 @@ export function extractToolCallsFromText(text: string): ParsedToolCall[] {
           if (pn) args[pn] = pv;
         }
       }
-      out.push({ id: 'call-' + Math.random().toString(36).slice(2), name, arguments: args });
+      out.push({ id: `call-${Math.random().toString(36).slice(2)}`, name, arguments: args });
     }
   }
   return out;
@@ -271,12 +240,17 @@ async function requestCompletion(
   // 流式：拼装成非流式结构返回给上层统一处理
   let content = '';
   let reasoning = '';
+  // 2026-12-08 FIX-RC-STREAM：流式下模型可能只给空串 reasoning_content，旧实现用 truthy 判断会
+  // 把字段整个丢掉，下一轮回传时 DeepSeek thinking 直接 400（缺字段）。只要流里出现过该字段
+  // （哪怕空串）就原样写回历史。
+  let sawReasoningField = false;
   const toolAcc: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> = [];
   const callIdx = new Map<number, number>();
   for await (const chunk of resp) {
     const delta = chunk.choices?.[0]?.delta;
     if (!delta) continue;
     const r = (delta as any)?.reasoning_content ?? (delta as any)?.reasoning;
+    if (r !== undefined && r !== null) sawReasoningField = true;
     if (r) { reasoning += r; if (onThink) onThink(r); }
     if (delta.content) { content += delta.content; if (onChunk) onChunk(delta.content); }
     if (Array.isArray(delta.tool_calls)) {
@@ -284,7 +258,7 @@ async function requestCompletion(
         const idx = typeof tc.index === 'number' ? tc.index : 0;
         if (!callIdx.has(idx)) {
           callIdx.set(idx, toolAcc.length);
-          toolAcc.push({ id: tc.id || 'call-' + idx + '-' + Math.random().toString(36).slice(2), type: 'function', function: { name: '', arguments: '' } });
+          toolAcc.push({ id: tc.id || `call-${idx}-${Math.random().toString(36).slice(2)}`, type: 'function', function: { name: '', arguments: '' } });
         }
         const slot = toolAcc[callIdx.get(idx)!];
         if (tc.id) slot.id = tc.id;
@@ -294,7 +268,7 @@ async function requestCompletion(
     }
   }
   return {
-    choices: [{ message: { role: 'assistant', content, tool_calls: toolAcc.length ? toolAcc : undefined, ...(reasoning ? { reasoning_content: reasoning } : {}) } }],
+    choices: [{ message: { role: 'assistant', content, tool_calls: toolAcc.length ? toolAcc : undefined, ...(sawReasoningField ? { reasoning_content: reasoning } : {}) } }],
     usage: (resp as any).usage,
   };
 }
@@ -309,14 +283,140 @@ const SEARCH_CALL_LIMIT = 4;
 /** 上下文超预算时保留的最近消息条数（通常 = 最近几轮的 assistant/tool 对） */
 const KEEP_RECENT_ON_OVERFLOW = 8;
 
+/**
+ * 修复 tool_calls / tool 消息配对（2026-12-02 修复）
+ *
+ * OpenAI 兼容接口的硬性约束：
+ *   1) 每条 role='tool' 的消息，其 tool_call_id 必须能追溯到前面某条
+ *      assistant.tool_calls 中声明的 id；
+ *   2) assistant.tool_calls 中声明的每个 id，都必须有对应的 tool 结果。
+ *
+ * 上下文压缩/裁剪一旦切断配对，接口就会返回
+ *   400 Invalid request: tool_call_id ... is not found
+ * 这里做双向修复：丢弃孤儿 tool 消息、补齐缺失的工具结果。
+ */
+export function repairToolPairs(messages: ChatMessage[]): ChatMessage[] {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+
+  const out: ChatMessage[] = [];
+  let pending: string[] = [];
+
+  // id 归一化：容忍前后空格（DB 持久化 / 模型输出偶发），避免「声明与结果对不上」被误判成孤儿
+  const normId = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+
+  const flushMissing = () => {
+    for (const id of pending) {
+      out.push({
+        role: 'tool',
+        tool_call_id: id,
+        name: 'omitted',
+        content: '[该工具结果已因上下文压缩省略，如需详情请重新调用工具]',
+      });
+    }
+    pending = [];
+  };
+
+  for (const m of messages) {
+    if (!m || typeof m !== 'object') continue;
+
+    if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length) {
+      flushMissing();
+      // 2026-12-08 FIX-TC-SANITIZE：id 缺失/空串/重复的 tool_call 会让接口直接 400
+      // （Invalid request: tool_call_id ... is not found），旧实现只跳过登记、仍把原消息发出去。
+      // 这里就地清洗：非法项剔除、重复项去重；一条都不剩就退化成普通 assistant 消息。
+      const seen = new Set<string>();
+      const valid = (m.tool_calls as any[]).filter(tc => {
+        const id = normId(tc?.id);
+        if (!id || seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      if (valid.length !== m.tool_calls.length) {
+        const cleaned: any = { ...m };
+        if (valid.length) cleaned.tool_calls = valid;
+        else delete cleaned.tool_calls;
+        out.push(cleaned);
+      } else {
+        out.push(m);
+      }
+      for (const tc of valid) pending.push(tc.id);
+      continue;
+    }
+
+    if (m.role === 'tool') {
+      const id = normId(m.tool_call_id);
+      const idx = id ? pending.findIndex(p => normId(p) === id) : -1;
+      if (idx === -1) continue; // 孤儿 tool 消息 → 丢弃，否则整轮请求 400
+      pending.splice(idx, 1);
+      out.push(m);
+      continue;
+    }
+
+    flushMissing();
+    out.push(m);
+  }
+
+  flushMissing();
+  return out;
+}
+
+/**
+ * 思考模型回传兜底（2026-12-02，2026-12-08 扩围）
+ *
+ * DeepSeek thinking 模式要求「当前轮（最后一个 user 之后）的每条 assistant」都带
+ * reasoning_content（实测空串可通过，缺字段或 null 会 400）。历史可能来自 DB 持久化、
+ * 上下文压缩或跨模型切换导致字段丢失，这里在发送前补空串，避免整轮请求直接失败。
+ *
+ * 实测规则（真接口 8 组变体验证，模型 deepseek-flash）：
+ *   · 最后一个 user 消息之后的任何 assistant（= 当前轮）缺 reasoning_content → 400
+ *     （含带 tool_calls 的、压缩插入的 notice、以及末尾的普通 assistant）
+ *   · 更早的 assistant 只要后面还有 user 就不要求该字段（补空串也无害）
+ *   · 空串 '' 可通过；缺字段或 null 会 400
+ * 返回补了多少条。
+ */
+export function patchReasoningContent(messages: ChatMessage[], model: string): number {
+  if (!/deepseek/i.test(String(model))) return 0;
+  let lastUserIdx = -1;
+  for (let k = messages.length - 1; k >= 0; k--) {
+    if ((messages[k] as any)?.role === 'user') { lastUserIdx = k; break; }
+  }
+  let patched = 0;
+  for (let k = 0; k < messages.length; k++) {
+    const mm: any = messages[k];
+    if (!mm || mm.role !== 'assistant') continue;
+    const hasToolCalls = Array.isArray(mm.tool_calls) && mm.tool_calls.length > 0;
+    const inCurrentTurn = k > lastUserIdx;
+    if ((hasToolCalls || inCurrentTurn) && mm.reasoning_content == null) {
+      mm.reasoning_content = '';
+      patched++;
+    }
+  }
+  return patched;
+}
+
+/**
+ * 发请求前的统一清洗：修复 tool_calls / tool 配对 + 思考模型 reasoning_content 兜底。
+ *
+ * 所有「把历史消息直接丢给接口」的出口（工具循环每轮、收尾兜底、回复模型重生成、
+ * 异常回退）都应该走这里，否则一次悬空 tool_calls 就会让整轮请求 400，
+ * 而上层往往把它吞成一句"AI 本次未返回有效内容"。
+ * 返回新数组（不改入参数组的顺序/长度；reasoning 兜底会就地补字段）。
+ */
+export function prepareMessagesForRequest(messages: ChatMessage[], model: string): ChatMessage[] {
+  const out = repairToolPairs(messages);
+  try {
+    const patched = patchReasoningContent(out, model);
+    if (patched) {
+      console.warn(`[Executor] DeepSeek 思考模式兜底：为 ${patched} 条 assistant 消息补空 reasoning_content`);
+    }
+  } catch (rcErr: any) {
+    console.warn('[Executor] 思考模型回传兜底失败（不阻塞）:', rcErr?.message || rcErr);
+  }
+  return out;
+}
+
 export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
-  const {
-    client, model, registry, agentId, chatId,
-    temperature = 0.7, maxTokens = 4096, signal,
-    forceComplete = false, requireCompletion = false,
-    onChunk, onThink, onSegmentEnd, onToolCall, onToolResult,
-    highlightCompacted = false,
-  } = options;
+  const { client, model, registry, agentId, chatId, temperature = 0.7, maxTokens = 4096, signal, forceComplete = false, requireCompletion = false, onChunk, onThink, onSegmentEnd, onToolCall, onToolResult } = options;
 
   const messages = (options.messages || []).slice();
   const maxIterations = options.maxIterations ?? 50;
@@ -371,15 +471,36 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
       const est = estimateMessagesTokens(messages as any);
       if (est > budget) {
         const head = messages.slice(0, 2);          // system + 首条用户消息
-        const tail = messages.slice(-KEEP_RECENT_ON_OVERFLOW); // 最近若干条（含最近工具结果）
-        const dropped = messages.length - head.length - tail.length;
+        // 边界对齐（2026-12-02 修复）：
+        // 直接 slice(-N) 可能从一条 role='tool' 消息开头，它的 assistant(tool_calls)
+        // 已被划入压缩区，接口就会报 tool_call_id is not found。
+        // 因此把切点向后推到非 tool 消息，并把紧邻的 assistant(tool_calls) 一起带上。
+        let tailStart = Math.max(head.length, messages.length - KEEP_RECENT_ON_OVERFLOW);
+        while (tailStart < messages.length && messages[tailStart]?.role === 'tool') tailStart++;
+        while (
+          tailStart > head.length &&
+          messages[tailStart - 1]?.role === 'assistant' &&
+          (messages[tailStart - 1] as ChatMessage).tool_calls?.length
+        ) {
+          tailStart--;
+        }
+        const tail = messages.slice(tailStart);
+        const dropped = tailStart - head.length;
         if (dropped > 0) {
+          // 2026-12-08 FIX-RC-NOTICE：压缩提示过去用 role='assistant' 插进历史。实测（真接口 8 组
+          // 变体）：DeepSeek thinking 下「最后一个 user 之后」任何缺 reasoning_content 的 assistant
+          // 都会让整轮请求 400（The `reasoning_content` in the thinking mode must be passed back），
+          // 压缩后的下一轮必挂。改用 user 角色对所有供应商都安全（实测 200），语义也更准确
+          // （这不是模型自己说的话）。
           const notice = {
-            role: 'assistant' as const,
-            content: `[上下文已压缩] 为控制在模型输入上限内，省略了中间 ${dropped} 条工具调用记录（约 ${est} tokens）。` +
+            role: 'user' as const,
+            content: `[系统提示：上下文已压缩] 为控制在模型输入上限内，省略了中间 ${dropped} 条工具调用记录（约 ${est} tokens）。` +
               `已保留任务开头与最近步骤；如需更早的细节请重新读取对应文件或重新调用工具。`,
           };
           messages.splice(0, messages.length, ...head, notice, ...tail);
+          // 兜底：压缩后统一修复配对，任何孤儿 tool 消息都剔除、缺失结果都补齐
+          const repairedAfterCompact = repairToolPairs(messages);
+          messages.splice(0, messages.length, ...repairedAfterCompact);
           console.warn(`[Executor] 上下文超预算(${est}>${budget})，压缩 ${dropped} 条中间消息，剩余 ${messages.length} 条`);
         }
       }
@@ -387,10 +508,41 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
       console.warn('[Executor] 上下文预算检查失败（不阻塞）:', ctxErr?.message || ctxErr);
     }
 
+    // ── 请求前最后一道防线（2026-12-02）：修复 tool_calls / tool 配对 ──
+    try {
+      const repairedBeforeSend = repairToolPairs(messages);
+      // 2026-12-08 FIX-TC-APPLY：旧实现只在「长度变了」时才采用修复结果。
+      // 「剔除 1 条孤儿 tool + 补 1 条缺失结果」长度不变 → 修复被丢弃，400 照旧（实测踩过）。
+      // 保留的消息是同一批对象引用，所以按引用比对即可识别内容变化。
+      const repairedChanged =
+        repairedBeforeSend.length !== messages.length ||
+        repairedBeforeSend.some((m, i) => m !== messages[i]);
+      if (repairedChanged) {
+        console.warn(
+          `[Executor] 发送前修复消息配对：${messages.length} → ${repairedBeforeSend.length} 条（剔除孤儿/补齐缺失工具结果/清洗非法 tool_call）`
+        );
+      }
+      messages.splice(0, messages.length, ...repairedBeforeSend);
+    } catch (pairErr: any) {
+      console.warn('[Executor] 消息配对修复失败（不阻塞）:', pairErr?.message || pairErr);
+    }
+
+    // ── 思考模型回传兜底（2026-12-02，2026-12-08 扩围）──
+    // DeepSeek thinking 下「最后一个 user 之后」的 assistant 缺 reasoning_content 会让整轮 400，
+    // 规则与实测结论见 patchReasoningContent 的注释。
+    try {
+      const rcPatched = patchReasoningContent(messages, model);
+      if (rcPatched) {
+        console.warn(`[Executor] DeepSeek 思考模式兜底：为 ${rcPatched} 条 assistant 消息补空 reasoning_content`);
+      }
+    } catch (rcErr: any) {
+      console.warn('[Executor] 思考模型回传兜底失败（不阻塞）:', rcErr?.message || rcErr);
+    }
+
     // ── 构造请求 ──
     const requestParams: Record<string, any> = {
       model,
-      messages: messages,
+      messages,
       temperature,
       max_tokens: maxTokens,
     };
@@ -410,8 +562,29 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
     // v2.8.0：退避编排统一交给 retry-coordinator，避免 executor/hub/router 三层各算各的
     // 导致一次 429 被叠乘放大成十几次请求。协调器负责 full jitter + Retry-After +
     // 供应商 reset 文案解析，并返回可观测的审计轨迹。
+    // 2026-12-08 FIX-RC-HEAL：即便发送前兜底漏了某条消息（历史来自 DB / 中途切过模型 / 供应商
+    // 规则比预期更严），接口报 reasoning_content 400 时就地自愈一次：给所有缺字段的 assistant
+    // 补空串后重试，避免一次格式问题直接判死整轮任务。
+    let rcHealTried = false;
+    const callOnce = async (): Promise<OpenAIChatResponse> => {
+      try {
+        return await requestCompletion(client, requestParams, signal, onChunk, onThink) as OpenAIChatResponse;
+      } catch (e: any) {
+        const emsg = e instanceof Error ? e.message : String(e);
+        if (!rcHealTried && !signal?.aborted && /reasoning_content/i.test(emsg)) {
+          rcHealTried = true;
+          let healed = 0;
+          for (const mm of requestParams.messages as any[]) {
+            if (mm?.role === 'assistant' && mm.reasoning_content == null) { mm.reasoning_content = ''; healed++; }
+          }
+          console.warn(`[Executor] 检测到 reasoning_content 400，自愈重试：为 ${healed} 条 assistant 消息补空 reasoning_content`);
+          return await requestCompletion(client, requestParams, signal, onChunk, onThink) as OpenAIChatResponse;
+        }
+        throw e;
+      }
+    };
     const retryOut = await runWithRetry(
-      async () => requestCompletion(client, requestParams, signal, onChunk, onThink) as Promise<OpenAIChatResponse>,
+      async () => callOnce(),
       {
         ...retryBudgetFromEnv('Executor'),
         maxAttempts: AI_RETRY_PER_ITER,
@@ -434,7 +607,12 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
         const status = typeof (lastErr as any)?.status === 'number' ? (lastErr as any)?.status : undefined;
         console.error(`[Executor] AI 调用致命失败 (${status ?? 'no-status'}):`, errMsg);
         result.consecutiveErrors = (result.consecutiveErrors || 0) + 1;
-        result.finalContent = `AI 调用失败：${errMsg}。这通常是配置问题（API Key / 模型名 / 权限），重试无用，请检查引擎配置。`;
+        {
+          const isProtocolErr = /tool_call_id|tool_calls|reasoning_content|Invalid request|invalid temperature|Range of input/i.test(errMsg);
+          result.finalContent = isProtocolErr
+            ? `AI 调用失败（请求格式/上下文配对问题，不是 API Key 或模型名的问题）：${errMsg}。引擎已记录可用于定位的日志，请查看 data/logs 下当天的日志。`
+            : `AI 调用失败：${errMsg}。这通常是配置问题（API Key / 模型名 / 权限），重试无用，请检查引擎配置。`;
+        }
         result.stopReason = 'ai_errors';
       } else {
         // 可重试但预算耗尽：记一轮连续错误，外层还有 AI_ERROR_ROUNDS_LIMIT 与 router 续跑兜底
@@ -449,7 +627,7 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
     if (!aiCallOk) {
       // 致命错误已置 stopReason；退避耗尽则记一轮连续错误
       if (!result.stopReason) {
-        const errMsg = lastErr instanceof Error ? lastErr.message : String(lastErr);
+        void (lastErr instanceof Error ? lastErr.message : String(lastErr));
         result.consecutiveErrors = (result.consecutiveErrors || 0) + 1;
         if (result.consecutiveErrors >= AI_ERROR_ROUNDS_LIMIT) {
           result.finalContent =
@@ -503,8 +681,13 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
     //   "The `reasoning_content` in the thinking mode must be passed back to the API."
     // 老实现只存 role+content+tool_calls，reasoning 被丢掉 → 第二次工具调用必挂 →
     // executor 拿到空 content 反复判「未调工具」，idle 轮次耗尽后用户什么都看不到。
-    if (reasoningContent) {
-      (assistantEntry as any).reasoning_content = reasoningContent;
+    // 2026-12-02 FIX-REASONING-EMPTY：思考型模型可能返回空字符串 reasoning_content，
+    // 用 truthy 判断会把字段丢掉；而 DeepSeek 思考模式要求「紧邻 tool 结果之前的
+    // assistant(tool_calls)」必须回传该字段（缺字段或为 null 都会 400：
+    //   "The `reasoning_content` in the thinking mode must be passed back to the API."）
+    // 所以只要响应里出现过该字段（即使为空串），就原样写回历史。
+    if (reasoningContent !== undefined && reasoningContent !== null) {
+      (assistantEntry as any).reasoning_content = String(reasoningContent);
     }
 
     // ── 提取工具调用 (3 层 fallback) ──
@@ -524,7 +707,7 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
       const name = fc.name || fc.tool_name || '';
       if (name.length > 0) {
         toolCalls = [{
-          id: 'call-' + Math.random().toString(36).slice(2),
+          id: `call-${Math.random().toString(36).slice(2)}`,
           type: 'function',
           function: {
             name,
@@ -602,7 +785,15 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
 
     // ── 执行所有工具调用 ──
     if (chatId) setDelegateContext(agentId, chatId, registry);
+    // 本批工具结果全部回填后要追加的系统提示（不能插在 tool 结果中间，见 FIX-NUDGE-ORDER）
+    const pendingNudges: string[] = [];
     for (const tc of toolCalls) {
+      // 2026-12-08 FIX-ABORT-MIDBATCH：用户点停止 / 超时后，不再继续执行同一批里剩下的工具
+      // （可能包含写文件、shell_exec）。剩余的 tool_calls 会在下次发送前被补上占位结果。
+      if (signal?.aborted) {
+        result.aborted = true;
+        break;
+      }
       const toolName = tc.function.name;
       // 类型守卫：安全解包 tool arguments
       let toolArgs: Record<string, unknown> = {};
@@ -621,7 +812,7 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
         timestamp: Date.now(),
       });
       // 构建合法的 ToolCallRequest
-      const toolSignature = toolName + '::' + JSON.stringify(toolArgs);
+      const toolSignature = `${toolName}::${JSON.stringify(toolArgs)}`;
       if (toolSignature === lastToolSignature) {
         sameSignatureCount += 1;
       } else {
@@ -635,7 +826,40 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
         name: toolName,
         arguments: toolArgs,
       };
-      const callResult: ToolCallResult = await registry.execute(toolRequest);
+      // 2026-12-08 FIX-EXEC-GUARD：registry.execute 本身抛异常（审批流异常 / 工具同步抛错 /
+      // 自定义 registry 返回非法值）时，不能让整轮工具循环崩掉——此时历史里已经留下悬空的
+      // assistant(tool_calls)，上层只能拿到一个没有结论的异常。统一降级成一条失败结果，
+      // 让模型看到错误并自己换路子。
+      const execStart = Date.now();
+      let callResult: ToolCallResult;
+      try {
+        const raw: any = await registry.execute(toolRequest);
+        if (raw && typeof raw === 'object' && typeof raw.success === 'boolean') {
+          callResult = raw as ToolCallResult;
+        } else {
+          const kind = raw === null ? 'null' : typeof raw;
+          console.error(`[Executor] 工具执行器返回非法结果（${kind}）: ${toolName}`);
+          callResult = {
+            callId: tc.id,
+            toolName,
+            success: false,
+            result: null,
+            error: `工具执行器返回了非法结果（${kind}）`,
+            durationMs: Date.now() - execStart,
+          };
+        }
+      } catch (execErr: any) {
+        const execMsg = execErr instanceof Error ? execErr.message : String(execErr);
+        console.error(`[Executor] 工具执行异常（已降级为失败结果）: ${toolName}`, execMsg);
+        callResult = {
+          callId: tc.id,
+          toolName,
+          success: false,
+          result: null,
+          error: `工具执行异常: ${execMsg}`,
+          durationMs: Date.now() - execStart,
+        };
+      }
       result.toolResults.push(callResult);
 
       // 连续工具失败检测：工具连续失败达上限则停止循环，避免死循环卡住
@@ -652,10 +876,12 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
         // 连续失败 3 次后注入纠正提示，给 AI 自我修复机会而非直接终止
         if (consecutiveToolFailures === 3 || (forceComplete && consecutiveToolFailures % 3 === 0)) {
           console.warn(`[Executor] 工具已连续失败 ${consecutiveToolFailures} 次，注入纠正提示`);
-          result.messages.push({
-            role: 'user',
-            content: `系统提示：最近连续 3 次工具调用失败。请分析失败原因（参数格式？路径不存在？权限不足？），换一种方式或换一个工具继续完成任务，不要放弃。`,
-          });
+          // 2026-12-08 FIX-NUDGE-ORDER：提示不能插在同一条 assistant(tool_calls) 的工具结果
+          // 中间（接口要求 tool 结果紧跟声明，否则 400；发送前修复还会把后面真实结果当孤儿丢掉）。
+          // 先攒着，等这批工具结果全部回填后再追加。
+          pendingNudges.push(
+            `系统提示：最近连续 3 次工具调用失败。请分析失败原因（参数格式？路径不存在？权限不足？），换一种方式或换一个工具继续完成任务，不要放弃。`,
+          );
         }
       } else {
         consecutiveToolFailures = 0;
@@ -708,7 +934,7 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
           }
           console.log(`[Executor] 工具结果已摘要: ${resultContent.length} ← ${JSON.stringify(resultPayload).length} 字符`);
         } catch {
-          resultContent = resultContent.slice(0, 4000) + '\n...[结果已截断]';
+          resultContent = `${resultContent.slice(0, 4000)}\n...[结果已截断]`;
         }
       }
 
@@ -728,10 +954,10 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
           : '';
       if (degradeReason) {
         console.warn(`[Executor] 重复调用收敛：${degradeReason}，注入降级提示`);
-        result.messages.push({
-          role: 'user',
-          content: `系统提示：${degradeReason}，继续调用不会得到新信息（很可能是命中了搜索缓存或结果无更新）。请立即停止调用该工具，基于已有信息和你的知识直接给出最终答案；如信息不足，请明确说明不确定性并给出最佳估计，不要再搜索、不要再重复调用。`,
-        });
+        // 同 FIX-NUDGE-ORDER：攒到这批工具结果之后再追加
+        pendingNudges.push(
+          `系统提示：${degradeReason}，继续调用不会得到新信息（很可能是命中了搜索缓存或结果无更新）。请立即停止调用该工具，基于已有信息和你的知识直接给出最终答案；如信息不足，请明确说明不确定性并给出最佳估计，不要再搜索、不要再重复调用。`,
+        );
       }
       if (sameSignatureCount >= REPEAT_TOOL_LIMIT + 2 || (isSearchTool(toolName) && searchCallCount >= SEARCH_CALL_LIMIT + 2)) {
         console.warn(`[Executor] 重复调用收敛：硬停止（sameSignature=${sameSignatureCount}, searchCalls=${searchCallCount}）`);
@@ -745,6 +971,14 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
         callResult.error || ''
       );
     }
+    // 2026-12-08 FIX-NUDGE-ORDER：这批工具结果已全部回填（或因硬停止 / 中断提前收场），
+    // 现在才把提示追加到末尾，保证「assistant(tool_calls) → 全部 tool 结果」连续。
+    if (pendingNudges.length) {
+      for (const nudge of pendingNudges) {
+        result.messages.push({ role: 'user', content: nudge } as ChatMessage);
+      }
+      pendingNudges.length = 0;
+    }
   }
 
   // 未显式标记终止原因时补齐（超时 / abort / 迭代上限耗尽）
@@ -754,36 +988,60 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
 
   // 兜底：若 finalContent 为空，强制再调一次 AI 让它给出文字回复
   if (!result.finalContent) {
-    try {
-      // 2026-11-11 FIX-FINAL-REPLY：这次兜底调用**绝对不能带 tools**。
-      // 带 tools 时模型往往又发一轮 tool_calls（finish_reason=tool_calls、content 为空），
-      // 于是 finalContent 仍是空 → 用户一个字都看不到，日志里却显示"工具调用完成"。
-      // 这里明确禁用工具，强制它只用文字作答。
-      const finalResp = await client.chat.completions.create({
-        model,
-        messages: [...result.messages, { role: 'user', content: '请根据以上工具返回的结果，给出最终回复。直接输出文字答案，不要调用任何工具。如果工具没有返回有用信息，请说明情况。' }],
-        temperature,
-        max_tokens: maxTokens,
-        tools: [],
-      } as any) as OpenAIChatResponse;
-      const fm = finalResp.choices[0]?.message;
-      result.finalContent = stripDsmlMarkup(fm?.content || '');
-      if (finalResp.usage) {
-        UsageTracker.record({
+    const lastAssistantText = (): string => {
+      const lastAssistant = [...result.messages].reverse().find(
+        (m) => m.role === 'assistant' && (m.content || '').trim().length > 0,
+      );
+      return stripDsmlMarkup(lastAssistant?.content || '');
+    };
+    const abortNote =
+      '任务执行被中断（超时或手动停止），已完成的进度保留在上下文中。可输入「继续」从断点恢复执行，或把任务拆小一点再试。';
+
+    if (result.aborted) {
+      // 2026-12-08 FIX-FINAL-ABORTED：已被中断就别再打一次 AI 了——
+      // 既浪费额度，又会让「已经停了」的任务在后台多跑几十秒（原来这次调用不传 signal，
+      // 用户点了停止它照样跑完）。直接用最后一条有内容的 assistant 文本收尾。
+      const tail = lastAssistantText();
+      result.finalContent = tail ? `${tail}\n\n（${abortNote}）` : abortNote;
+    } else {
+      try {
+        // 2026-11-11 FIX-FINAL-REPLY：这次兜底调用**绝对不能带 tools**。
+        // 带 tools 时模型往往又发一轮 tool_calls（finish_reason=tool_calls、content 为空），
+        // 于是 finalContent 仍是空 → 用户一个字都看不到，日志里却显示"工具调用完成"。
+        // 这里直接不传 tools 字段（而不是 tools: []——部分网关会把空数组判成非法请求），
+        // 强制它只用文字作答。
+        //
+        // 2026-12-08 FIX-FINAL-SANITIZE：硬停止（重复调用收敛 / 工具连续失败 / 中断）时
+        // 历史末尾可能留下「声明了却没执行」的 tool_calls，直接发出去必 400，
+        // 收尾回复就会退化成一句"AI 本次未返回有效内容"。这里统一走发送前清洗。
+        const finalMessages = prepareMessagesForRequest([
+          ...result.messages,
+          { role: 'user', content: '请根据以上工具返回的结果，给出最终回复。直接输出文字答案，不要调用任何工具。如果工具没有返回有用信息，请说明情况。' },
+        ], model);
+        const finalResp = await client.chat.completions.create({
           model,
-          promptTokens: finalResp.usage.prompt_tokens,
-          completionTokens: finalResp.usage.completion_tokens,
-          type: 'reply',
-        });
+          messages: finalMessages,
+          temperature,
+          max_tokens: maxTokens,
+        } as any, signal ? { signal } : undefined) as OpenAIChatResponse;
+        const fm = finalResp.choices[0]?.message;
+        result.finalContent = stripDsmlMarkup(fm?.content || '');
+        if (finalResp.usage) {
+          UsageTracker.record({
+            model,
+            promptTokens: finalResp.usage.prompt_tokens,
+            completionTokens: finalResp.usage.completion_tokens,
+            type: 'reply',
+          });
+        }
+      } catch {
+        result.finalContent = lastAssistantText();
       }
-    } catch {
-      const lastAssistant = [...result.messages].reverse().find((m) => m.role === 'assistant');
-      result.finalContent = stripDsmlMarkup(lastAssistant?.content || '');
     }
     // 最终兜底：仍为空时给有意义的文案（而非占位符）
     if (!result.finalContent) {
       result.finalContent = result.aborted
-        ? '任务执行超出时限被中断，已完成的进度保留在上下文中。可输入「继续」从断点恢复执行，或把任务拆小一点再试。'
+        ? abortNote
         : 'AI 本次未返回有效内容（可能是上下文过长或模型异常），请稍后重试或简化任务后再试。';
     }
   }

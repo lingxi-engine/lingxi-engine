@@ -4,7 +4,7 @@
  * 支持：OpenAI GPT-4o, NVIDIA NIM vision models, Ollama vision models
  */
 
-import { AIHub } from '../ai/hub.js';
+import type { AIHub } from '../ai/hub.js';
 
 export interface VisionResult {
   ok: boolean;

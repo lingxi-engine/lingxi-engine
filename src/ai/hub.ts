@@ -3,13 +3,85 @@
  * 统一管理云端和本地模型
  * 支持：英伟达 NIM + OpenAI + Ollama + 自定义
  */
+import { readFileSync, existsSync } from "fs";
+import "path";
 import OpenAI from "openai";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
-import { join, dirname } from "path";
-import { computeDelayMs, DEFAULT_RETRY_BUDGET } from "../core/retry-coordinator.js";
 import { dataPath } from '../core/paths.js';
+import { computeDelayMs, DEFAULT_RETRY_BUDGET } from "../core/retry-coordinator.js";
 import { ModelHealthCache, probeModelHealth, isTimeoutLikeError, type ProbeResult } from "./model-health.js";
 
+
+// 2026-12-03 审查 P1-8：固定温度改为配置驱动，不再在代码里写死模型名。
+// 背景：Kimi/Moonshot 推理模型只接受 temperature=1（HTTP 400 "invalid temperature: only 1 is allowed"），
+// 旧实现把 /kimi|moonshot/ 硬编码在包装函数和两处默认值里，再有同类限制的模型就得改代码。
+// 规则来源（优先级从高到低）：
+//   1) provider 配置 fixedParams.temperature（providers.json / 管理后台）
+//   2) 环境变量 AI_FIXED_TEMPERATURE，格式 "kimi|moonshot=1;gpt-5=0.6"（正则=温度，分号分隔）
+//   3) 内置兜底 kimi|moonshot=1（可用 AI_FIXED_TEMPERATURE_DISABLE_BUILTIN=true 关掉）
+// 仍在 client 层做一次性包装，保证所有调用点（chat / compaction / critic / dreamer / router / 子代理）都被覆盖。
+interface FixedTempRule { pattern: RegExp; temperature: number; source: string }
+
+function loadFixedTempRules(): FixedTempRule[] {
+  const rules: FixedTempRule[] = [];
+  const raw = process.env.AI_FIXED_TEMPERATURE || '';
+  for (const part of raw.split(';')) {
+    const seg = part.trim();
+    if (!seg) continue;
+    const eq = seg.lastIndexOf('=');
+    if (eq <= 0) continue;
+    const temp = Number(seg.slice(eq + 1));
+    if (!Number.isFinite(temp)) {
+      console.warn(`[AI Hub] AI_FIXED_TEMPERATURE 规则温度不是数字，已忽略: ${seg}`);
+      continue;
+    }
+    try {
+      rules.push({ pattern: new RegExp(seg.slice(0, eq), 'i'), temperature: temp, source: 'env' });
+    } catch {
+      console.warn(`[AI Hub] AI_FIXED_TEMPERATURE 规则正则无效，已忽略: ${seg}`);
+    }
+  }
+  const disableBuiltin = String(process.env.AI_FIXED_TEMPERATURE_DISABLE_BUILTIN || '').toLowerCase() === 'true';
+  if (!disableBuiltin) {
+    rules.push({ pattern: /kimi|moonshot/i, temperature: 1, source: 'builtin' });
+  }
+  return rules;
+}
+
+const FIXED_TEMP_RULES: FixedTempRule[] = loadFixedTempRules();
+
+/** 该模型是否被强制固定温度；返回 undefined = 不干预，交给调用方自己的默认值 */
+export function resolveFixedTemperature(model: string, providerFixed?: number): number | undefined {
+  if (typeof providerFixed === 'number' && Number.isFinite(providerFixed)) return providerFixed;
+  const m = String(model || '');
+  if (!m) return undefined;
+  for (const r of FIXED_TEMP_RULES) {
+    if (r.pattern.test(m)) return r.temperature;
+  }
+  return undefined;
+}
+
+function ensureFixedTempCompat(client: any, providerFixed?: number): any {
+  try {
+    if (!client || client.__fixedTempCompat) return client;
+    const completions = client.chat && client.chat.completions;
+    if (!completions || typeof completions.create !== 'function') return client;
+    const original = completions.create.bind(completions);
+    completions.create = function (body: any, options?: any) {
+      try {
+        if (body && typeof body === 'object') {
+          const fixed = resolveFixedTemperature(String(body.model || ''), providerFixed);
+          if (fixed !== undefined && body.temperature !== fixed) {
+            body = Object.assign({}, body, { temperature: fixed });
+          }
+        }
+      } catch { /* never break the request */ }
+      return original(body, options);
+    };
+    try { Object.defineProperty(client, '__fixedTempCompat', { value: true, enumerable: false }); }
+    catch { client.__fixedTempCompat = true; }
+  } catch { /* fall through */ }
+  return client;
+}
 // ─────────────────── 配置 ───────────────────
 
 /** patch-v20:applied — 解析结果（带来源标记，供「模型归属可见化」使用） */
@@ -35,6 +107,8 @@ export interface AIProviderConfig {
   baseUrl?: string;
   models: string[];
   isLocal: boolean;
+  /** 2026-12-03 P1-8：provider 级固定参数，例如 { temperature: 1 }。命中后该 provider 下所有模型强制使用 */
+  fixedParams?: { temperature?: number; [k: string]: any };
 }
 
 /**
@@ -53,7 +127,7 @@ export interface AIProviderConfig {
 const NVIDIA_API_KEY = process.env.NVIDIA_API_KEY || "";
 const NVIDIA_BASE_URL = process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1";
 const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || "http://localhost:11434/v1";
-const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY || "";
+
 const DEEPSEEK_BASE_URL = process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com";
 
 // 英伟达 NIM 推荐模型（支持 function calling + 中文）
@@ -336,7 +410,9 @@ export class AIHub {
   private readonly FATAL_STATUSES = new Set([400, 401, 402, 403, 404, 410, 422]);
   // 模型级黑名单：与熔断器不同，这是「配置类」长期失效（无授权/EOL/非法 ID），需持久化且不自动恢复
   //   401 不拉黑（Key 问题，非模型问题）；403 拉黑（区域封锁是模型级的）
-  private readonly BLACKLIST_STATUSES = new Set([400, 402, 403, 404, 410, 422]);
+  //   400 不再无条件拉黑（2026-12-03 审查 P1-6）：400 多为请求问题（上下文超长/参数非法），
+  //   只有错误信息明确指向「模型不存在」时才持久化，见 recordModelFailure
+  private readonly BLACKLIST_STATUSES = new Set([402, 403, 404, 410, 422]);
   private modelBlacklist = new Map<string, ModelBlacklistEntry>();
   private blacklistLoaded = false;
 
@@ -350,12 +426,12 @@ export class AIHub {
           apiKey,
           baseURL,
           timeout: 120000, // 2min 硬上限：避免挂死请求拖到 SDK 默认 10min
-          maxRetries: 1, // 降低重试：挂死请求不做二次放大
+          maxRetries: 0, // 2026-12-03 审查 P1-5：重试统一交给外层 MAX_RETRIES，避免 (1+1)×(1+3) 叠加
         });
         this.providers.set(cfg.id, { client, config: cfg });
       }
       // 启动时加载持久化的模型黑名单（失败不阻塞启动）
-      this.loadModelBlacklist();
+      void this.loadModelBlacklist();
       // 建立模型反向索引
       this.buildModelIndex();
     }
@@ -373,7 +449,7 @@ export class AIHub {
         }
       }
       // 每个模型的列表按：非本地优先、其次带 API Key 的优先、再次后注册的优先（用户新加的覆盖内置占位）
-      for (const [model, list] of this.modelIndex) {
+      for (const [, list] of this.modelIndex) {
         this.sortModelCandidates(list);
       }
       this.indexBuilt = true;
@@ -472,7 +548,7 @@ export class AIHub {
       apiKey: key || 'local',
       baseURL,
       timeout: 120000, // 2min 硬上限：避免挂死请求拖到 SDK 默认 10min
-      maxRetries: 1, // 降低重试：挂死请求不做二次放大
+      maxRetries: 0, // 2026-12-03 审查 P1-5：重试统一交给外层 MAX_RETRIES，避免 (1+1)×(1+3) 叠加
     });
     this.providers.set(cfg.id, { client, config: { ...cfg, baseUrl: baseURL } });
         // 记录注册顺序（后注册的在新同名模型中优先）
@@ -524,7 +600,7 @@ export class AIHub {
       if (!ollamaEntry) return [];
 
       try {
-        const tagUrl = OLLAMA_BASE_URL.replace(/\/v1\/?$/, "") + "/api/tags";
+        const tagUrl = `${OLLAMA_BASE_URL.replace(/\/v1\/?$/, "")}/api/tags`;
         const res = await fetch(tagUrl, { signal: AbortSignal.timeout(5000) });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as { models: { name: string }[] };
@@ -578,7 +654,7 @@ export class AIHub {
     /** 写回黑名单文件（异步，批量） */
     private persistModelBlacklist(): void {
       // 异步写入，不阻塞
-      (async () => {
+      void (async () => {
         try {
           const { writeFile, mkdir } = await import('fs/promises');
           const { dirname } = await import('path');
@@ -606,9 +682,15 @@ export class AIHub {
 
     /** 记录一次「配置类」模型失败；命中即拉黑并落盘 */
     recordModelFailure(model: string, status: number, reason: string): void {
-      if (!model || !this.BLACKLIST_STATUSES.has(status)) return;
+      if (!model) return;
+      // 2026-12-03 审查 P1-6：400 只在错误信息明确指向「模型不存在/非法」时才拉黑，
+      // 否则「上下文超长」「参数非法」这类请求问题会把好模型永久拉黑，用户换模型才能恢复
+      if (status === 400) {
+        const r = String(reason || '');
+        if (!/model.{0,40}(not found|does not exist|not exist|invalid|unknown|decommissioned|unsupported)|invalid.{0,20}model|unknown.{0,20}model|模型.{0,10}(不存在|无效|未知|不支持|已下线)/i.test(r)) return;
+      } else if (!this.BLACKLIST_STATUSES.has(status)) return;
       // 触发异步加载（如果还没加载）
-      this.loadModelBlacklist();
+      void this.loadModelBlacklist();
       const prev = this.modelBlacklist.get(model);
       const entry: ModelBlacklistEntry = {
         model,
@@ -624,7 +706,7 @@ export class AIHub {
 
     /** 手动将模型移出黑名单 */
     unblacklistModel(model: string): boolean {
-      this.loadModelBlacklist();
+      void this.loadModelBlacklist();
       const ok = this.modelBlacklist.delete(model);
       if (ok) this.persistModelBlacklist();
       return ok;
@@ -632,7 +714,7 @@ export class AIHub {
 
     /** 查看当前黑名单快照 */
     getModelBlacklist(): ModelBlacklistEntry[] {
-      this.loadModelBlacklist();
+      void this.loadModelBlacklist();
       return [...this.modelBlacklist.values()];
     }
 
@@ -645,7 +727,7 @@ export class AIHub {
 
     try {
       // 仅验证连通性，按需拉取完整列表
-      const res = await fetch(NVIDIA_BASE_URL.replace(/\/v1\/?$/, "") + "/v1/models", {
+      const res = await fetch(`${NVIDIA_BASE_URL.replace(/\/v1\/?$/, "")}/v1/models`, {
         headers: { "Authorization": `Bearer ${nvidiaEntry.config.apiKey}` },
         signal: AbortSignal.timeout(10000),
       });
@@ -712,6 +794,7 @@ export class AIHub {
 
   private normalizeResolved(model: string, r: AIResolvedClient | null): AIResolvedClient | null {
     if (!r) return r;
+    if (r!.client) r = { ...r!, client: ensureFixedTempCompat(r!.client, (r.providerId ? (this.providers.get(r.providerId)?.config as any)?.fixedParams?.temperature : undefined) as number | undefined) };
     const strict = String(process.env.LINGXI_STRICT_MODEL || 'false').toLowerCase() !== 'false';
     if (r.degraded && strict && model && model.trim()) {
       console.error(`[AI Hub][STRICT] 模型 "${model}" 未命中且 LINGXI_STRICT_MODEL=true → 拒绝静默替换，返回 null`);
@@ -806,7 +889,7 @@ export class AIHub {
       }
       if (fuzzyCandidates.length > 0) {
         // 按非本地优先排序
-        fuzzyCandidates.sort((a, b) => a.isLocal ? 1 : -1);
+        fuzzyCandidates.sort((a, _b) => a.isLocal ? 1 : -1);
         const h = fuzzyCandidates[0];
         return { client: h.entry.client, resolvedModel: h.matchedModel, providerId: h.pid, isLocal: h.isLocal, degraded: false };
       }
@@ -834,10 +917,10 @@ export class AIHub {
             `排查：① DEFAULT_MODEL / TOOL_MODEL / REPLY_MODEL 是否为真实云端模型名 ` +
             `② 对应 *_API_KEY 是否已配置 ③ 模型名是否在 hub 的 provider models 清单内。`;
           if (realLocal && !allowLocalFallback) {
-            console.error(detail + ` [${fallbackModel} 属真本机推理且 LINGXI_ALLOW_LOCAL_FALLBACK=false → 拒绝，返回 null]`);
+            console.error(`${detail} [${fallbackModel} 属真本机推理且 LINGXI_ALLOW_LOCAL_FALLBACK=false → 拒绝，返回 null]`);
             return null;
           }
-          console.error(detail + ` [${realLocal ? '真本机推理' : '云端中继壳'} → 已放行，标记 degraded=true]`);
+          console.error(`${detail} [${realLocal ? '真本机推理' : '云端中继壳'} → 已放行，标记 degraded=true]`);
           return { client: entry.client, resolvedModel: fallbackModel, providerId: pid, isLocal: !!entry.config.isLocal, degraded: true };
         }
       }
@@ -1070,7 +1153,7 @@ export class AIHub {
         const response = await client.chat.completions.create({
           model: resolvedModel,
           messages: request.messages as any,
-          temperature: request.temperature ?? 0.7,
+          temperature: request.temperature ?? resolveFixedTemperature(resolvedModel) ?? 0.7,
           max_tokens: request.maxTokens ?? 16384,
         });
 
@@ -1118,7 +1201,7 @@ export class AIHub {
               const resp = await cand.client.chat.completions.create({
                 model: cand.resolvedModel,
                 messages: request.messages as any,
-                temperature: request.temperature ?? 0.7,
+                temperature: request.temperature ?? resolveFixedTemperature(cand.resolvedModel) ?? 0.7,
                 max_tokens: request.maxTokens ?? 16384,
               });
               this.circuitBreaker.delete(cand.resolvedModel);

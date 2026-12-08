@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { SemanticDedup } from '../semantic-dedup.js';
 import { detectConflicts } from '../fact-conflict-detector.js';
+import { SemanticDedup } from '../semantic-dedup.js';
 
 /**
  * 多用户隔离回归测试

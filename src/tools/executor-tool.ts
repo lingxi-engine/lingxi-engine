@@ -1,5 +1,5 @@
+import { runToolsLoop, type RunToolsOptions, type RunToolsResult } from './executor.js';
 import { ToolBase } from './tool-base.js';
-import { runToolsLoop, RunToolsOptions, RunToolsResult } from './executor.js';
 
 /**
  * ExecutorTool wraps the existing runToolsLoop into an ITool implementation.
@@ -116,7 +116,7 @@ export class ExecutorTool extends ToolBase<Record<string, any>, RunToolsResult> 
         if (existingSignal?.aborted) {
           reject(new ExecutorError('aborted', 'ExecutorTool: aborted by external signal'));
         } else {
-          reject(new ExecutorError('timeout', 'ExecutorTool: timed out after ' + timeoutMs + 'ms'));
+          reject(new ExecutorError('timeout', `ExecutorTool: timed out after ${timeoutMs}ms`));
         }
       }, { once: true });
     });
@@ -124,7 +124,7 @@ export class ExecutorTool extends ToolBase<Record<string, any>, RunToolsResult> 
       const res = await Promise.race([runToolsLoop(runOpts), abortRace]);
       // v2.0.14 修复: 循环耗尽 AI 重试后返回 stopReason=ai_errors（不 throw），对调用方是运行时失败
       if (res && res.stopReason === 'ai_errors') {
-        throw new ExecutorError('runtime', 'ExecutorTool: execution failed — ' + (res.finalContent || 'AI 连续调用失败'));
+        throw new ExecutorError('runtime', `ExecutorTool: execution failed — ${res.finalContent || 'AI 连续调用失败'}`);
       }
       return res;
     } catch (err: any) {

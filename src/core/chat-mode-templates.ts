@@ -9,11 +9,13 @@
  * 4. 热重载支持 - 开发模式下文件变更自动生效
  */
 
-import { readFileSync, writeFileSync, existsSync, watchFile, unwatchFile } from 'fs';
-import { join, dirname } from 'path';
+import { readFileSync, writeFileSync, existsSync, watchFile, unwatchFile, mkdirSync, renameSync, unlinkSync } from 'fs';
+import { join } from 'path';
+import { lingxiHome } from './paths.js';
 
-// 使用 process.cwd() 兼容 CommonJS/ESM，配置文件相对项目根目录
-const CONFIG_DIR = join(process.cwd(), 'config');
+// 配置目录跟随安装根目录（LINGXI_HOME 优先，回退 process.cwd()），
+// 避免「服务以另一个 cwd 启动 → 读一份配置、写另一份配置」的读写分裂。
+const CONFIG_DIR = join(lingxiHome(), 'config');
 
 // 模板变量类型定义
 export interface TemplateVariables {
@@ -350,11 +352,11 @@ const DEFAULT_TEMPLATES: ChatModeTemplates = {
   },
 };
 
-// 外部配置文件路径
+// 外部配置文件路径（读/写共用同一个常量，杜绝读写路径分裂）
 const EXTERNAL_CONFIG_PATH = join(CONFIG_DIR, 'chat-mode-templates.json');
 
 // 模板缓存
-let templateCache: ChatModeTemplates = { ...DEFAULT_TEMPLATES };
+let templateCache: ChatModeTemplates = structuredClone(DEFAULT_TEMPLATES);
 
 // B5: 墓碑集合 — 记录已删除的 `${mode}.${templateKey}`，持久化到配置文件 __deleted__ 字段，
 // 阻止重启/热重载/渲染回退时内置默认模板"复活"
@@ -412,8 +414,10 @@ function applyTombstones(tombstones: unknown): void {
     }
   }
 }
-let configWatchers: Map<string, () => void> = new Map();
-let isDevMode = process.env.NODE_ENV !== 'production';
+
+// 热重载开关：开发模式默认开；生产可用 LINGXI_TEMPLATE_HOT_RELOAD=1 显式打开
+const hotReloadEnabled = process.env.NODE_ENV !== 'production' || process.env.LINGXI_TEMPLATE_HOT_RELOAD === '1';
+let watcherStarted = false;
 
 /**
  * 简单的模板引擎：{{variable}} 替换
@@ -437,9 +441,14 @@ function loadExternalConfig(): ChatModeTemplates | null {
       return null;
     }
     const raw = readFileSync(EXTERNAL_CONFIG_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as ChatModeTemplates;
+    const parsed = JSON.parse(raw) as unknown;
+    // 顶层必须是普通对象：null/数组/字符串/数字一律视为无效配置（保持内置默认，不抛异常）
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      console.warn('[ChatModeTemplates] 外部配置不是 JSON 对象，已忽略:', EXTERNAL_CONFIG_PATH);
+      return null;
+    }
     console.log(`[ChatModeTemplates] 已加载外部模板配置: ${EXTERNAL_CONFIG_PATH}`);
-    return parsed;
+    return parsed as ChatModeTemplates;
   } catch (err: any) {
     console.warn(`[ChatModeTemplates] 外部配置加载失败: ${err.message}`);
     return null;
@@ -448,21 +457,55 @@ function loadExternalConfig(): ChatModeTemplates | null {
 
 /**
  * 深度合并模板（外部覆盖内置）
+ *
+ * B12 加固：override 侧只接受白名单内的 mode/phase，
+ *   - 阻断 `result['__proto__'] = ...` 这类原型污染（Object.entries 会枚举 JSON.parse 产生的自有 __proto__）
+ *   - 阻断配置文件里的垃圾键进入缓存后被 saveTemplates 回写
+ * base 侧（磁盘上已有的内容）原样保留，保证「不认识的字段不被抹掉」。
  */
 function mergeTemplates(base: ChatModeTemplates, override: ChatModeTemplates): ChatModeTemplates {
-  const result = { ...base };
-  for (const [mode, modeConfig] of Object.entries(override)) {
-    if (!modeConfig || mode === '__deleted__') continue; // B5: 墓碑清单不是模式，不参与合并
-    result[mode as keyof ChatModeTemplates] = {
-      ...(base[mode as keyof ChatModeTemplates] || {}),
-      ...modeConfig,
-    } as any;
+  const result: Record<string, any> = { ...(base as any) };
+  for (const [mode, modeConfig] of Object.entries(override || {})) {
+    if (!modeConfig || typeof modeConfig !== 'object' || Array.isArray(modeConfig)) continue;
+    if (!isValidTemplateMode(mode)) continue; // B5/B12: 墓碑清单与白名单外模式都不参与合并
+    const baseMode = (base as any)?.[mode];
+    const mergedMode: Record<string, any> = { ...(baseMode && typeof baseMode === 'object' ? baseMode : {}) };
+    for (const [phase, tpl] of Object.entries(modeConfig as Record<string, any>)) {
+      if (!isValidTemplatePhase(mode, phase)) continue; // 白名单外阶段不进缓存
+      mergedMode[phase] = tpl;
+    }
+    result[mode] = mergedMode;
   }
-  return result;
+  return result as ChatModeTemplates;
+}
+
+/** 停止配置文件监听（幂等） */
+function stopConfigWatcher(): void {
+  if (!watcherStarted) return;
+  try { unwatchFile(EXTERNAL_CONFIG_PATH); } catch { /* ignore */ }
+  watcherStarted = false;
+}
+
+/** 启动配置文件监听（幂等：重复 init 不会叠加监听器） */
+function startConfigWatcher(): void {
+  if (watcherStarted || !hotReloadEnabled) return;
+  if (!existsSync(EXTERNAL_CONFIG_PATH)) return;
+  const watcher = watchFile(EXTERNAL_CONFIG_PATH, { interval: 1000 }, () => {
+    console.log('[ChatModeTemplates] 检测到配置文件变更，重新加载...');
+    const newExternal = loadExternalConfig();
+    if (newExternal) {
+      templateCache = mergeTemplates(DEFAULT_TEMPLATES, newExternal);
+      applyTombstones((newExternal as any).__deleted__); // B5: 热重载同步墓碑
+      console.log('[ChatModeTemplates] 热重载完成');
+    }
+  });
+  // 关键：轮询监听器默认会吊住事件循环，CLI/一次性脚本会退不出去
+  try { (watcher as any)?.unref?.(); } catch { /* ignore */ }
+  watcherStarted = true;
 }
 
 /**
- * 初始化模板系统
+ * 初始化模板系统（幂等，可重复调用）
  */
 export function initChatModeTemplates(): void {
   const external = loadExternalConfig();
@@ -470,30 +513,30 @@ export function initChatModeTemplates(): void {
     templateCache = mergeTemplates(DEFAULT_TEMPLATES, external);
     applyTombstones((external as any).__deleted__); // B5: 恢复删除墓碑，防内置模板复活
   }
-  
-  // 开发模式：监听配置文件变化，热重载
-  if (isDevMode && existsSync(EXTERNAL_CONFIG_PATH)) {
-    watchFile(EXTERNAL_CONFIG_PATH, { interval: 1000 }, () => {
-      console.log('[ChatModeTemplates] 检测到配置文件变更，重新加载...');
-      const newExternal = loadExternalConfig();
-      if (newExternal) {
-        templateCache = mergeTemplates(DEFAULT_TEMPLATES, newExternal);
-        applyTombstones((newExternal as any).__deleted__); // B5: 热重载同步墓碑
-        console.log('[ChatModeTemplates] 热重载完成');
-      }
-    });
-  }
+  startConfigWatcher();
+}
+
+/** 释放监听器（测试/优雅退出用；不改动缓存内容） */
+export function disposeChatModeTemplates(): void {
+  stopConfigWatcher();
+}
+
+/** 内部读取（不拷贝，热路径用） */
+function peekTemplate(mode: string, templateKey: string): ChatModeTemplate | undefined {
+  const modeConfig = (templateCache as any)[mode] as Record<string, ChatModeTemplate> | undefined;
+  return modeConfig?.[templateKey];
 }
 
 /**
  * 获取模板（带回退）
+ * 返回深拷贝：调用方（管理接口/渲染层）改了返回值也不会污染缓存
  */
 export function getTemplate<T extends keyof ChatModeTemplates>(
   mode: T,
   templateKey: string
 ): ChatModeTemplate | undefined {
-  const modeConfig = templateCache[mode] as Record<string, ChatModeTemplate> | undefined;
-  return modeConfig?.[templateKey];
+  const tpl = peekTemplate(mode as string, templateKey);
+  return tpl ? structuredClone(tpl) : undefined;
 }
 
 /**
@@ -505,7 +548,7 @@ export function renderPrompt(
   variables: TemplateVariables
 ): { prompt: string; forceJson?: boolean; jsonSchema?: object; functionCalling?: any } {
   // B5: 已墓碑化的模板不再回退到内置默认，否则删除会被回退绕过
-  let template = getTemplate(mode, templateKey);
+  let template = peekTemplate(mode as string, templateKey);
   if (!template && !deletedTemplates.has(`${mode}.${templateKey}`)) {
     template = DEFAULT_TEMPLATES[mode]?.[templateKey as keyof typeof DEFAULT_TEMPLATES[keyof ChatModeTemplates]];
   }
@@ -527,9 +570,15 @@ export function renderPrompt(
 
 /**
  * 获取所有模板（用于管理界面）
+ * 返回深拷贝，避免调用方改动嵌套对象污染缓存
  */
 export function getAllTemplates(): ChatModeTemplates {
-  return { ...templateCache };
+  return structuredClone(templateCache);
+}
+
+/** 已删除（墓碑化）的模板清单，形如 ['debate.stance']，管理界面据此提供「恢复默认」 */
+export function getDeletedTemplates(): string[] {
+  return Array.from(deletedTemplates);
 }
 
 /**
@@ -540,20 +589,15 @@ export function updateTemplate(
   templateKey: string,
   template: ChatModeTemplate
 ): void {
-  assertValidTemplateInput(mode as string, templateKey, template); // B12: 白名单+类型校验
-  if (!templateCache[mode]) {
-    templateCache[mode] = {} as any;
-  }
-  (templateCache[mode] as Record<string, ChatModeTemplate>)[templateKey] = template;
-  deletedTemplates.delete(`${mode}.${templateKey}`); // B5: 重新设置模板即清除其墓碑
-  console.log(`[ChatModeTemplates] 运行时更新模板: ${mode}.${templateKey}`);
+  setTemplate(mode, templateKey, template, false);
 }
 
 /**
  * 导出内置默认模板（用于生成配置文件示例）
+ * 返回深拷贝：外部改动不会污染内置默认值
  */
 export function getDefaultTemplates(): ChatModeTemplates {
-  return { ...DEFAULT_TEMPLATES };
+  return structuredClone(DEFAULT_TEMPLATES);
 }
 
 /**
@@ -607,38 +651,90 @@ export function deleteTemplate(
 }
 
 /**
+ * 恢复单个模板为内置默认（清除墓碑），可选持久化
+ * 解决「误删内置模板后没有入口恢复」的缺口
+ */
+export function resetTemplate(
+  mode: keyof ChatModeTemplates,
+  templateKey: string,
+  persist = true
+): boolean {
+  if (!isValidTemplateMode(mode as string) || !isValidTemplatePhase(mode as string, templateKey)) {
+    throw new TypeError(`非法模板模式/阶段: ${String(mode)}.${String(templateKey)}`);
+  }
+  const builtin = (DEFAULT_TEMPLATES as any)[mode]?.[templateKey] as ChatModeTemplate | undefined;
+  if (!builtin) return false; // 白名单与内置模板一一对应，理论上不会走到
+  const current = (templateCache as any)[mode];
+  (templateCache as any)[mode] = {
+    ...(current && typeof current === 'object' ? current : {}),
+    [templateKey]: structuredClone(builtin),
+  };
+  deletedTemplates.delete(`${mode}.${templateKey}`);
+  console.log(`[ChatModeTemplates] 恢复默认模板: ${mode}.${templateKey}${persist ? ' (持久化)' : ''}`);
+
+  if (persist) {
+    saveTemplates();
+  }
+  return true;
+}
+
+/** 全部恢复为内置默认（丢弃所有自定义与删除记录），可选持久化 */
+export function resetAllTemplates(persist = true): void {
+  templateCache = structuredClone(DEFAULT_TEMPLATES);
+  deletedTemplates = new Set();
+  console.log(`[ChatModeTemplates] 已恢复全部内置默认模板${persist ? ' (持久化)' : ''}`);
+  if (persist) {
+    saveTemplates();
+  }
+}
+
+/**
  * 持久化模板到外部配置文件
+ * 原子写：先写临时文件再 rename，避免写到一半崩溃把生产配置截断成半个 JSON
  */
 export function saveTemplates(): void {
+  const filePath = EXTERNAL_CONFIG_PATH;
   try {
-    const configDir = join(process.cwd(), 'config');
-    const filePath = join(configDir, 'chat-mode-templates.json');
-    
     // 读取现有配置（保留不认识的字段）
     let existing: ChatModeTemplates = {};
     if (existsSync(filePath)) {
       try {
         const raw = readFileSync(filePath, 'utf8');
-        existing = JSON.parse(raw) as ChatModeTemplates;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existing = parsed as ChatModeTemplates;
       } catch { /* ignore */ }
     }
     
     // 合并：运行时更新覆盖文件
-    const merged = mergeTemplates(existing, templateCache);
+    const merged = mergeTemplates(existing, templateCache) as Record<string, any>;
     // B5: 显式剔除已墓碑化的键，防止文件旧键经合并"复活"已删除模板
     for (const tomb of deletedTemplates) {
       const dot = tomb.indexOf('.');
       const m = tomb.slice(0, dot);
       const k = tomb.slice(dot + 1);
-      const mc = (merged as any)[m];
+      const mc = merged[m];
       if (mc && typeof mc === 'object') delete mc[k];
     }
     // B5: 持久化墓碑清单（重启/热重载时恢复删除状态）
-    (merged as any).__deleted__ = Array.from(deletedTemplates);
+    merged.__deleted__ = Array.from(deletedTemplates);
     
-    // 写入
+    // 写入（原子）
     const json = JSON.stringify(merged, null, 2);
-    writeFileSync(filePath, json, 'utf8');
+    mkdirSync(CONFIG_DIR, { recursive: true }); // 目录不存在时自动创建，避免 ENOENT
+    const tmpPath = `${filePath}.tmp-${process.pid}`;
+    try {
+      writeFileSync(tmpPath, json, 'utf8');
+      renameSync(tmpPath, filePath);
+    } catch (err: any) {
+      try { unlinkSync(tmpPath); } catch { /* ignore */ }
+      // Windows 上目标被编辑器/杀软占用时 rename 会失败：退化为直接覆盖写，优先保证可用性
+      if (['EPERM', 'EBUSY', 'EACCES', 'EXDEV'].includes(err?.code)) {
+        console.warn(`[ChatModeTemplates] 原子写入失败(${err.code})，退化为直接覆盖: ${filePath}`);
+        writeFileSync(filePath, json, 'utf8');
+      } else {
+        throw err;
+      }
+    }
     console.log('[ChatModeTemplates] 配置已持久化到', filePath);
   } catch (err: any) {
     console.error('[ChatModeTemplates] 持久化失败:', err.message);

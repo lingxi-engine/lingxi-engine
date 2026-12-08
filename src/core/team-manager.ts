@@ -89,7 +89,7 @@ export class TeamManager {
   create(name: string, description: string, ownerId: string, chatId?: string): Team {
     // Fix #10: 8字节随机 + 时间戳前缀
     const timestamp = Date.now().toString(36);
-    const teamId = 'team-' + timestamp + '-' + randomBytes(8).toString('hex');
+    const teamId = `team-${timestamp}-${randomBytes(8).toString('hex')}`;
     const teamChatId = chatId || `team-chat-${teamId}`;
     
     const team: Team = {
@@ -111,7 +111,7 @@ export class TeamManager {
         existingChat.free();
         createChat(teamChatId, 'group');
         // 添加创建者(owner)为参与者
-        addParticipant('p-team-' + teamId + '-owner', teamChatId, ownerId, undefined, 'owner');
+        addParticipant(`p-team-${teamId}-owner`, teamChatId, ownerId, undefined, 'owner');
       } else {
         existingChat.free();
       }
@@ -143,8 +143,8 @@ export class TeamManager {
     
     // 将AI作为参与者添加到群聊
     try {
-      addParticipant('p-team-' + teamId + '-' + agentId, team.chatId, undefined, agentId, role || 'member');
-    } catch (_e) { /* 可能已存在 */ }
+      addParticipant(`p-team-${teamId}-${agentId}`, team.chatId, undefined, agentId, role || 'member');
+    } catch { /* 可能已存在 */ }
     
     return true;
   }
@@ -160,7 +160,7 @@ export class TeamManager {
     try {
       const d = getDB();
       d.run("DELETE FROM team_members WHERE team_id = ? AND agent_id = ?", [teamId, agentId]);
-    } catch (_e) {}
+    } catch {}
     
     return true;
   }
@@ -213,7 +213,7 @@ export class TeamManager {
         const d = getDB();
         d.run("DELETE FROM team_members WHERE team_id = ?", [teamId]);
         d.run("DELETE FROM team_groups WHERE id = ?", [teamId]);
-      } catch (_e) {}
+      } catch {}
     }
     return existed;
   }

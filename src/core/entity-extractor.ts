@@ -5,8 +5,8 @@
  * 对标 Mem0 的实体链接能力。
  */
 
-import { logger } from './logger.js';
 import { getDB } from '../storage/db.js';
+import { logger } from './logger.js';
 
 // ─── 类型 ───
 
@@ -97,7 +97,7 @@ ${text.slice(0, 4000)}
             upStmt.step(); upStmt.free();
           } else {
             const insStmt = getDB().prepare('INSERT INTO entities (id, chat_id, agent_id, type, value, context, confidence, first_seen, last_seen, count) VALUES (?,?,?,?,?,?,?,?,?,1)');
-            insStmt.bind(['ent-' + now + '-' + Math.random().toString(36).slice(2, 8), chatId, agentId, type, value, item.context || null, item.confidence || 0.8, now, now]);
+            insStmt.bind([`ent-${now}-${Math.random().toString(36).slice(2, 8)}`, chatId, agentId, type, value, item.context || null, item.confidence || 0.8, now, now]);
             insStmt.step(); insStmt.free();
             newCount++;
           }

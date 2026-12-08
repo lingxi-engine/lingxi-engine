@@ -185,7 +185,7 @@ export const globalImportanceScorer = new ImportanceScorer();
  */
 export function inferEntityType(key: string, value: string): ImportanceSignal['entityType'] {
   const k = key.toLowerCase();
-  const v = value.toLowerCase();
+  void (value.toLowerCase());
   
   // 身份类
   if (/(姓名|名字|叫|身份证|手机|邮箱|地址|微信|qq|电话)/.test(k)) return 'identity';
