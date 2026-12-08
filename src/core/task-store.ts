@@ -1,4 +1,11 @@
 /**
+ * ⚠️ NOT-WIRED（2026-12-09）：本文件仅被 src/core/goal-executor.ts 引用，
+ * 而 goal-executor.ts 在生产代码中零引用（index.ts 未 import）。
+ * 即「目标闭环自治执行引擎 v2.0」的组成部分，属待上线功能，
+ * ⚠️ 请勿按死代码归档或删除。详见 goal-executor.ts 顶部说明。
+ */
+
+/**
  * task-store.ts — 任务级 checkpoint 持久化存储（断点续传唯一真相源）
  *
  * 架构升级核心组件之一：

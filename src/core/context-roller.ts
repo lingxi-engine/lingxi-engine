@@ -1,4 +1,11 @@
 /**
+ * ⚠️ NOT-WIRED（2026-12-09）：本文件仅被 src/core/goal-executor.ts 引用，
+ * 而 goal-executor.ts 在生产代码中零引用（index.ts 未 import）。
+ * 即「目标闭环自治执行引擎 v2.0」的组成部分，属待上线功能，
+ * ⚠️ 请勿按死代码归档或删除。详见 goal-executor.ts 顶部说明。
+ */
+
+/**
  * context-roller.ts — 上下文滚动压缩持久化（防几十小时任务上下文爆掉）
  *
  * 架构升级核心组件之一：

@@ -2880,7 +2880,9 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     try {
       db.addMessage({ id: msgId, chatId, senderType: 'user', senderId: 'goal-tracker', content, type: 'text', timestamp: Date.now() });
       broadcast({ type: 'message.new', chatId, from: 'goal-tracker', senderId: 'goal-tracker', senderType: 'user', content, timestamp: Date.now() });
-      // 触发 AI 执行目标 — 这里传递 taskGoal 让 router 知道这是目标任务
+      // 触发 AI 执行目标。注意：第 4 个参数是 replyTo（无回复目标，传 undefined），不是 taskGoal；
+      // taskGoal 属于 router.generateReply 的参数位。此处仅单次调用——无监督循环/无验收裁判/
+      // 无断点续传；完整闭环执行引擎见 src/core/goal-executor.ts（v2.0，尚未接线）
       try { processUserMessage(chatId, 'goal-tracker', content, undefined, router, broadcast); } catch (e: any) {
         console.error(`[GoalTracker] 触发AI执行失败:`, e?.message || e);
       }
