@@ -39,6 +39,32 @@ const all = [];
 const srcFiles = all.filter((f) => !f.split('/').some((seg) => TEST_DIRS.has(seg)));
 const reachable = new Set();
 
+/**
+ * 剥离 JS/TS 注释，避免「被注释掉的 import」被当成有效引用（假阴性）。
+ * 2026-12-09 新增：此前 `// import { x } from './old.js'` 这类注释会被正则命中，
+ * 导致真正无人引用的模块被判为可达。
+ *
+ * 保守实现：块注释整体移除；行注释仅当 `//` 位于单/双引号之外时才截断，
+ * 以免误伤字符串里的 URL（https://...）。
+ */
+function stripComments(code) {
+  const noBlock = code.replace(/\/\*[\s\S]*?\*\//g, '');
+  return noBlock
+    .split('\n')
+    .map((line) => {
+      let inSingle = false;
+      let inDouble = false;
+      for (let i = 0; i < line.length - 1; i++) {
+        const ch = line[i];
+        if (ch === "'" && !inDouble) inSingle = !inSingle;
+        else if (ch === '"' && !inSingle) inDouble = !inDouble;
+        else if (ch === '/' && line[i + 1] === '/' && !inSingle && !inDouble) return line.slice(0, i);
+      }
+      return line;
+    })
+    .join('\n');
+}
+
 /** 把 import specifier 解析成 src 下的真实文件路径 */
 function resolveSpec(spec, from) {
   if (!spec.startsWith('.')) return null;
@@ -57,6 +83,7 @@ while (queue.length) {
   reachable.add(f);
   let src = '';
   try { src = readFileSync(f, 'utf8'); } catch { continue; }
+  src = stripComments(src);
   // 2026-12-08: 补上裸副作用导入 `import "./x"` —— 旧正则只认 from/import()/require()，
   // 把 src/ai/model-health.ts 里 `import "./ai-metrics.js"` 拉起的模块误判成死代码。
   const re = /(?:from\s*|import\s*\(\s*|require\s*\(\s*|^\s*import\s+)['"]([^'"]+)['"]/gm;
