@@ -2,6 +2,17 @@
  * RBAC 权限检查工具
  * 用于好友/群聊的动作级权限控制
  *
+ * ⚠️ @status NOT-WIRED —— 本模块未接入生产链路（2026-12-09 核实，详见 docs/UNWIRED-MODULES.md）
+ *
+ * - 全仓唯一引用者是 src/tests/rbac.test.ts（206 行）。生产代码（index.ts、src/routes/*、
+ *   mobile、web）零调用 —— 因此该测试全绿 ≠ 权限体系已生效。
+ * - 现役权限判断全部内联在 src/routes/friends-chats.ts（移除成员 490–511、删除会话 532–536、
+ *   读取/修改模式 598–617），策略比本文件更宽松：例如 chat.change_mode 本文件要求 admin+，
+ *   现役允许任意参与者；chat.delete 本文件要求 owner，现役允许参与者。
+ * - index.ts 对 src/server/rbac.ts 仅做副作用导入（import './src/server/rbac.js'），
+ *   其导出的 rbac() / getParticipantRole 在 index.ts 内零调用。
+ * - 接线属于行为变更（会收紧现有权限，普通成员将无法修改群模式），需产品确认 + 回归测试。
+ *
  * 2026-11-14 B2 修复：getUserChatRole/getUserFriendshipRole 原为 async（返回 Promise），
  * 但同步的 checkChatPermission/checkFriendshipPermission 未 await，导致 role 恒为 Promise
  * 对象 → actionPerms[Promise] 恒 undefined → 任何角色任何动作都被拒绝（连 owner 也不例外）。
