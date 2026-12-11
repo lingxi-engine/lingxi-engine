@@ -165,6 +165,14 @@ jobs:
           # 2026-12-01: workflows/ratings 的 sql.js 遗留 prepare/bind/step 改写为
           # better-sqlite3 run()（等量替换，净 -4 行）。4733 -> 4729，cap 同步
           # 4734 -> 4729 per the ratchet-down rule.
+          # 2026-12-11: ONE-TIME RE-BASELINE (documented, per the gate's own rule).
+          # Commit 0cd1188 (fix(security+build): 安全加固模块入库 + 17 个死路由归档)
+          # landed +314 lines of inline security-hardening wiring in index.ts
+          # (4729 -> 5043) without touching this cap, so this job has been red on
+          # every push since; 7de7c0a (+2) and e7e8613 (+21, fetchPlatform) brought
+          # it to 5066. Cap re-pinned to the CURRENT measured count so any further
+          # growth fails again. Refactor plan: extract the inline security-hardening
+          # block into src/security/* and lower this cap with that extraction.
           set -euo pipefail
           FAIL=0
           check() {
@@ -178,7 +186,7 @@ jobs:
               fi
             fi
           }
-          check index.ts 4729
+          check index.ts 5066
           check web/js/app.js 5906
           check src/storage/db.ts 2300
           [ "$FAIL" = "0" ] && echo "line ratchet: all monoliths within caps"

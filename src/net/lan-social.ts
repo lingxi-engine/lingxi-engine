@@ -258,8 +258,10 @@ export class LanSocialHub {
 
   /** 本机用户处理好友请求（accept/reject） */
   async respondFriendRequest(requestId: string, action: 'accept' | 'reject'): Promise<any> {
-    const result = respondFriendRequest(requestId, action) as { ok: boolean; status: string; error?: string };
-    if (result.error) throw new Error(result.error);
+    const result = respondFriendRequest(requestId, action);
+    // db.respondFriendRequest 只返回 {ok,status}（无 error 字段）：原来的 result.error 判定永不触发，
+    // DB 未初始化时 ok:false 会被当成成功继续往下走。改为检查 !result.ok（与 routes/friends-chats.ts 一致）。
+    if (!result.ok) throw new Error(`respondFriendRequest failed: ${result.status}`);
     if (action !== 'accept') return { ok: true, status: 'denied' };
 
     // 查出这条申请的双方（直接读 friendship 行）

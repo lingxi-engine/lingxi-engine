@@ -49,7 +49,8 @@ describe('好友申请双形态互查 (P0)', () => {
     const reqs = getFriendRequests('10002');
     const rid = reqs.incoming[0].id;
     const resp = respondFriendRequest(rid, 'accept');
-    expect(resp.error).toBeUndefined();
+    // db.respondFriendRequest 返回 {ok,status}，没有 error 字段 —— 原断言永远为真，等于没测
+    expect(resp).toEqual({ ok: true, status: 'accepted' });
     expect(listFriends('u-bbb').some((f: any) => f.friendId === 'u-aaa')).toBe(true);
     expect(listFriends('10002').some((f: any) => f.friendId === 'u-aaa')).toBe(true);
     expect(listFriends('u-aaa').some((f: any) => f.friendId === 'u-bbb')).toBe(true);

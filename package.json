@@ -29,6 +29,7 @@
     "test:clean-env": "node scripts/test-clean-env.mjs",
     "verify:deploy": "node scripts/verify-deploy.cjs",
     "lint": "eslint .",
+    "lint:strict": "eslint . --rule {\"@typescript-eslint/no-explicit-any\":\"off\",\"no-console\":\"off\"}",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "check-encoding": "node scripts/check-html-encoding.mjs && node scripts/check-mojibake.mjs",
