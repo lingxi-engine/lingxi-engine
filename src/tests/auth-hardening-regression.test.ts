@@ -24,6 +24,8 @@ import { describe, expect, it } from 'vitest';
 
 const ROOT = join(__dirname, '..', '..');
 const src = readFileSync(join(ROOT, 'index.ts'), 'utf8');
+/** admin 路由实现（2026-12-09 从 index.ts 抽出）；守卫与挂载顺序仍看 index.ts */
+const admin = readFileSync(join(ROOT, 'src', 'routes', 'admin-console.ts'), 'utf8');
 
 describe('登录限流加固', () => {
   it('两个登录入口都挂了 IP 桶 + 账号桶', () => {
@@ -67,47 +69,55 @@ describe('登录限流加固', () => {
   });
 });
 
-describe('管理后台端点必须挂载在 index.ts，且受 adminAuth 保护', () => {
-  it('dashboard / usage / ban / unban / delete 都在 index.ts', () => {
-    expect(src).toContain("app.get('/api/admin/dashboard'");
-    expect(src).toContain("app.get('/api/admin/usage'");
-    expect(src).toContain("app.post('/api/admin/users/:id/ban'");
-    expect(src).toContain("app.post('/api/admin/users/:id/unban'");
-    expect(src).toContain("app.delete('/api/admin/users/:id'");
+describe('管理后台端点：实现在 src/routes/admin-console.ts，由入口在 adminAuth 守卫之后挂载', () => {
+  // 2026-12-09：admin 路由从 index.ts 抽到 src/routes/admin-console.ts（index.ts 5066 → 4807 行）。
+  // 契约随之升级为两条：① 路由实现确实在模块里；② 入口导入并在守卫之后调用注册函数。
+  // 只满足 ① 不满足 ② 就是「写好没挂载」；只满足 ② 不满足 ① 是空壳。
+  const REGISTER_RE = /registerAdminConsoleRoutes\s*\(\s*app\b/;
+  // 只看代码、不看注释：模块文件头部的说明里会提到 app.use(...)，剥掉注释再判定
+  const stripComments = (t: string) => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+
+  it('入口导入 registerAdminConsoleRoutes，且调用点在 adminAuth 守卫之后', () => {
+    expect(src).toMatch(/import \{ registerAdminConsoleRoutes \} from '\.\/src\/routes\/admin-console\.js'/);
+    const guard = src.indexOf("app.use('/api/admin/*', adminAuth)");
+    expect(guard, 'index.ts 缺少 adminAuth 守卫').toBeGreaterThan(-1);
+    const call = src.search(REGISTER_RE);
+    expect(call, 'index.ts 未调用 registerAdminConsoleRoutes(app, ...)').toBeGreaterThan(guard);
+    // 守卫单一来源在入口：模块内不得再挂 app.use（避免「路由在前、守卫在后」的假安全）
+    expect(stripComments(admin)).not.toMatch(/\bapp\.use\(/);
   });
 
-  it('adminAuth 守卫注册在这些端点之前（否则等于裸奔）', () => {
-    const guard = src.indexOf("app.use('/api/admin/*', adminAuth)");
-    expect(guard).toBeGreaterThan(-1);
-    for (const route of ["'/api/admin/dashboard'", "'/api/admin/usage'", "'/api/admin/users/:id/ban'", "'/api/admin/users/:id'"]) {
-      const at = src.indexOf('app.' + (route.includes('users') ? (route.includes('ban') ? 'post' : 'delete') : 'get') + '(' + route);
-      expect(at, route + ' 未找到').toBeGreaterThan(guard);
-    }
+  it('dashboard / usage / ban / unban / delete 都在 admin-console.ts', () => {
+    expect(admin).toContain("app.get('/api/admin/dashboard'");
+    expect(admin).toContain("app.get('/api/admin/usage'");
+    expect(admin).toContain("app.post('/api/admin/users/:id/ban'");
+    expect(admin).toContain("app.post('/api/admin/users/:id/unban'");
+    expect(admin).toContain("app.delete('/api/admin/users/:id'");
   });
 
   it('dashboard 用 better-sqlite3 写法，不含 sql.js 风格 API', () => {
-    const i = src.indexOf("app.get('/api/admin/dashboard'");
-    const chunk = src.slice(i, i + 2500);
+    const i = admin.indexOf("app.get('/api/admin/dashboard'");
+    const chunk = admin.slice(i, i + 2500);
     expect(chunk).toMatch(/getDB\(\)\.prepare\(/);
     expect(chunk).not.toMatch(/getAsObject|\.step\(\)/);
   });
 
   it('dashboard 用户列表显式选列，不泄露 password_hash', () => {
-    const i = src.indexOf("app.get('/api/admin/dashboard'");
-    const chunk = src.slice(i, i + 2500);
+    const i = admin.indexOf("app.get('/api/admin/dashboard'");
+    const chunk = admin.slice(i, i + 2500);
     expect(chunk).toMatch(/SELECT id, numeric_id, display_name, email, username, status, email_verified, created_at, last_active_at FROM users/);
     expect(chunk).not.toMatch(/SELECT \* FROM users/);
   });
 
   it('删除接口必须要求 confirm:true', () => {
-    const i = src.indexOf("app.delete('/api/admin/users/:id'");
-    const chunk = src.slice(i, i + 600);
+    const i = admin.indexOf("app.delete('/api/admin/users/:id'");
+    const chunk = admin.slice(i, i + 600);
     expect(chunk).toMatch(/req\.body\.confirm !== true/);
   });
 
   it('删除顺序：先收集独占会话，再清理 participants（顺序 bug 回归）', () => {
-    const i = src.indexOf("app.delete('/api/admin/users/:id'");
-    const chunk = src.slice(i, i + 4000);
+    const i = admin.indexOf("app.delete('/api/admin/users/:id'");
+    const chunk = admin.slice(i, i + 4000);
     const collect = chunk.indexOf('let doomed: string[] = []');
     const sweep = chunk.indexOf('PRAGMA table_info');
     const deleteUser = chunk.indexOf('DELETE FROM users WHERE id = ?');
@@ -117,8 +127,8 @@ describe('管理后台端点必须挂载在 index.ts，且受 adminAuth 保护',
   });
 
   it('封禁必须吊销该用户全部未吊销会话', () => {
-    const i = src.indexOf("app.post('/api/admin/users/:id/ban'");
-    const chunk = src.slice(i, i + 900);
+    const i = admin.indexOf("app.post('/api/admin/users/:id/ban'");
+    const chunk = admin.slice(i, i + 900);
     expect(chunk).toMatch(/UPDATE user_sessions SET revoked_at/);
     expect(chunk).toMatch(/status = 'banned'/);
   });

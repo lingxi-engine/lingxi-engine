@@ -173,6 +173,11 @@ jobs:
           # it to 5066. Cap re-pinned to the CURRENT measured count so any further
           # growth fails again. Refactor plan: extract the inline security-hardening
           # block into src/security/* and lower this cap with that extraction.
+          # 2026-12-09: admin routes (index.ts 1367-1626) extracted to
+          # src/routes/admin-console.ts via registerAdminConsoleRoutes(app, ctx);
+          # the adminAuth guard stays in index.ts ahead of the registration call.
+          # index.ts 5066 -> 4807, cap ratcheted DOWN to the measured count.
+          # Next step remains: extract the inline security-hardening block.
           set -euo pipefail
           FAIL=0
           check() {
@@ -186,7 +191,7 @@ jobs:
               fi
             fi
           }
-          check index.ts 5066
+          check index.ts 4807
           check web/js/app.js 5906
           check src/storage/db.ts 2300
           [ "$FAIL" = "0" ] && echo "line ratchet: all monoliths within caps"

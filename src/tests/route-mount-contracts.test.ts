@@ -159,6 +159,19 @@ const PROD_SRC = ALL_SRC.filter(f => !/[\\/](\.?__?)?tests?[\\/]/.test(f) && !f.
 const readStripped = (f: string) => stripComments(fs.readFileSync(f, 'utf8').replace(/\r/g, ''));
 
 /**
+ * 管理后台路由实现（2026-12-09 从 index.ts 抽出，index.ts 5066 → 4807 行）。
+ * 入口必须：① 从 ./src/routes/admin-console.js 导入 registerAdminConsoleRoutes；
+ *           ② 在 app.use('/api/admin/*', adminAuth) 之后调用它。
+ * 两条都满足，模块内的 app.get/post(...) 才等价于「挂在入口、守卫之后」。
+ */
+const ADMIN_MODULE = path.join(ROOT, 'src', 'routes', 'admin-console.ts');
+const adminEntry = readStripped(ADMIN_MODULE);
+const adminEntryLines = adminEntry.split('\n');
+/** 入口里 registerAdminConsoleRoutes(app, ...) 的调用行（1-based；import 行不算） */
+const adminRegisterLine =
+  entryLines.findIndex(l => /registerAdminConsoleRoutes\s*\(\s*app\b/.test(l)) + 1;
+
+/**
  * 用 TypeScript AST 提取源码里所有字符串/模板字面量的**内容**。
  *
  * 为什么不用手搓的引号状态机：模板串嵌套、正则字面量里的引号
@@ -238,29 +251,47 @@ const KNOWN_REFERENCED_NOT_MOUNTED: string[] = [];
 
 describe('路由挂载契约', () => {
   it('关键端点必须在入口文件里真实注册（防「写好没挂载」）', () => {
+    // /api/admin/* 的实现位于 admin-console.ts；其「真实注册」由下一个用例（入口在守卫之后调用）保证
     const missing: string[] = [];
     for (const { method, route, why } of CRITICAL_ROUTES) {
-      const re = new RegExp(`${method.replace('.', '\\.')}\\(\\s*${QUOTES}${route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${QUOTES}`);
-      if (!re.test(entry)) missing.push(`${method}('${route}') —— ${why}`);
+      const re = new RegExp(`${method.replace('.', '\\.')}\\(\\s*${QUOTES}${route.replace(/[.*+?^${}()|[\\]\\]/g, '\\$&')}${QUOTES}`);
+      const haystack = route.startsWith('/api/admin/') ? entry + '\n' + adminEntry : entry;
+      if (!re.test(haystack)) missing.push(`${method}('${route}') —— ${why}`);
     }
-    expect(missing, `以下关键端点未在 index.ts 注册：\n  ${missing.join('\n  ')}`).toEqual([]);
+    expect(missing, `以下关键端点未在 index.ts / admin-console.ts 注册：\n  ${missing.join('\n  ')}`).toEqual([]);
+  });
+
+  it('admin-console 模块必须被入口在 adminAuth 守卫之后挂载（模块内路由才算真实注册）', () => {
+    expect(entry, 'index.ts 未导入 registerAdminConsoleRoutes').toMatch(/import \{ registerAdminConsoleRoutes \} from '\.\/src\/routes\/admin-console\.js'/);
+    const guardLine = entryLines.findIndex(l => l.includes("app.use('/api/admin/*', adminAuth)")) + 1;
+    expect(guardLine, "index.ts 里必须有 app.use('/api/admin/*', adminAuth)").toBeGreaterThan(0);
+    expect(adminRegisterLine, 'index.ts 未调用 registerAdminConsoleRoutes(app, ...) → admin-console.ts 全部路由生产 404').toBeGreaterThan(0);
+    expect(
+      adminRegisterLine,
+      `registerAdminConsoleRoutes 在第 ${adminRegisterLine} 行，早于守卫第 ${guardLine} 行 → admin 路由鉴权绕过`,
+    ).toBeGreaterThan(guardLine);
+    // 守卫单一来源在入口：模块内不得再挂 app.use（避免「路由在前、守卫在后」的假安全）
+    expect(adminEntry).not.toMatch(/\bapp\.use\(/);
   });
 
   it('admin 鉴权守卫必须存在且覆盖所有 admin 写操作', () => {
     const guardLine = entryLines.findIndex(l => l.includes("app.use('/api/admin/*', adminAuth)")) + 1;
     expect(guardLine, "index.ts 里必须有 app.use('/api/admin/*', adminAuth)").toBeGreaterThan(0);
+    // 模块整体在守卫之后挂载，等价于模块内每条写操作都在守卫之后
+    expect(adminRegisterLine, 'index.ts 未调用 registerAdminConsoleRoutes(app, ...)').toBeGreaterThan(guardLine);
 
     const bypassed: string[] = [];
     for (const { method, route } of ADMIN_MUTATIONS) {
       const re = new RegExp('app\\.' + method + '\\s*\\(');
-      const idx = entryLines.findIndex(l => l.includes(`('${route}'`) && re.test(l));
-      if (idx < 0) {
-        bypassed.push(`${method.toUpperCase()} ${route}：未找到注册行`);
-        continue;
-      }
-      const line = idx + 1;
-      if (line < guardLine) {
-        bypassed.push(`${method.toUpperCase()} ${route}：注册在第 ${line} 行，早于守卫第 ${guardLine} 行 → 鉴权绕过`);
+      const inEntry = entryLines.findIndex(l => l.includes(`('${route}'`) && re.test(l));
+      const inModule = adminEntryLines.findIndex(l => l.includes(`('${route}'`) && re.test(l));
+      if (inEntry >= 0) {
+        // 仍留在入口的 admin 写操作：逐行核对，必须位于守卫之后
+        if (inEntry + 1 < guardLine) {
+          bypassed.push(`${method.toUpperCase()} ${route}：入口第 ${inEntry + 1} 行，早于守卫第 ${guardLine} 行 → 鉴权绕过`);
+        }
+      } else if (inModule < 0) {
+        bypassed.push(`${method.toUpperCase()} ${route}：index.ts 与 admin-console.ts 均未找到注册行`);
       }
     }
     expect(bypassed, `admin 写操作鉴权顺序错误：\n  ${bypassed.join('\n  ')}`).toEqual([]);
@@ -327,7 +358,7 @@ describe('路由挂载契约', () => {
       'template.reset',
       'template.reset_all',
     ];
-    const missing = actions.filter(a => !entry.includes(`action: '${a}'`));
+    const missing = actions.filter(a => !(entry + '\n' + adminEntry).includes(`action: '${a}'`));
     expect(missing, `以下操作缺少 recordAudit 埋点（/api/admin/audit-logs 查不到）：${missing.join(', ')}`).toEqual([]);
   });
 });
