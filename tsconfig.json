@@ -21,6 +21,7 @@
     "dist",
     "workspace",
     "bench",
+    "tmp",
     "src/core/index.ts",
     "src/router.ts",
     "src/index.ts",
