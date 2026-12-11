@@ -122,7 +122,9 @@ export function jwtAuth(options: AuthOptions = {}) {
     // v2.0.5: 个人本地引擎兜底——未携带任何认证头时自动放行
     // 本地部署无需登录即可使用；v2.0.7 收紧：仅限本地/内网来源，公网来源不放行
     if (!authHeader && !adminTokenHeader) {
-      if (isTrustedLocalSource(req)) {
+      // 中继转发的请求（app-connect handleRelayRequest 注入 x-lingxi-relayed）不得享受内网免登录：
+      // 它在电脑端恒为 127.0.0.1 来源，否则 Hub 侧任何登录用户都能借中继以 admin 身份操控这台电脑。
+      if (!req.headers['x-lingxi-relayed'] && isTrustedLocalSource(req)) {
         const platformAdmin = (globalThis as any).__platformAdminUser;
         if (platformAdmin) {
           // 平台模式：使用平台 admin 用户信息

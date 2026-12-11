@@ -396,6 +396,14 @@
       })
       .catch(function (e) {
         if (e && e.status === 401) { clearSession(); goLogin(); return; }
+        // 只有旧引擎（404：接口不存在）才降级显示本机。其他错误（500/502/超时）必须如实提示，
+        // 否则 Hub 挂了、目录库坏了，用户看到的都是「1 台设备在线」—— 把故障伪装成正常。
+        if (e && e.status !== 404) {
+          devices = [];
+          renderDevices();
+          toast(t('err.network'));
+          return;
+        }
         // 旧引擎没有该接口：至少显示当前这台
         devices = [{
           instanceId: 'self',
@@ -601,7 +609,11 @@
           }
           enterHome();
         })
-        .catch(function () { clearSession(); goLogin(); });
+        .catch(function (e) {
+          // 只有 401（真的没登录/过期）才清登录态；网络抖动导致的失败不该把人踢回登录页
+          if (e && e.status === 401) { clearSession(); goLogin(); return; }
+          enterHome();
+        });
     } else {
       goLogin();
     }

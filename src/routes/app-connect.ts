@@ -33,7 +33,7 @@
  *  - 电脑灵犀（Node）：在电脑端登录账号时自动把自己登记到 Hub，并每 60s 心跳。
  */
 import { randomBytes, randomUUID, timingSafeEqual } from 'crypto';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, unlinkSync } from 'fs';
 import { hostname, networkInterfaces } from 'node:os';
 import { join } from 'path';
 import { WebSocket as WsClient } from 'ws';
@@ -418,6 +418,8 @@ export class AppConnectService {
     if (!instanceId) throw new Error('缺少 instanceId');
     const ownerKey = this.ownerKeyOf(user);
     const old = this.getInstance(instanceId);
+    // 归属校验：已登记的实例只允许原 owner 重新登记，否则任何登录用户都能用别人的 instanceId 把 ownerKey 改成自己
+    if (old && old.ownerKey && old.ownerKey !== ownerKey) throw new Error('not_your_instance');
     const secret = this.getSecret(instanceId) || generateInstanceSecret();
     const rec: AppInstanceRecord = {
       instanceId,
@@ -1137,7 +1139,9 @@ export class AppConnectService {
     const method = String(msg.method || 'GET').toUpperCase();
     const path = String(msg.path || '/');
     if (!path.startsWith('/')) throw new Error('bad_path');
-    const headers = msg.headers || {};
+    // 标记为「中继转发」：jwt-auth 看到此头就不再给内网免登录兜底。中继请求在电脑端恒为 127.0.0.1 来源，
+    // 不加标记的话 Hub 侧任何登录用户都能借中继以 admin 身份操控这台电脑（2026-12-11 安全审计）。
+    const headers = { ...(msg.headers || {}), 'x-lingxi-relayed': '1' };
     let body: any = msg.body;
     if (body && typeof body === 'object') body = JSON.stringify(body);
 
@@ -1231,7 +1235,7 @@ export class AppConnectService {
         const r = self.register(req.user, req.body, 'desktop');
         res.json(r);
       } catch (e: any) {
-        res.status(400).json({ ok: false, error: e?.message || 'register_failed' });
+        res.status(e?.message === 'not_your_instance' ? 403 : 400).json({ ok: false, error: e?.message || 'register_failed' });
       }
     });
 
@@ -1269,6 +1273,10 @@ export class AppConnectService {
             }
           }
           return res.status(404).json({ ok: false, error: 'instance_not_found' });
+        }
+        // 归属校验：只能给自己名下的设备申请接管票据（本机除外），否则 Hub 上任何登录用户都能接管别人的电脑
+        if (instanceId !== self.instanceId && it.ownerKey !== self.ownerKeyOf(req.user)) {
+          return res.status(403).json({ ok: false, error: 'not_your_instance' });
         }
         if (instanceId !== self.instanceId && Date.now() - it.lastSeen > ONLINE_WINDOW_MS) {
           return res.status(409).json({ ok: false, error: 'instance_offline' });
@@ -1398,13 +1406,12 @@ export class AppConnectService {
         const instanceId = String(req.query?.instanceId || '').trim();
         const ticket = String(req.query?.ticket || '').trim();
         if (!instanceId) return res.status(400).json({ ok: false, error: 'missing_instance_id' });
-        // 票据校验：手机必须持有有效票据才能通过中继访问电脑
-        if (ticket) {
-          const known = self.getSecret(instanceId);
-          const t = self.tickets.get(ticket);
-          if (!known || !t || t.used || t.exp < Date.now() || t.instanceId !== instanceId) {
-            return res.status(401).json({ ok: false, error: 'ticket_invalid_or_expired' });
-          }
+        // 票据必填：此接口会剥掉 Authorization，无票据的中继请求会以 127.0.0.1 身份落到电脑端 —— 等于任何登录用户都能接管任意设备
+        if (!ticket) return res.status(401).json({ ok: false, error: 'ticket_required' });
+        const known = self.getSecret(instanceId);
+        const t = self.tickets.get(ticket);
+        if (!known || !t || t.used || t.exp < Date.now() || t.instanceId !== instanceId) {
+          return res.status(401).json({ ok: false, error: 'ticket_invalid_or_expired' });
         }
         const body = ['GET', 'HEAD'].includes(req.method) ? null : req.body;
         const out = await self.relayRequest(instanceId, req.method, req.originalUrl || req.url, req.headers, body);
@@ -1478,13 +1485,29 @@ export class AppConnectService {
       });
     });
 
-    app.post('/api/app/unlink', self.deps.requireAuth, (_req: any, res: any) => {
+    app.post('/api/app/unlink', self.deps.requireAuth, (req: any, res: any) => {
+      // 解绑是机器级操作：只允许 admin（自建单用户模式下本机访问天然是 admin）
+      if (!(req.user?.roles || []).includes('admin')) {
+        return res.status(403).json({ ok: false, error: 'admin_only' });
+      }
       self.link = null;
       try {
         if (self.heartbeatTimer) clearInterval(self.heartbeatTimer);
         self.heartbeatTimer = null;
         if (self.relayTimer) clearInterval(self.relayTimer);
         self.relayTimer = null;
+        // 真正断开中继长连接并让旧的重连闭包失效；否则解绑后远程通道仍然活着
+        self.relayGen = (self.relayGen || 0) + 1;
+        try { self.relaySocket?.close?.(); } catch { /* ignore */ }
+        self.relaySocket = null;
+        // 删掉落盘的绑定，否则下次启动 loadLink() 原样读回，心跳和中继自动恢复
+        if (existsSync(self.linkFile)) unlinkSync(self.linkFile);
+        // 吊销本机全部票据与中继会话键（内存 + runtime_state）
+        for (const [k, v] of self.tickets) {
+          if (v.instanceId !== self.instanceId) continue;
+          self.tickets.delete(k);
+          try { deleteRuntimeState(`relay_key.${k}`); } catch { /* ignore */ }
+        }
       } catch { /* ignore */ }
       res.json({ ok: true });
     });

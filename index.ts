@@ -4527,8 +4527,8 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const jwtUser = (req as any).user;
       const roles: string[] = (jwtUser && jwtUser.roles) || [];
       const isAdmin = roles.includes('admin');
-      const ra = String((req.socket && req.socket.remoteAddress) || '').replace('::ffff:', '');
-      const isLocal = ra === '127.0.0.1' || ra === '::1' || ra === '';
+      const ra = String(req.ip || (req.socket && req.socket.remoteAddress) || '').replace('::ffff:', '');
+      const isLocal = !req.headers['x-forwarded-for'] && (ra === '127.0.0.1' || ra === '::1' || ra === '');
       const allowLocal = String(process.env.UPDATE_ALLOW_LOCAL || '1') !== '0';
       let userCount = 0;
       try { const r0 = getDB().exec('SELECT COUNT(*) AS c FROM users'); userCount = Number(r0[0].values[0][0]) || 0; } catch {}

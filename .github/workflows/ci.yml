@@ -52,6 +52,11 @@ jobs:
         # 2026-09-17 fix: remove continue-on-error and head pipe (pipe swallows tsc exit code)
         run: npx tsc --noEmit --skipLibCheck
 
+      - name: ESLint (errors only)
+        # 2026-12-11: 本地 eslint 0 error / ~2900 warning（any + console 占 95%，另案治理）。
+        # --quiet 只看 error：让真问题能被看见，又不被 any 的噪音淹没。
+        run: npx eslint . --quiet
+
       - name: API contract gate (frontend calls vs backend routes)
         # 2026-12-08: scripts/api-contract-scan.mjs 之前和 check-docs.mts 一样「存在但没接进 CI」。
         # 结果：986 个测试全绿，生产里却仍有一批「前端在调、后端已退役」的端点。
