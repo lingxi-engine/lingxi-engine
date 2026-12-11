@@ -59,6 +59,14 @@ jobs:
         # （vitest 里也有 src/tests/api-contract-scan.test.ts 做同样的断言，这里单独跑一遍是为了给出直白的报错。）
         run: node scripts/api-contract-scan.mjs
 
+      - name: Unreachable-module registry gate (NOT-WIRED)
+        # 2026-12-11: scripts/audit-unreachable-modules.mjs 从生产入口做 import 图可达性分析，
+        # 凡「未接线且未登记到 docs/UNWIRED-MODULES.md」的 src 模块一律红灯。
+        # 背景：core/rbac.ts、core/goal-executor.ts 等「写好没接线」的模块曾长期被「测试全绿」掩盖
+        # （rbac.test.ts 是 core/rbac.ts 的全仓唯一引用者）。文件存在性扫描看不出接线与否，只有 import 图能。
+        # 登记册里「故意保留」的模块不报错；接线后记得从表里移除（陈旧条目会在输出里列出）。
+        run: node scripts/audit-unreachable-modules.mjs --fail
+
       - name: Vitest suite + coverage ratchet
         id: vitest
         # v2.0.42: runs the FULL suite and collects coverage in one pass.

@@ -34,6 +34,7 @@
     "format": "prettier --write .",
     "check-encoding": "node scripts/check-html-encoding.mjs && node scripts/check-mojibake.mjs",
     "check:api": "node scripts/api-contract-scan.mjs",
+    "audit:unreachable": "node scripts/audit-unreachable-modules.mjs --fail",
     "check:junk": "node scripts/check-junk.cjs",
     "check:db-api": "node scripts/db-api-audit.mjs",
     "check:backup": "node scripts/backup-sensitive-audit.mjs"

@@ -1,19 +1,24 @@
 # 未接线模块登记册（NOT-WIRED）
 
 > 登记日期：2026-12-09
-> 判定标准：`scripts/deadcode-scan.mjs` 判不可达，**且**在 `src` / `index.ts` / `mobile` / `web` 范围内 `git grep`（按导出名 + 路径名）零生产引用。
+> 判定标准：`scripts/audit-unreachable-modules.mjs` 从生产入口（单一真源 `scripts/entry-points.mjs`）做 import 图可达性分析判不可达；归档前**再**在 `src` / `index.ts` / `mobile` / `web` 范围内 `git grep`（按导出名 + 路径名）确认零生产引用。
+> 「行数」列是登记时的快照（脚本不校验行数），以实际文件为准。
 > 这些模块**不是死代码**：各自有独有的功能设计，但生产链路没有任何 import。**不要误以为它们已生效，也不要在未评估前直接删除。**
 
 ## 一览
 
-| 模块 | 行数 | 主要导出 | 生产引用 | 非生产引用 |
+| 模块 | 行数（登记时） | 主要导出 | 生产引用 | 非生产引用 |
 |---|---:|---|---|---|
-| `src/core/rbac.ts` | 187 | `CHAT_ACTIONS` / `FRIENDSHIP_ACTIONS` / `checkChatPermission` / `checkFriendshipPermission` / `requireChatPermission` / `requireFriendshipPermission` / `getUserChatRole` / `getUserFriendshipRole` | **0** | `src/tests/rbac.test.ts`（206 行，**全仓唯一引用者**） |
-| `src/core/team-manager.ts` | 252 | `TeamManager` | **0** | `bench/tier1-contract.mts:159`（仅字符串清单条目） |
-| `src/auth/platform-bind.ts` | 138 | `ensurePlatformId` / `loginPlatform` / `registerPlatform` / `getPlatformConfig` | **0** | `src/routes/profile.ts:18`（仅注释提及） |
+| `src/core/rbac.ts` | 198 | `CHAT_ACTIONS` / `FRIENDSHIP_ACTIONS` / `checkChatPermission` / `checkFriendshipPermission` / `requireChatPermission` / `requireFriendshipPermission` / `getUserChatRole` / `getUserFriendshipRole` | **0** | `src/tests/rbac.test.ts`（206 行，**全仓唯一引用者**） |
+| `src/core/team-manager.ts` | 251 | `TeamManager` | **0** | `bench/tier1-contract.mts:159`（仅字符串清单条目） |
+| `src/auth/platform-bind.ts` | 137 | `ensurePlatformId` / `loginPlatform` / `registerPlatform` / `getPlatformConfig` | **0** | `src/routes/profile.ts:18`（仅注释提及） |
 | `src/core/onboarding.ts` | 188 | `runOnboarding` / `createOnboardingRoutes` | **0** | 无（唯一命中是文件自身） |
 | `src/core/steer.ts` | 70 | `SteerManager` | **0** | 无（全仓 0 命中） |
 | `src/payments/provider.ts` | 99 | `PaymentProvider` / `isPaymentLive` | **0** | `docs/github-archive-strategy-20260927.md`（文档提及） |
+| `src/core/goal-executor.ts` | 546 | `ExecStatus` / `GoalExecutor` | **0** | 无（`index.ts` / `orchestrator.ts` 仅注释提及） |
+| `src/core/task-store.ts` | 229 | `TaskStep` / `TaskCheckpoint` / `TaskStore` | **0** | `src/core/goal-executor.ts`（同为未接线） |
+| `src/core/watchdog.ts` | 136 | `Watchdog` / `writeWatchdogPidFile` / `touchWatchdogAlive` | **0** | `src/core/goal-executor.ts`（同为未接线） |
+| `src/core/context-roller.ts` | 92 | `ContextRoller` | **0** | `src/core/goal-executor.ts`（同为未接线） |
 
 ## 一、`src/core/rbac.ts` —— 权限模型双轨制（重点）
 
@@ -62,8 +67,24 @@
 | `src/core/types.ts` | 163 | `archives/deadcode-20261209/core-types.ts` | 现役为 `src/types/index.ts` |
 | `src/core/index.ts` | 12 | `archives/deadcode-20261209/core-index.ts` | 文件自述「旧版主入口 — 已废弃」 |
 
-## 五、维护约定
+## 五、目标闭环自治执行引擎 v2.0（4 个模块，待上线）
+
+`goal-executor.ts` 及其三个依赖构成一套完整功能（合计 1003 行），文件头均带 `NOT-WIRED` 标记并互相引用，但 **`index.ts` 未 import，也没有任何地方调用 `GoalExecutor.init / start / resumeAll`**。
+
+生产现状：`index.ts` 里的 `GoalTracker.onGoalStarted` 仍是 v1 简易实现。这是一组「待上线」而非「被遗忘」的代码——**不要按死代码归档**。接线时四个模块要一起接（缺任一则 import 断链），接完后从上表移除这四行。
+
+| 模块 | 角色（按导出名归纳，接线前请通读源码） |
+|---|---|
+| `src/core/goal-executor.ts` | 引擎主体：目标 → 执行步骤 → 状态机（`GoalExecutor` / `ExecStatus`） |
+| `src/core/task-store.ts` | 任务步骤与检查点的存储（`TaskStore` / `TaskStep` / `TaskCheckpoint`） |
+| `src/core/watchdog.ts` | 执行期看门狗：PID 文件写入与存活心跳 |
+| `src/core/context-roller.ts` | 长任务执行期间的上下文滚动（`ContextRoller`） |
+
+> 登记册此前漏了这 4 个模块：旧审计脚本只认 `import '../src/'` 形式的入口，且不知道 `src/platform-server.ts`、`src/mobile/index.ts` 等是独立进程入口，导致「未接线」判定一度失真。2026-12-11 由 `audit-unreachable-modules.mjs` 补齐。
+
+## 六、维护约定
 
 1. 接线任一模块后，**必须**从本表移除并补充接线位置（文件 + 行号）。
-2. 新增零引用模块时，用 `node scripts/deadcode-scan.mjs --json` 复核后登记到本表。
+2. 新增零引用模块时，用 `npm run audit:unreachable` 复核后登记到本表。CI 以 `--fail` 模式运行同一脚本：**未接线且未登记 = 红灯**。
 3. 归档（移入 `archives/deadcode-YYYYMMDD/`）前必须三重验证：不可达判定 + 导出名全仓零引用 + 精确 import 路径零引用（**注意范围要包含 `src/tests/` 与 `bench/`**）。
+4. 新增**独立进程入口**（如 `src/platform-server.ts`、`src/cli/chat.ts` 这类不被 `index.ts` import、自己起服务的文件）时，必须登记到 `scripts/entry-points.mjs`，否则会被可达性分析误判为「未接线」。

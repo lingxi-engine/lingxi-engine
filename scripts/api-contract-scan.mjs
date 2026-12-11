@@ -22,7 +22,7 @@
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, posix, dirname } from 'node:path';
 
-const ENTRY_POINTS = ['index.ts', 'src/cli/chat.ts', 'src/mobile/index.ts', 'src/mesh-platform.ts', 'src/platform-server.ts'];
+import { ENTRY_POINTS } from './entry-points.mjs'; // 单一真源，见该文件说明
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'coverage', '.git', 'tests', '__tests__']);
 const FRONTEND_DIRS = ['web'];
 const FRONTEND_ROOT_FILES = ['index.html'];
