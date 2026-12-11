@@ -93,6 +93,7 @@ import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerM
 import { startLanDiscovery, getLanPeers, getLanSelfInfo, registerMeshPeer, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
 import { LanSocialHub, LAN_SOCIAL_CHANNEL } from './src/net/lan-social.js';
+import { fetchPlatform } from './src/net/platform-fetch.js';
 import { ToolRegistry } from './src/tools/registry.js';
 import { ExecutorTool } from './src/tools/executor-tool.js';
 import { BUILTIN_TOOLS, BUILTIN_SKILLS, setSearchManager, setSubAgentManager } from './src/tools/builtin.js';
@@ -159,10 +160,17 @@ import { isDevMode, timingSafeTokenEqual } from './src/security/token-compare.js
 // import { startCLI } from './src/cli/chat.js';
 
 // ═══ 全局异常兜底 ═══
-// 任何未捕获异常都会先记录日志再崩溃，防止生产环境静默宕机
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('[FATAL] Unhandled Rejection at:', promise, 'reason:', reason);
-  // 不退出进程，unhandledRejection 在 Node 默认也是 warn 不 crash
+// 未捕获异常：写 crash.log 后退出（见下方 uncaughtException），防止生产环境静默宕机。
+// 未处理的 Promise 拒绝：只落盘、不退出——单条游离的 rejected promise 不该拖垮整个引擎。
+// 注意：Node ≥ 15 对 unhandledRejection 的默认动作是 throw（会升级成 uncaughtException 退出），
+// 是这里注册了处理器进程才不崩，所以它不是"可选日志"，而是"进程活着的前提"。
+// 同样不用 console.*（理由见下方 EPIPE 说明）；最多落盘 20 条，防止拒绝风暴拖垮事件循环。
+let _rejectionCount = 0;
+process.on('unhandledRejection', (reason) => {
+  _rejectionCount++;
+  if (_rejectionCount > 20) return;
+  const last = _rejectionCount === 20 ? '（已达 20 条上限，后续不再记录）' : '';
+  void _writeCrashLog(`unhandledRejection #${_rejectionCount}${last}`, reason).catch(() => {});
 });
 // ═══ EPIPE 防雪崩（P0）═══
 // stdout/stderr 管道断开时，Node 默认会把 EPIPE 升级成 uncaughtException；
@@ -175,19 +183,23 @@ for (const _s of [process.stdout, process.stderr]) {
   });
 }
 
-// 第二道防线：异常处理器绝不使用 console.*，改写独立的 crash.log；并设自毁上限。
+// crash.log 写入器。异常处理器里绝不使用 console.*：console 已被 logger 接管，
+// 写日志可能再抛 EPIPE 形成死循环（见上方说明），所以只 append 到独立文件。
+async function _writeCrashLog(tag: string, err: unknown): Promise<void> {
+  const _fs = await import('fs');
+  const _p = await import('path');
+  const _dir = _p.join(process.cwd(), process.env.DATA_DIR || 'data', 'logs');
+  _fs.mkdirSync(_dir, { recursive: true });
+  const isErr = err instanceof Error;
+  _fs.appendFileSync(_p.join(_dir, 'crash.log'),
+    `[${new Date().toISOString()}] ${tag} ${isErr ? err.message : String(err)}\n${isErr ? err.stack : ''}\n\n`, 'utf8');
+}
+
+// 第二道防线：未捕获异常只写 crash.log，并设自毁上限。
 let _fatalCount = 0;
 process.on('uncaughtException', (err: any) => { void (async () => {
   _fatalCount++;
-  try {
-    const _fs = await import('fs');
-    const _p = await import('path');
-    const _dir = _p.join(process.cwd(), process.env.DATA_DIR || 'data', 'logs');
-    try { _fs.mkdirSync(_dir, { recursive: true }); } catch {}
-    _fs.appendFileSync(_p.join(_dir, 'crash.log'),
-      `[${new Date().toISOString()}] #${_fatalCount} ${err && err.message}\n${err && err.stack}\n\n`,
-      'utf8');
-  } catch { /* 连 crash.log 都写不进去，就放弃记录，保命优先 */ }
+  try { await _writeCrashLog(`uncaughtException #${_fatalCount}`, err); } catch { /* 连 crash.log 都写不进去，就放弃记录，保命优先 */ }
   if (_fatalCount > 5) process.exit(1); // 连环崩溃：不再纠缠，直接退，避免再次自噬
   try { await closeDB(); } catch {}
   process.exit(1);
@@ -234,9 +246,11 @@ function kimiNeedsTemp1(model: any): boolean {
 const FEATURE_MARKET = process.env.FEATURE_MARKET === 'true';
 
 // ── [FEATURE_PLATFORM] 云平台（社交/好友/LAN/mesh）总开关 ──────────────────────
-// 2026-10-04：平台侧暂时下线，引擎只保留「注册/登录」，社交与组网功能全部关闭。
-// 关闭时：前端隐藏入口，后端社交/LAN/mesh 路由一律 404（不是 401，避免前端反复重试刷日志）。
-// 恢复方式：.env 里把 FEATURE_PLATFORM 改为 true 并重启，无需改代码。
+// 代码默认 **开启**：下面是 !== 'false'，只有 .env 里显式写 FEATURE_PLATFORM=false 才关闭。
+// （2026-10-04 曾在部署环境里关过，那是 .env 的值，不是代码默认值——别被旧注释误导。）
+// 关闭时：前端隐藏入口，后端社交/LAN/mesh 路由一律 404（不是 401，避免前端反复重试刷日志），
+//         并跳过实例组网（见下方 [FEATURE_PLATFORM] mesh block）。
+// 开/关都不用改代码：改 .env 后重启即可。
 // 注意：注册/登录（/api/auth/*、/api/user/*）**不受此开关影响**，继续走云平台注册。
 const FEATURE_PLATFORM = process.env.FEATURE_PLATFORM !== 'false';
 
@@ -351,7 +365,7 @@ async function main() {
   let platformAdminUser: any = null;
   if (PLATFORM_API_URL && PLATFORM_ADMIN_TOKEN) {
     try {
-      const resp = await fetch(`${PLATFORM_API_URL}/api/admin/users?token=${PLATFORM_ADMIN_TOKEN}`);
+      const resp = await fetchPlatform(`${PLATFORM_API_URL}/api/admin/users?token=${PLATFORM_ADMIN_TOKEN}`);
       const data = await resp.json() as any;
       if (data.ok && data.users && data.users.length > 0) {
         // 找 role='admin' 的用户，否则取第一个
@@ -1250,7 +1264,7 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
       if (platformApiUrl) {
         void (async () => {
           try {
-            const resp = await fetch(`${platformApiUrl}/api/user/${user.id}`);
+            const resp = await fetchPlatform(`${platformApiUrl}/api/user/${user.id}`);
             const d = await resp.json() as any;
             if (d.ok && d.user) {
               user.username = d.user.username;
@@ -1259,7 +1273,7 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
               // 补充积分等信息
               if (platformAdminToken) {
                 try {
-                  const ar = await fetch(`${platformApiUrl}/api/admin/users/${user.id}?token=${platformAdminToken}`);
+                  const ar = await fetchPlatform(`${platformApiUrl}/api/admin/users/${user.id}?token=${platformAdminToken}`);
                   const ad = await ar.json() as any;
                   if (ad.ok && ad.user) {
                     user.points = ad.user.points;
@@ -1303,7 +1317,7 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
             const meshUrl = process.env.MESH_PLATFORM_URL || '';
             const meshTok = process.env.MESH_TOKEN || '';
             if (meshUrl && meshTok && user.numeric_id) {
-              fetch(`${meshUrl.replace(/\/$/, '')}/api/users/register`, {
+              fetchPlatform(`${meshUrl.replace(/\/$/, '')}/api/users/register`, {
                 method: 'POST',
                 headers: { 'Authorization': `Bearer ${meshTok}`, 'Content-Type': 'application/json' },
                 body: JSON.stringify({ instanceId: getInstanceId(), numericId: Number(user.numeric_id), displayName: user.username || user.display_name || '', email: user.email || '', userId: String(user.id) }),
@@ -3987,18 +4001,25 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           else console.log('[Mesh] P2P 不可用（MESH_P2P=0 或 node-datachannel 缺失），保持 relay 模式');
         } catch (e: any) { console.warn('[Mesh] P2P 初始化失败，保持 relay 模式:', e?.message || e); }
       })();
-      // 自动把本机所有带 numeric_id 的用户注册到平台，供其他实例搜索加好友/聊天
+      // 自动把本机所有带 numeric_id 的用户注册到平台，供其他实例搜索加好友/聊天。
+      // 尽力而为、不阻塞启动，但日志要说真话：按实际响应统计成功/失败，而不是请求刚派出去就宣布"已注册"。
       try {
-        const allUsers = db.listUsers() as any[];
-        for (const u of allUsers) {
-          if (!u.numeric_id) continue;
-          fetch(`${meshPlatformUrl.replace(/\/$/, '')}/api/users/register`, {
+        const regUrl = `${meshPlatformUrl.replace(/\/$/, '')}/api/users/register`;
+        const toReg = (db.listUsers() as any[]).filter((u: any) => u.numeric_id);
+        void Promise.allSettled(toReg.map(async (u: any) => {
+          const r = await fetchPlatform(regUrl, {
             method: 'POST',
             headers: { 'Authorization': `Bearer ${meshToken}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({ instanceId: getInstanceId(), numericId: u.numeric_id, displayName: u.display_name, email: u.email || '', userId: u.id }),
-          }).catch(() => {});
-        }
-        console.log(`[Mesh] 已注册 ${allUsers.filter((u: any) => u.numeric_id).length} 个本地用户到平台`);
+          });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        })).then((rs) => {
+          const ok = rs.filter((r) => r.status === 'fulfilled').length;
+          if (ok === rs.length) { console.log(`[Mesh] 已注册 ${ok} 个本地用户到平台`); return; }
+          const reasons: Record<string, number> = {};
+          for (const r of rs) if (r.status === 'rejected') { const k = r.reason?.message || String(r.reason); reasons[k] = (reasons[k] || 0) + 1; }
+          console.warn(`[Mesh] 用户注册：成功 ${ok}、失败 ${rs.length - ok}（${Object.entries(reasons).map(([k, n]) => `${k} ×${n}`).join('，')}）`);
+        });
       } catch (e: any) { console.warn('[Mesh] 用户注册失败:', e.message); }
     } else {
       console.log('[Mesh] 未配置 MESH_PLATFORM_URL/MESH_TOKEN，实例组网未启用');
@@ -4199,7 +4220,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       // 优先从平台搜索用户
       if (platformApiUrl && platformAdminToken) {
         try {
-          const resp = await fetch(`${platformApiUrl}/api/admin/search?q=${encodeURIComponent(q)}&token=${platformAdminToken}`);
+          const resp = await fetchPlatform(`${platformApiUrl}/api/admin/search?q=${encodeURIComponent(q)}&token=${platformAdminToken}`);
           const d = await resp.json() as any;
           if (d.ok && d.results) {
             // S8 修复(活路由)：不再向任意登录用户返回 email/status/points/created_at（防邮箱枚举/隐私泄露）
@@ -4656,7 +4677,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       if (platformApiUrl && platformAdminToken) {
         try {
           // 先用 admin token 获取用户详情
-          const resp = await fetch(`${platformApiUrl}/api/admin/users/${userId.replace(/^\D+/, '')}?token=${platformAdminToken}`);
+          const resp = await fetchPlatform(`${platformApiUrl}/api/admin/users/${userId.replace(/^\D+/, '')}?token=${platformAdminToken}`);
           const d = await resp.json() as any;
           if (d.ok && d.user) {
             const pu = d.user;
