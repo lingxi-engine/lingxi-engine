@@ -91,7 +91,10 @@ function loadAutoSkills(dir: string): ExistingSkill[] {
         tokens: tokenSet(`${d.name || ''} ${d.displayName || ''} ${d.description || ''} ${d.prompt || ''}`),
         sig: nameSignature(d.name || f.replace('.json', '')),
       });
-    } catch { /* skip invalid */ }
+    } catch (e) {
+      // v2.0.46：解析失败不再静默吞掉——技能文件损坏时至少留一条告警，便于排查「技能在目录里却没被加载」
+      console.warn(`[auto-skill] 技能文件解析失败，已跳过 ${f}: ${(e as Error)?.message}`);
+    }
   }
   return out;
 }
@@ -272,7 +275,10 @@ export function listAutoSkills(): Array<{ name: string; displayName: string; des
       if (data.autoCreated) {
         skills.push({ name: data.name, displayName: data.displayName, description: data.description });
       }
-    } catch { /* skip invalid */ }
+    } catch (e) {
+      // v2.0.46：解析失败不再静默吞掉——技能文件损坏时至少留一条告警，便于排查「技能在目录里却没被加载」
+      console.warn(`[auto-skill] 技能文件解析失败，已跳过 ${file}: ${(e as Error)?.message}`);
+    }
   }
   return skills;
 }

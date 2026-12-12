@@ -27,6 +27,21 @@ h1{font-size:32px;margin:40px 0 20px}
 <h1>更新日志</h1>
 
 <div class="version">
+<h2>v2.0.46</h2>
+<div class="date">2026-12-01</div>
+<ul>
+<li>P2P 直连崩溃根治：发起方/应答方角色分离，修复 libdatachannel C++ 异常直接终止 Node 进程（多实例组网/好友直连时反复重启的真凶）</li>
+<li>排队/取消排队按会话隔离：取消排队不再误删其他会话的待发消息；断线重连自动补发</li>
+<li>聊天页更顺：粘贴/拖拽附件先进预览条、右栏任务按钮可切换、API 状态栏自动恢复</li>
+<li>同实例社交内核（交友聊天）+ 模型供应商级故障转移 + 注册页完善；交友聊天页 8 处 bug 修复（好友入口缺失、窄屏死区等）</li>
+<li>跨公网 Mesh 互通修复；补回被误删的 HUB_ONLY / metrics / 注册开关（REGISTRATION_OPEN，私有实例可关闭陌生人注册，已有账号不受影响）</li>
+<li>浏览器自动化：CDP 会话复用 + 任务编排；App 1.5.0 局域网发现</li>
+<li>CI 加固：check-docs 链接门禁升级为 git 跟踪断言；覆盖率棘轮规则固化</li>
+<li>发布包：sha256 56391b1287355e97d2d4f49695fe1e034bb84cbac3853128d1e1ac4bb906e44f，2,052,578 字节</li>
+</ul>
+</div>
+
+<div class="version">
 <h2>v2.0.45</h2>
 <div class="date">2026-11-25</div>
 <ul>
