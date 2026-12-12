@@ -641,6 +641,14 @@ async function main() {
   console.log('[SubAgent] 已注入工具系统，delegate_task 可用');
   // v2.0.22: 把子代理工具调用广播出去，修复多 Agent(agent.task) 场景 bench steps=0 的度量缺陷
   subAgentManager.setProgressHandler((task: any, step: string, _status: string, output?: string) => {
+    // v2.8.x FIX-SUBAGENT-THINK: 子代理思考过程实时推给前端。主回复路径走 agent.streaming.think
+    //   （依赖 streamingMsgs[msgId]），子代理没有 msgId，用独立事件 subagent.think 避免串台。
+    if (step === 'think') {
+      try {
+        broadcast({ type: 'subagent.think', chatId: task.parentChatId || task.chatId, subagent: task.id, think: output || '' });
+      } catch { /* ignore */ }
+      return;
+    }
     if (step !== 'tool_call') return;
     try {
       broadcast({ type: 'agent.tool_call', chatId: task.parentChatId || task.chatId, subagent: task.id, toolName: output || '?', args: {} });

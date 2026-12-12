@@ -77,6 +77,9 @@ let requestNotifyCount = 0, currentFile = null, isMentioning = false, mentionLis
 // 乐观渲染去重：记录客户端已立即渲染的消息，服务端回传时跳过避免重。
 const _optimisticSent = new Set();
 let streamingMsgs = {};
+// v2.8.x FIX-SUBAGENT-THINK: 子代理实时思考缓冲（id -> 文本）。后端 subagent.think 事件追加，
+//   subagent.result 到达后释放（此时 task.reasoning 已持久化，由 /api/subagents 提供）
+let subagentThink = {};
 // 流式收尾后短暂保留 msgId → 已渲染的气泡段（segments），供随后的 message.new 按 msgId 校正而非重复追加
 let recentStreamed = {};
 let connectIntended = false;
@@ -1022,7 +1025,15 @@ function handleMessage(msg) {
     case 'tool.result':
       if (!msg.chatId || msg.chatId === currentChat) updateToolCallRow(msg);
       break;
+    case 'subagent.think':
+      // v2.8.x FIX-SUBAGENT-THINK: 子代理思考过程实时显示（后端 onThink → onProgress('think') → 广播）
+      if (!msg.subagent) break;
+      subagentThink[msg.subagent] = (subagentThink[msg.subagent] || '') + (msg.think || '');
+      renderSubAgentThink(msg.subagent);
+      break;
     case 'subagent.result':
+      // 思考已持久化到 task.reasoning，本地缓冲可释放
+      if (msg.task && msg.task.id) delete subagentThink[msg.task.id];
       if (typeof loadSubAgents === 'function') loadSubAgents();
       break;
     case 'agent.streaming.seal':
@@ -5627,14 +5638,35 @@ function loadSubAgents(){
     el.innerHTML=d.tasks.map(function(t){
       var st=t.status==='completed'?'✅':t.status==='failed'?'❌':t.status==='timeout'?'⏱':(t.status==='running'?'🔄':'❓');
       var stc=t.status==='completed'?'#2e7d32':(t.status==='failed'||t.status==='timeout')?'#c62828':'#1565c0';
+      // v2.8.x: 思考块——运行中用本地实时缓冲，完成后用服务端持久化的 reasoning，取较长者
+      var _local=subagentThink[t.id]||'';var _srv=t.reasoning||'';var _think=_srv.length>=_local.length?_srv:_local;
       return '<div style="border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:8px">'+
         '<div style="font-weight:600;font-size:12px">'+st+' '+esc((t.taskName||'').slice(0,30))+'</div>'+
         '<div style="font-size:11px;color:var(--text3);margin:2px 0">目标: '+esc((t.objective||'').slice(0,100))+'</div>'+
         '<div style="font-size:11px;color:'+stc+'">状态 '+t.status+(t.model?' · '+esc(t.model):'')+'</div>'+
+        (_think?'<div class="msg-think sub-think" data-subagent-id="'+esc(t.id)+'" onclick="toggleThinkEl(this)" title="点击展开/收起思考过程" style="cursor:pointer;font-size:11px;color:#8b949e;font-style:italic;padding:4px 0;border-bottom:1px solid var(--border);margin-bottom:4px;max-height:3em;overflow:hidden;white-space:pre-wrap;word-break:break-all">'+esc(_think.slice(0,4000))+'</div>':'')+
         (t.result?'<div style="font-size:11px;color:var(--text3);margin-top:4px;word-break:break-all">'+esc(t.result.slice(0,300))+'</div>':'')+
         (t.error?'<div style="font-size:11px;color:#c62828;margin-top:2px">'+esc(t.error)+'</div>':'')+
         '</div>';
     }).join('');
   }).catch(function(){});
+}
+// v2.8.x: 实时刷新某个子代理卡片里的思考块；卡片不存在时节流重载列表（≤ 1 次/2s）
+var _subThinkReloadAt = 0;
+function renderSubAgentThink(id){
+  var safe = String(id||'').replace(/[^a-zA-Z0-9_-]/g,'');
+  var el = document.querySelector('.sub-think[data-subagent-id="'+safe+'"]');
+  if(!el){
+    var now = Date.now();
+    if(now - _subThinkReloadAt > 2000){ _subThinkReloadAt = now; loadSubAgents(); }
+    return;
+  }
+  el.innerHTML = esc(subagentThink[id] || '').replace(/\n/g,'<br>');
+}
+function toggleThinkEl(el){
+  if(!el) return;
+  var open = el.style.maxHeight === 'none';
+  el.style.maxHeight = open ? '3em' : 'none';
+  el.style.overflow = open ? 'hidden' : 'visible';
 }
 setInterval(loadSubAgents, 15000);

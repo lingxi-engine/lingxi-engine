@@ -20,6 +20,7 @@ export interface SubAgentTask {
   status: 'pending' | 'running' | 'completed' | 'failed' | 'timeout';
   model?: string;
   result?: string;
+  reasoning?: string;  // v2.8.x FIX-SUBAGENT-THINK: 思考过程累积（与主回复 metadata.reasoning 对齐），刷新后仍可见
   error?: string;
   createdAt: number;
   startedAt?: number;
@@ -72,6 +73,7 @@ export interface CollabTurn {
   model: string;
   role: 'speak' | 'judge' | 'summary';
   content: string;
+  reasoning?: string; // v2.8.x: 该轮发言的思考过程
   failed?: boolean;
   ts: number;
 }
@@ -192,6 +194,9 @@ export class SubAgentManager {
 
     const _userProgress = opts.onProgress;
     task.onProgress = (step: string, status: string, output?: string) => {
+      // v2.8.x FIX-SUBAGENT-THINK: 思考过程累积到 task.reasoning —— 之前子代理的 reasoning_content
+      //   被直接丢弃（runToolsLoop 没传 onThink、纯文本模式只取 content），前端完全看不到子代理在想什么
+      if (step === 'think' && output) task.reasoning = (task.reasoning || '') + output;
       try { if (_userProgress) _userProgress(step, status, output); } catch { /* ignore */ }
       try { if (this.onGlobalProgress) this.onGlobalProgress(task, step, status, output); } catch { /* ignore */ }
     };
@@ -453,6 +458,8 @@ export class SubAgentManager {
             signal: controller.signal,
             onToolCall: task.onProgress ? (e: any) => task.onProgress!('tool_call', 'running', e.toolName) : undefined,
             onToolResult: task.onProgress ? (e: any) => task.onProgress!('tool_result', e.success ? 'done' : 'failed', e.toolName) : undefined,
+            // v2.8.x: 接住推理模型的 reasoning_content（executor 非流式下每轮模型调用触发一次）
+            onThink: (chunk: string) => { if (task.onProgress) task.onProgress('think', 'running', chunk); },
           });
 
           task.result = result.finalContent || '(无结果)';
@@ -493,7 +500,11 @@ export class SubAgentManager {
         signal: controller.signal,
       });
 
-      task.result = response.choices[0]?.message?.content || '(无结果)';
+      // v2.8.x: 纯文本模式也要接住思考过程（兼容 OpenAI/DeepSeek reasoning_content 与 Ollama reasoning）
+      const _nm: any = response.choices[0]?.message;
+      const _think = _nm?.reasoning_content ?? _nm?.reasoning;
+      if (_think && task.onProgress) task.onProgress('think', 'running', _think);
+      task.result = _nm?.content || '(无结果)';
       task.status = 'completed';
       task.completedAt = Date.now();
       if (task.onProgress) task.onProgress('execute', 'done', (task.result || '').slice(0, 200));
@@ -603,8 +614,13 @@ export class SubAgentManager {
   /** 并行独立发言（任一失败不影响整体） */
   private async collabSpeakAll(models: string[], question: string, round: number, maxSpeakMs: number, signal: AbortSignal, session: CollabSession): Promise<{ model: string; content: string }[]> {
     const settled = await Promise.allSettled(models.map(async (m) => {
-      const c = await this.collabSpeak(m, this.collabSystem(m), `问题：${question}\n\n请直接给出你的观点和理由。`, maxSpeakMs, signal);
-      return { model: m, content: c };
+      let think = '';
+      const c = await this.collabSpeak(m, this.collabSystem(m), `问题：${question}\n\n请直接给出你的观点和理由。`, maxSpeakMs, signal, (chunk) => {
+        // v2.8.x: 协作发言的思考过程：累积到本轮 transcript，并实时推 think 事件
+        think += chunk;
+        this.emitCollabEvent(session, 'think', { model: m, think: chunk });
+      });
+      return { model: m, content: c, reasoning: think };
     }));
     const out: { model: string; content: string }[] = [];
     settled.forEach((r, i) => {
@@ -612,7 +628,7 @@ export class SubAgentManager {
       if (r.status === 'fulfilled') {
         const v: any = r.value;
         out.push({ model: m, content: v.content });
-        session.transcript.push({ round, model: m, role: 'speak', content: v.content, ts: Date.now() });
+        session.transcript.push({ round, model: m, role: 'speak', content: v.content, reasoning: v.reasoning || undefined, ts: Date.now() });
       } else {
         out.push({ model: m, content: '(该模型发言失败/超时，已跳过)' });
         session.transcript.push({ round, model: m, role: 'speak', content: '(该模型发言失败/超时，已跳过)', failed: true, ts: Date.now() });
@@ -623,7 +639,7 @@ export class SubAgentManager {
   }
 
   /** 单次发言：独立 AbortController + 超时 abort，绝不卡死 */
-  private async collabSpeak(model: string, system: string, user: string, timeoutMs: number, signal?: AbortSignal): Promise<string> {
+  private async collabSpeak(model: string, system: string, user: string, timeoutMs: number, signal?: AbortSignal, onThink?: (chunk: string) => void): Promise<string> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => { try { ctrl.abort(); } catch { /* ignore */ } }, timeoutMs);
     if (timer.unref) timer.unref();
@@ -653,7 +669,10 @@ export class SubAgentManager {
         }),
         hardTimeout,
       ]);
-      const content = resp?.choices?.[0]?.message?.content;
+      const _cm: any = resp?.choices?.[0]?.message;
+      const _ct = _cm?.reasoning_content ?? _cm?.reasoning;
+      if (_ct && onThink) { try { onThink(_ct); } catch { /* ignore */ } }
+      const content = _cm?.content;
       if (!content || !content.trim()) return '(无内容)';
       return content.trim();
     } finally {
