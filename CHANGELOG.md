@@ -2,6 +2,20 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.46] - 2026-12-12
+
+多智能体协作 auto 模式：按问题特征自动选协作方式，并补齐测试与接线。
+
+### 新增
+- collab_task 工具 mode 新增 auto：按问题关键词 + 模型数自动选择 debate/review/orchestrator/pipeline/roundtable/voting，面板显示「(自动)」徽标与选择理由
+- 协作面板取消按钮：killCollab 真正 abort 后台流程，cancelled 状态不再被 completed 覆盖
+- src/tests/collab-auto-mode.test.ts：25 条测试（规则分类 / auto 解析与默认轮次 / 中断 / 事件分发 / 接线守卫）
+
+### 修复
+- collab_task 的 mode 改为可省略，缺省 auto——此前描述写着「推荐默认」但 schema 里是必填，LLM 不传就报错
+- pickCollabMode：review 关键词移除纯名词「文章」，「翻译/总结 + 文章」不再被截胡成评审，正确进入 pipeline
+- 前端取消按钮 onclick 转义回归（补丁曾丢失反斜杠导致 node --check 失败）
+
 ## [2.0.45] - 2026-11-25
 
 开源就绪收尾：技能策展目录 + Docker CI 实测验证 + 可观测性文档 + 发布包防泄漏。

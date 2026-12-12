@@ -639,6 +639,18 @@ async function main() {
   // 不再钉死启动时 DEFAULT_MODEL 客户端——该通道欠费/故障时子代理（及拆分第一步）必挂。
   subAgentManager.setClientResolver((m?: string) => aiHub.getClient(m || ''));
   console.log('[SubAgent] 已注入工具系统，delegate_task 可用');
+  // v2.8.x FIX-COLAB-EVENT: 协作事件统一广播（think / turn / round / done）。之前只有 HTTP 路径传 onEvent，
+  //   LLM 走 collab_task 工具触发时事件发到虚空，前端完全看不到过程；且 HTTP 的 onEvent 会覆盖全局回调。
+  subAgentManager.setCollabEventHandler((evt: any) => {
+    try {
+      broadcast({
+        type: `collab.${evt.type}`, chatId: evt.chatId, sessionId: evt.sessionId,
+        mode: evt.mode, status: evt.status, round: evt.round, model: evt.model, role: evt.role,
+        think: evt.think, failed: evt.failed,
+        transcript: evt.transcript, conclusion: evt.conclusion, error: evt.error,
+      });
+    } catch { /* ignore */ }
+  });
   // v2.0.22: 把子代理工具调用广播出去，修复多 Agent(agent.task) 场景 bench steps=0 的度量缺陷
   subAgentManager.setProgressHandler((task: any, step: string, _status: string, output?: string) => {
     // v2.8.x FIX-SUBAGENT-THINK: 子代理思考过程实时推给前端。主回复路径走 agent.streaming.think
@@ -2743,25 +2755,18 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     try {
       const { mode, question, models, rounds, parentId, chatId, maxSpeakSeconds } = req.body;
       if (!mode || !question) return res.status(400).json({ error: 'mode/question 必填' });
-      const validModes = ['voting', 'debate', 'roundtable', 'pipeline', 'review', 'orchestrator'];
+      const validModes = ['auto', 'voting', 'debate', 'roundtable', 'pipeline', 'review', 'orchestrator'];
       if (!validModes.includes(mode)) return res.status(400).json({ error: `mode 必须是 ${validModes.join('/')}` });
+      // v2.8.x: 事件广播已由 setCollabEventHandler 全局接管，这里不再传 onEvent
       const sessionId = await subAgentManager.collab({
         mode, question, models,
         rounds: typeof rounds === 'number' && rounds > 0 ? rounds : undefined,
         parentId: parentId || 'api-caller',
         chatId: chatId || 'chat-default',
         maxSpeakSeconds,
-        onEvent: (evt: any) => {
-          try {
-            broadcast({
-              type: `collab.${evt.type}`, chatId: evt.chatId, sessionId: evt.sessionId,
-              mode: evt.mode, status: evt.status, round: evt.round, model: evt.model,
-              transcript: evt.transcript, conclusion: evt.conclusion, error: evt.error,
-            });
-          } catch { /* ignore */ }
-        },
       });
-      res.json({ ok: true, sessionId });
+      const _cs = subAgentManager.getCollab(sessionId);
+      res.json({ ok: true, sessionId, mode: _cs?.mode, autoReason: _cs?.autoReason });
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
 

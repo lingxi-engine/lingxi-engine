@@ -1209,25 +1209,27 @@ async function handleRequestAgentHelp(args: Record<string, any>) {
 
 const TOOL_COLLAB_TASK: ToolDefinition = {
   name: "collab_task",
-  description: "Run a multi-agent collaboration session with multiple AI models. Modes: voting (parallel answers + judge vote), debate (models rebut each other over rounds), roundtable (open discussion with host summary), pipeline (sequential expert chain), review (draft + review + revise), orchestrator (leader decomposes task to workers then summarizes). Never blocks: each speech has its own timeout. Returns a sessionId; poll GET /api/subagents/collab/:id for progress.",
+  description: "Run a multi-agent collaboration session with multiple AI models. Modes: auto (RECOMMENDED default: picks the best mode from the question — debate for compare/controversial, review for drafts & rewrites, orchestrator for complex multi-step tasks, pipeline for translate/summarize chains, roundtable for brainstorming, voting otherwise), voting (parallel answers + judge vote), debate (models rebut each other over rounds), roundtable (open discussion with host summary), pipeline (sequential expert chain), review (draft + review + revise), orchestrator (leader decomposes task to workers then summarizes). Never blocks: each speech has its own timeout. Returns a sessionId; poll GET /api/subagents/collab/:id for progress.",
   parameters: {
     type: "object",
     properties: {
-      mode: { type: "string", description: "voting | debate | roundtable | pipeline | review | orchestrator", enum: ["voting", "debate", "roundtable", "pipeline", "review", "orchestrator"] },
+      mode: { type: "string", description: "auto (recommended) | voting | debate | roundtable | pipeline | review | orchestrator", enum: ["auto", "voting", "debate", "roundtable", "pipeline", "review", "orchestrator"] },
       question: { type: "string", description: "The question or task for the collaboration" },
       models: { type: "array", items: { type: "string" }, description: "Model IDs to use (e.g. [\"deepseek-v4-pro\", \"qwen3.7-max\"]). Empty = default model." },
       rounds: { type: "number", description: "Interaction rounds (default 1; debate/review benefit from 2)", default: 1 },
       max_speak_seconds: { type: "number", description: "Per-speech timeout in seconds (default 60, max 300)", default: 60 },
     },
-    required: ["mode", "question"],
+    required: ["question"],
   },
 };
 
 async function handleCollabTask(args: Record<string, any>) {
   if (!_subAgentManager) return { error: 'SubAgent 系统未就绪' };
-  const { mode, question, models, rounds, max_speak_seconds } = args;
+  // v2.8.x: mode 可省略 → auto（按问题特征自动选模式），LLM 不必猜该用哪种
+  const { question, models, rounds, max_speak_seconds } = args;
+  const mode = args.mode || "auto";
   if (!question || typeof question !== 'string' || !question.trim()) return { error: 'question 必填' };
-  const validModes = ['voting', 'debate', 'roundtable', 'pipeline', 'review', 'orchestrator'];
+  const validModes = ['auto', 'voting', 'debate', 'roundtable', 'pipeline', 'review', 'orchestrator'];
   if (!validModes.includes(mode)) return { error: `mode 必须是 ${validModes.join('/')}` };
   try {
     const sessionId = await _subAgentManager.collab({
@@ -1239,7 +1241,9 @@ async function handleCollabTask(args: Record<string, any>) {
       chatId: _currentChatId,
       maxSpeakSeconds: typeof max_speak_seconds === 'number' ? max_speak_seconds : undefined,
     });
-    return { ok: true, sessionId, mode, status: 'running', note: `GET /api/subagents/collab/${sessionId} 可查进度` };
+    // v2.8.x: auto 已在 collab() 内同步解析，把实际模式 + 理由回给 LLM，便于它向用户解释
+    const resolved = _subAgentManager.getCollab(sessionId);
+    return { ok: true, sessionId, mode: resolved?.mode || mode, requestedMode: mode, autoReason: resolved?.autoReason, rounds: resolved?.rounds, status: 'running', note: `GET /api/subagents/collab/${sessionId} 可查进度` };
   } catch (err: any) {
     return { error: `collab_task 失败: ${err.message}` };
   }

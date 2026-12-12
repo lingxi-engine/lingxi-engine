@@ -67,6 +67,33 @@ type AgentMessageHandler = (msg: AgentMessage) => Promise<string>;
 
 // v2.1: 多智能体协作编排
 export type CollabMode = 'voting' | 'debate' | 'roundtable' | 'pipeline' | 'review' | 'orchestrator';
+/** v2.8.x: 调用方可传 'auto'，由 pickCollabMode 按问题特征 + 模型数解析为具体模式 */
+export type CollabModeInput = CollabMode | 'auto';
+
+/**
+ * v2.8.x auto 模式：纯规则分类（零额外模型调用、可测、可预期、无延迟）。
+ * 顺序 = 优先级：争议/对比 > 产出修订 > 择优 > 复杂拆解 > 串行转换 > 开放讨论 > 长问题 > 兜底表决。
+ * 单模型时多角色模式没有对手（裁判 = 选手），统一退化为「初稿 → 自审 → 修订」。
+ */
+export function pickCollabMode(question: string, modelCount: number): { mode: CollabMode; reason: string } {
+  const q = (question || '').toLowerCase();
+  const has = (words: string[]) => words.some((w) => q.includes(w));
+  if (modelCount <= 1) return { mode: 'review', reason: '单模型：初稿 → 自审 → 修订' };
+  if (has(['辩论', '争议', '哪个更好', '谁更好', '优缺点', '利弊', '该不该', '要不要', '是否应该', '对比', 'vs', 'versus', 'debate', 'pros and cons', 'should i', 'should we']))
+    return { mode: 'debate', reason: '对比/争议类问题 → 辩论' };
+  if (has(['方案', '草稿', '文案', '润色', '改写', '审阅', '评审', '修改', '优化', '初稿', 'review', 'polish', 'rewrite', 'draft', 'proofread', 'revise', 'critique']))
+    return { mode: 'review', reason: '产出/修订类任务 → 评审' };
+  if (has(['最佳', '最优', '选哪个', '选择哪个', '推荐一个', '投票', '选一个', '最好的', 'best', 'vote', 'pick the', 'which one']))
+    return { mode: 'voting', reason: '择优类问题 → 表决' };
+  if (has(['拆解', '分步', '步骤', '计划', '项目', '调研', '研究', '实现', '构建', '搭建', '复杂', '多步', 'plan', 'step by step', 'step-by-step', 'research', 'analyze', 'analyse', 'build', 'implement', 'roadmap', 'architecture']))
+    return { mode: 'orchestrator', reason: '复杂/可拆解任务 → 总裁编排' };
+  if (has(['翻译', '总结', '提炼', '提取', '转换', '概括', 'translate', 'summarize', 'summarise', 'extract', 'convert', 'condense']))
+    return { mode: 'pipeline', reason: '串行转换类任务 → 流水线' };
+  if (has(['头脑风暴', '讨论', '想法', '创意', '观点', '看法', '怎么看', 'brainstorm', 'ideas', 'opinion', 'thoughts on', 'discuss']))
+    return { mode: 'roundtable', reason: '开放讨论类问题 → 圆桌' };
+  if (q.length > 400) return { mode: 'orchestrator', reason: '问题较长（>400 字）→ 总裁编排' };
+  return { mode: 'voting', reason: '通用问题 → 独立作答 + 裁判表决' };
+}
 
 export interface CollabTurn {
   round: number;
@@ -80,7 +107,9 @@ export interface CollabTurn {
 
 export interface CollabSession {
   id: string;
-  mode: CollabMode;
+  mode: CollabMode;                 // 实际执行的模式（auto 已解析）
+  requestedMode?: CollabModeInput;  // 调用方请求的模式
+  autoReason?: string;              // auto 模式下的选择理由（面板展示用）
   question: string;
   models: string[];
   rounds: number;
@@ -94,7 +123,7 @@ export interface CollabSession {
 }
 
 export interface CollabOptions {
-  mode: CollabMode;
+  mode: CollabModeInput;
   question: string;
   models?: string[];
   rounds?: number;
@@ -129,6 +158,8 @@ export class SubAgentManager {
   private collabSessions = new Map<string, CollabSession>();
   private collabCounter = 0;
   private collabOnEvent: ((evt: any) => void) | null = null;
+  private collabListeners = new Map<string, (evt: any) => void>();   // v2.8.x: 每会话独立 onEvent
+  private collabControllers = new Map<string, AbortController>();     // v2.8.x: killCollab 真正 abort
 
 
   constructor(aiClient: any, aiModel: string) {
@@ -166,6 +197,11 @@ export class SubAgentManager {
   /** v2.0.22: 全局进度回调 —— 子代理每次工具调用/结果都会触发，供上层（WebSocket）广播。 */
   setProgressHandler(handler: (task: SubAgentTask, step: string, status: string, output?: string) => void): void {
     this.onGlobalProgress = handler;
+  }
+
+  /** v2.8.x: 全局协作事件回调（think / turn / round / done），供 WebSocket 广播。工具路径与 HTTP 路径统一走这里。 */
+  setCollabEventHandler(handler: ((evt: any) => void) | null): void {
+    this.collabOnEvent = handler;
   }
 
   // ═══════════════════════════════════════════════
@@ -545,13 +581,20 @@ export class SubAgentManager {
     const id = `collab-${Date.now()}-${++this.collabCounter}`;
     const models = (opts.models || []).filter((m: string) => typeof m === 'string' && m.trim());
     const finalModels = models.length > 0 ? models : [this.aiModel];
+    // v2.8.x auto：按问题特征 + 模型数解析模式；辩论/评审默认 2 轮（单轮辩不出火花、审不出深度）
+    const requested: CollabModeInput = opts.mode;
+    const picked = requested === 'auto' ? pickCollabMode(opts.question, finalModels.length) : null;
+    const mode: CollabMode = picked ? picked.mode : requested as CollabMode;
+    const autoRounds = picked && (mode === 'debate' || mode === 'review') ? 2 : 1;
     const session: CollabSession = {
-      id, mode: opts.mode, question: opts.question,
-      models: finalModels, rounds: Math.max(1, opts.rounds || 1),
+      id, mode, requestedMode: requested, autoReason: picked?.reason, question: opts.question,
+      models: finalModels, rounds: Math.max(1, opts.rounds || autoRounds),
       status: 'running', createdAt: Date.now(), updatedAt: Date.now(),
       transcript: [], chatId: opts.chatId,
     };
-    this.collabOnEvent = opts.onEvent || this.collabOnEvent;
+    // v2.8.x: onEvent 只挂到本会话。之前 `opts.onEvent || this.collabOnEvent` 会让 HTTP 路径的闭包覆盖全局回调，
+    //   LLM 走 collab_task 工具触发时事件全部发到虚空
+    if (opts.onEvent) this.collabListeners.set(id, opts.onEvent);
     this.collabSessions.set(id, session);
     this.runCollab(session, opts, finalModels).catch((err: any) => {
       if (session.status === 'running') {
@@ -574,19 +617,21 @@ export class SubAgentManager {
     const s = this.collabSessions.get(id);
     if (!s || s.status !== 'running') return false;
     s.status = 'cancelled'; s.updatedAt = Date.now();
+    // v2.8.x: 真正中断——之前只改状态不 abort，后台流程照跑到底，最后还把 cancelled 覆盖成 completed
+    try { this.collabControllers.get(id)?.abort(); } catch { /* ignore */ }
     this.emitCollabEvent(s, 'done');
     return true;
   }
 
   private emitCollabEvent(session: CollabSession, type: string, extra?: any): void {
-    try {
-      this.collabOnEvent?.(Object.assign({
-        type, sessionId: session.id, chatId: session.chatId,
-        mode: session.mode, question: session.question,
-        status: session.status, transcript: session.transcript,
-        conclusion: session.conclusion, error: session.error,
-      }, extra || {}));
-    } catch { /* ignore */ }
+    const evt = Object.assign({
+      type, sessionId: session.id, chatId: session.chatId,
+      mode: session.mode, question: session.question,
+      status: session.status, transcript: session.transcript,
+      conclusion: session.conclusion, error: session.error,
+    }, extra || {});
+    try { this.collabOnEvent?.(evt); } catch { /* ignore */ }
+    try { this.collabListeners.get(session.id)?.(evt); } catch { /* ignore */ }
   }
 
   private collabSystem(model: string): string {
@@ -618,7 +663,7 @@ export class SubAgentManager {
       const c = await this.collabSpeak(m, this.collabSystem(m), `问题：${question}\n\n请直接给出你的观点和理由。`, maxSpeakMs, signal, (chunk) => {
         // v2.8.x: 协作发言的思考过程：累积到本轮 transcript，并实时推 think 事件
         think += chunk;
-        this.emitCollabEvent(session, 'think', { model: m, think: chunk });
+        this.emitCollabEvent(session, 'think', { model: m, role: 'speak', round, think: chunk });
       });
       return { model: m, content: c, reasoning: think };
     }));
@@ -682,6 +727,31 @@ export class SubAgentManager {
     }
   }
 
+  /**
+   * v2.8.x: 单次发言 + 落 transcript + 广播（think 流 / turn 事件）。
+   * 所有非并行发言统一走这里——之前 judge / summary / pipeline / review / orchestrator 共 15 处直接调 collabSpeak，
+   * 既不接思考过程也不推事件，前端只能等最终结果。
+   * 失败不中断会话（记为 failed 轮次并返回 ''），除非是整体超时/取消（向上抛给外层收尾）。
+   */
+  private async collabTurn(session: CollabSession, model: string, role: CollabTurn['role'], round: number, user: string, maxSpeakMs: number, signal: AbortSignal): Promise<string> {
+    let think = '';
+    try {
+      const content = await this.collabSpeak(model, this.collabSystem(model), user, maxSpeakMs, signal, (chunk) => {
+        think += chunk;
+        this.emitCollabEvent(session, 'think', { model, role, round, think: chunk });
+      });
+      session.transcript.push({ round, model, role, content, reasoning: think || undefined, ts: Date.now() });
+      this.emitCollabEvent(session, 'turn', { model, role, round, content });
+      return content;
+    } catch (err: any) {
+      if (signal.aborted) throw err;
+      const msg = `(该模型发言失败/超时，已跳过: ${err?.message || err})`;
+      session.transcript.push({ round, model, role, content: msg, failed: true, ts: Date.now() });
+      this.emitCollabEvent(session, 'turn', { model, role, round, content: msg, failed: true });
+      return '';
+    }
+  }
+
   /** 协作主流程 */
   private async runCollab(session: CollabSession, opts: CollabOptions, models: string[]): Promise<void> {
     const maxSpeakMs = Math.max(15, Math.min(opts.maxSpeakSeconds || 60, 300)) * 1000;
@@ -692,6 +762,7 @@ export class SubAgentManager {
     const overall = new AbortController();
     const overallTimer = setTimeout(() => { try { overall.abort(); } catch { /* ignore */ } }, overallMs);
     if (overallTimer.unref) overallTimer.unref();
+    this.collabControllers.set(session.id, overall);
 
     try {
       const q = session.question;
@@ -703,27 +774,23 @@ export class SubAgentManager {
       if (mode === 'voting') {
         // 表决：独立作答 + 裁判投票
         const judgeModel = models[0];
-        const verdict = await this.collabSpeak(judgeModel, this.collabSystem(judgeModel), this.buildJudgePrompt(q, first, 'vote'), maxSpeakMs, overall.signal);
-        session.transcript.push({ round: 2, model: judgeModel, role: 'judge', content: verdict, ts: Date.now() });
+        const verdict = await this.collabTurn(session, judgeModel, 'judge', 2, this.buildJudgePrompt(q, first, 'vote'), maxSpeakMs, overall.signal);
         session.conclusion = verdict;
         this.emitCollabEvent(session, 'round', { round: 2 });
       } else if (mode === 'debate') {
         // 辩论：多轮互驳 + 裁判裁决
         let round = 2;
         for (let r = 1; r <= session.rounds && !overall.signal.aborted; r++) {
-          const speeches = await Promise.all(models.map(async (m) => {
+          await Promise.all(models.map(async (m) => {
             const mine = this.collabLastOfModel(session, m);
             const others = session.transcript.filter(t => t.model !== m).map(t => `${t.model}: ${t.content}`).join('\n\n');
             const p = `问题：${q}\n\n你的上一轮观点：\n${mine || '(无)'}\n\n其他模型的发言：\n${others || '(无)'}\n\n请反驳或修订你的观点，给出更严谨的结论。`;
-            const c = await this.collabSpeak(m, this.collabSystem(m), p, maxSpeakMs, overall.signal);
-            return { model: m, content: c };
+            await this.collabTurn(session, m, 'speak', round, p, maxSpeakMs, overall.signal);
           }));
-          for (const s of speeches) session.transcript.push({ round, model: s.model, role: 'speak', content: s.content, ts: Date.now() });
           this.emitCollabEvent(session, 'round', { round });
           round++;
         }
-        const verdict = await this.collabSpeak(models[0], this.collabSystem(models[0]), this.buildJudgePrompt(q, session.transcript, 'conclude'), maxSpeakMs, overall.signal);
-        session.transcript.push({ round, model: models[0], role: 'judge', content: verdict, ts: Date.now() });
+        const verdict = await this.collabTurn(session, models[0], 'judge', round, this.buildJudgePrompt(q, session.transcript, 'conclude'), maxSpeakMs, overall.signal);
         session.conclusion = verdict;
       } else if (mode === 'roundtable') {
         // 圆桌：全员可见轮流发言 + 主持人总结
@@ -732,50 +799,47 @@ export class SubAgentManager {
           for (const m of models) {
             if (overall.signal.aborted) break;
             const p = `问题：${q}\n\n目前讨论记录：\n${this.collabTranscriptText(session)}\n\n作为圆桌成员，请补充新观点或回应他人，不要重复已有内容。`;
-            const c = await this.collabSpeak(m, this.collabSystem(m), p, maxSpeakMs, overall.signal);
-            session.transcript.push({ round, model: m, role: 'speak', content: c, ts: Date.now() });
+            await this.collabTurn(session, m, 'speak', round, p, maxSpeakMs, overall.signal);
             this.emitCollabEvent(session, 'round', { round, model: m });
           }
           round++;
         }
         const host = models[0];
-        const c = await this.collabSpeak(host, this.collabSystem(host), `问题：${q}\n\n圆桌讨论记录：\n${this.collabTranscriptText(session)}\n\n作为主持人，请总结讨论共识、分歧和最终建议。`, maxSpeakMs, overall.signal);
-        session.transcript.push({ round, model: host, role: 'summary', content: c, ts: Date.now() });
+        const c = await this.collabTurn(session, host, 'summary', round, `问题：${q}\n\n圆桌讨论记录：\n${this.collabTranscriptText(session)}\n\n作为主持人，请总结讨论共识、分歧和最终建议。`, maxSpeakMs, overall.signal);
         session.conclusion = c;
       } else if (mode === 'pipeline') {
-        // 流水线：串行接力，每步一个专家
+        // 流水线：串行接力，每步一个专家（某步失败则沿用上一步产出，不中断）
         let prev = '';
         for (let i = 0; i < models.length && !overall.signal.aborted; i++) {
           const m = models[i];
           const stageRole = i === 0 ? '负责初始产出' : (i === models.length - 1 ? '负责最终润色定稿' : '负责审改上一步产出');
           const p = prev ? `问题：${q}\n\n上一步产出：\n${prev}\n\n你${stageRole}，请输出加工后的完整结果。` : `问题：${q}\n\n你${stageRole}，请直接输出结果。`;
-          const c = await this.collabSpeak(m, this.collabSystem(m), p, maxSpeakMs, overall.signal);
-          session.transcript.push({ round: i + 1, model: m, role: 'speak', content: c, ts: Date.now() });
+          const c = await this.collabTurn(session, m, 'speak', i + 1, p, maxSpeakMs, overall.signal);
+          if (c) prev = c;
           this.emitCollabEvent(session, 'round', { round: i + 1, model: m });
-          prev = c;
         }
         session.conclusion = prev;
       } else if (mode === 'review') {
-        // 评审：方案 → 评审意见 → 修订（迭代）
+        // 评审：方案 → 评审意见 → 修订（迭代）。单模型时作者切换评审者视角自审一轮
+        //   （原实现 reviewers 为空直接 break，评审模式退化成单次作答）
         const author = models[0];
         const reviewers = models.slice(1);
-        const draft = await this.collabSpeak(author, this.collabSystem(author), `问题：${q}\n\n请先给出你的方案初稿。`, maxSpeakMs, overall.signal);
-        session.transcript.push({ round: 1, model: author, role: 'speak', content: draft, ts: Date.now() });
+        const draft = await this.collabTurn(session, author, 'speak', 1, `问题：${q}\n\n请先给出你的方案初稿。`, maxSpeakMs, overall.signal);
         let current = draft;
         for (let r = 1; r <= session.rounds && !overall.signal.aborted; r++) {
           const roundNo = r + 1;
-          if (reviewers.length === 0) break;
-          const reviews = await Promise.all(reviewers.map(async (m) => {
-            const p = `方案：\n${current}\n\n请从专业角度评审：指出 1-3 个问题并给出改进建议。`;
-            const c = await this.collabSpeak(m, this.collabSystem(m), p, maxSpeakMs, overall.signal);
-            return { model: m, content: c };
-          }));
-          for (const rv of reviews) session.transcript.push({ round: roundNo, model: rv.model, role: 'speak', content: rv.content, ts: Date.now() });
-          const reviewText = reviews.map(rv => `${rv.model}: ${rv.content}`).join('\n\n');
-          const revised = await this.collabSpeak(author, this.collabSystem(author),
-            `方案：\n${current}\n\n评审意见：\n${reviewText}\n\n请根据评审意见修订方案，输出最终版。`, maxSpeakMs, overall.signal);
-          session.transcript.push({ round: roundNo, model: author, role: 'speak', content: revised, ts: Date.now() });
-          current = revised;
+          let reviewText: string;
+          if (reviewers.length === 0) {
+            reviewText = await this.collabTurn(session, author, 'judge', roundNo, `方案：\n${current}\n\n请切换到评审者视角：指出 1-3 个问题并给出改进建议。`, maxSpeakMs, overall.signal);
+          } else {
+            const reviews = await Promise.all(reviewers.map(async (m) => {
+              const p = `方案：\n${current}\n\n请从专业角度评审：指出 1-3 个问题并给出改进建议。`;
+              return { model: m, content: await this.collabTurn(session, m, 'judge', roundNo, p, maxSpeakMs, overall.signal) };
+            }));
+            reviewText = reviews.filter(rv => rv.content).map(rv => `${rv.model}: ${rv.content}`).join('\n\n');
+          }
+          const revised = await this.collabTurn(session, author, 'speak', roundNo, `方案：\n${current}\n\n评审意见：\n${reviewText || '(无)'}\n\n请根据评审意见修订方案，输出最终版。`, maxSpeakMs, overall.signal);
+          if (revised) current = revised;
           this.emitCollabEvent(session, 'round', { round: roundNo });
         }
         session.conclusion = current;
@@ -783,18 +847,15 @@ export class SubAgentManager {
         // orchestrator 总裁：拆解 → 并行执行 → 汇总
         const boss = models[0];
         const workers = models.slice(1);
-        const plan = await this.collabSpeak(boss, this.collabSystem(boss), `问题：${q}\n\n你是负责人。请把任务拆解为 ${workers.length} 个子任务，每行一个，格式：1. 子任务描述。不要多余解释。`, maxSpeakMs, overall.signal);
-        session.transcript.push({ round: 1, model: boss, role: 'speak', content: plan, ts: Date.now() });
+        const plan = await this.collabTurn(session, boss, 'speak', 1, `问题：${q}\n\n你是负责人。请把任务拆解为 ${workers.length} 个子任务，每行一个，格式：1. 子任务描述。不要多余解释。`, maxSpeakMs, overall.signal);
         const tasks = plan.split(/\r?\n/).map((l: string) => l.replace(/^\s*\d+[.)、]\s*/, '').trim()).filter((l: string) => l.length > 0).slice(0, workers.length);
         const results = await Promise.all(workers.map(async (m, i) => {
           const t = tasks[i] || q;
-          const c = await this.collabSpeak(m, this.collabSystem(m), `子任务：${t}\n\n请完成并输出结果。`, maxSpeakMs, overall.signal);
-          return { model: m, task: t, content: c };
+          const c = await this.collabTurn(session, m, 'speak', 2, `子任务：${t}\n\n请完成并输出结果。`, maxSpeakMs, overall.signal);
+          return { model: m, task: t, content: c || '(该模型发言失败/超时，已跳过)' };
         }));
-        for (const r of results) session.transcript.push({ round: 2, model: r.model, role: 'speak', content: r.content, ts: Date.now() });
         const summaryPrompt = `问题：${q}\n\n拆解计划：\n${plan}\n\n各子任务结果：\n${results.map(r => `${r.model}(${r.task}): ${r.content}`).join('\n\n')}\n\n请整合为最终完整结论。`;
-        const final = await this.collabSpeak(boss, this.collabSystem(boss), summaryPrompt, maxSpeakMs, overall.signal);
-        session.transcript.push({ round: 3, model: boss, role: 'summary', content: final, ts: Date.now() });
+        const final = await this.collabTurn(session, boss, 'summary', 3, summaryPrompt, maxSpeakMs, overall.signal);
         session.conclusion = final;
         this.emitCollabEvent(session, 'round', { round: 3 });
       }
@@ -804,12 +865,17 @@ export class SubAgentManager {
       session.updatedAt = Date.now();
       this.emitCollabEvent(session, 'done');
     } catch (err: any) {
-      session.status = 'failed';
-      session.error = overall.signal.aborted ? '协作整体超时' : (err.message || '协作失败');
+      // 取消后 abort 抛错到这里：保留 cancelled 状态，不要覆盖成 failed
+      if (session.status !== 'cancelled') {
+        session.status = 'failed';
+        session.error = overall.signal.aborted ? '协作整体超时' : (err.message || '协作失败');
+      }
       session.updatedAt = Date.now();
       this.emitCollabEvent(session, 'done');
     } finally {
       clearTimeout(overallTimer);
+      this.collabControllers.delete(session.id);
+      this.collabListeners.delete(session.id);
       // 30 分钟后清理会话，防止内存泄漏
       const tid = session.id;
       const t = setTimeout(() => { this.collabSessions.delete(tid); }, 30 * 60 * 1000);

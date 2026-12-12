@@ -1036,6 +1036,13 @@ function handleMessage(msg) {
       if (msg.task && msg.task.id) delete subagentThink[msg.task.id];
       if (typeof loadSubAgents === 'function') loadSubAgents();
       break;
+    case 'collab.think':
+    case 'collab.turn':
+    case 'collab.round':
+    case 'collab.done':
+      // v2.8.x FIX-COLAB-PANEL: 协作会话实时事件（工具路径 / HTTP 路径统一广播）
+      onCollabEvent(msg);
+      break;
     case 'agent.streaming.seal':
       // ⭐ 时序封块：本轮正文已流完、后端即将插入工具卡。定稿当前气泡，
       //   下一段正文新建气泡排在工具卡之后，杜绝「文字压在工具卡上方」的倒置。
@@ -5635,6 +5642,10 @@ function loadSubAgents(){
     if(!el) return;
     if(!d.ok||!d.tasks||!d.tasks.length){ el.innerHTML='<span style="color:var(--text3)">' + (typeof t==='function'?t('common.noData','暂无数据'):'暂无子任务') + '</span>'; return; }
     var esc=function(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');};
+    // v2.8.x: 签名去重——15s 轮询内容没变就不重绘，否则用户刚展开的思考块会被收起
+    var _sig=JSON.stringify(d.tasks)+JSON.stringify(subagentThink)+JSON.stringify(subagentOpen);
+    if(_sig===_subAgentLastSig) return;
+    _subAgentLastSig=_sig;
     el.innerHTML=d.tasks.map(function(t){
       var st=t.status==='completed'?'✅':t.status==='failed'?'❌':t.status==='timeout'?'⏱':(t.status==='running'?'🔄':'❓');
       var stc=t.status==='completed'?'#2e7d32':(t.status==='failed'||t.status==='timeout')?'#c62828':'#1565c0';
@@ -5644,7 +5655,7 @@ function loadSubAgents(){
         '<div style="font-weight:600;font-size:12px">'+st+' '+esc((t.taskName||'').slice(0,30))+'</div>'+
         '<div style="font-size:11px;color:var(--text3);margin:2px 0">目标: '+esc((t.objective||'').slice(0,100))+'</div>'+
         '<div style="font-size:11px;color:'+stc+'">状态 '+t.status+(t.model?' · '+esc(t.model):'')+'</div>'+
-        (_think?'<div class="msg-think sub-think" data-subagent-id="'+esc(t.id)+'" onclick="toggleThinkEl(this)" title="点击展开/收起思考过程" style="cursor:pointer;font-size:11px;color:#8b949e;font-style:italic;padding:4px 0;border-bottom:1px solid var(--border);margin-bottom:4px;max-height:3em;overflow:hidden;white-space:pre-wrap;word-break:break-all">'+esc(_think.slice(0,4000))+'</div>':'')+
+        (_think?'<div class="msg-think sub-think" data-subagent-id="'+esc(t.id)+'" onclick="toggleThinkEl(this)" title="点击展开/收起思考过程" style="cursor:pointer;font-size:11px;color:#8b949e;font-style:italic;padding:4px 0;border-bottom:1px solid var(--border);margin-bottom:4px;max-height:'+(subagentOpen[t.id]?'none':'3em')+';overflow:'+(subagentOpen[t.id]?'visible':'hidden')+';white-space:pre-wrap;word-break:break-all">'+esc(_think.slice(0,4000))+'</div>':'')+
         (t.result?'<div style="font-size:11px;color:var(--text3);margin-top:4px;word-break:break-all">'+esc(t.result.slice(0,300))+'</div>':'')+
         (t.error?'<div style="font-size:11px;color:#c62828;margin-top:2px">'+esc(t.error)+'</div>':'')+
         '</div>';
@@ -5668,5 +5679,95 @@ function toggleThinkEl(el){
   var open = el.style.maxHeight === 'none';
   el.style.maxHeight = open ? '3em' : 'none';
   el.style.overflow = open ? 'hidden' : 'visible';
+  // v2.8.x: 记住展开状态，轮询重绘时保持
+  var id = el.getAttribute('data-subagent-id');
+  if(id){ if(open) delete subagentOpen[id]; else subagentOpen[id]=1; }
 }
-setInterval(loadSubAgents, 15000);
+var _subAgentLastSig = '';
+var subagentOpen = {};
+
+// ── 多智能体协作面板（右侧 SubAgents 页签内）──
+// v2.8.x FIX-COLAB-PANEL: 之前 collab.* 事件根本没人接、面板也没有；现在 live 事件驱动 + 15s 轮询兜底
+var collabSessions = [];      // 最近一次拉到 / 事件合并后的会话快照
+var collabLiveThink = {};     // 'sessionId|model|role|round' -> 正在流式输出的思考文本（transcript 落盘后释放）
+var collabOpen = {};          // 展开状态：'sessionId|turnIdx' -> 1
+var _collabLastSig = '';
+function collabModeName(m){ return t('collab.mode.'+m, m); }
+function collabThinkKey(s, tn){ return s.id+'|'+tn.model+'|'+tn.role+'|'+tn.round; }
+function onCollabEvent(msg){
+  if(!msg || !msg.sessionId) return;
+  var sid = msg.sessionId;
+  if(msg.type === 'collab.think'){
+    var k = sid+'|'+msg.model+'|'+msg.role+'|'+msg.round;
+    collabLiveThink[k] = (collabLiveThink[k]||'') + (msg.think||'');
+  } else if(msg.type === 'collab.turn'){
+    // 该轮已落 transcript（含 reasoning），只释放这一个 key——并行发言时别误清其他模型的
+    delete collabLiveThink[sid+'|'+msg.model+'|'+msg.role+'|'+msg.round];
+  } else {
+    Object.keys(collabLiveThink).forEach(function(k){ if(k.indexOf(sid+'|')===0) delete collabLiveThink[k]; });
+  }
+  var s = null;
+  for(var i=0;i<collabSessions.length;i++){ if(collabSessions[i].id===sid){ s=collabSessions[i]; break; } }
+  if(!s){ loadCollabs(); return; }   // 首个事件先于首次轮询到达：拉一次
+  if(msg.transcript) s.transcript = msg.transcript;
+  if(msg.conclusion) s.conclusion = msg.conclusion;
+  if(msg.status) s.status = msg.status;
+  if(msg.error) s.error = msg.error;
+  renderCollabs(collabSessions);
+}
+async function loadCollabs(){
+  if(!document.getElementById('collabList')) return;
+  try{
+    var d = await api('/api/subagents/collab');
+    var list = (d && d.sessions) || [];
+    collabSessions = list;
+    renderCollabs(list);
+  }catch(e){ /* 面板静默失败 */ }
+}
+function renderCollabs(list){
+  var el = document.getElementById('collabList');
+  if(!el) return;
+  if(!list || !list.length){
+    el.innerHTML = '<span style="color:var(--text3)">' + esc(t('collab.empty')) + '</span>';
+    _collabLastSig = '';
+    return;
+  }
+  // 签名去重：内容没变就不重绘，避免轮询把展开状态冲掉
+  var sig = JSON.stringify(list) + JSON.stringify(collabLiveThink) + JSON.stringify(collabOpen);
+  if(sig === _collabLastSig) return;
+  _collabLastSig = sig;
+  el.innerHTML = list.map(function(s){
+    var st = s.status==='completed'?'✅':s.status==='failed'?'❌':s.status==='cancelled'?'⏹':'🔄';
+    var running = s.status==='running';
+    var head = '<div style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;flex-wrap:wrap">'+st+
+      '<span style="color:var(--accent)">'+esc(collabModeName(s.mode))+'</span>'+
+      (s.requestedMode==='auto' && s.autoReason ? '<span style="font-weight:400;color:var(--text3);font-size:10px" title="'+esc(s.autoReason)+'">('+esc(t('collab.auto'))+')</span>' : '')+
+      '<span style="font-weight:400;color:var(--text3);font-size:10px">'+esc((s.models||[]).join(' · '))+'</span>'+
+      (running?'<button style="margin-left:auto;font-size:10px;padding:1px 6px;cursor:pointer" onclick="cancelCollab(\''+esc(s.id)+'\')">'+esc(t('collab.cancel'))+'</button>':'')+
+      '</div>';
+    var body = '<div style="font-size:11px;margin:4px 0">❓ '+esc((s.question||'').slice(0,160))+'</div>';
+    body += (s.transcript||[]).map(function(tn, i){
+      var k = s.id+'|'+i; var open = !!collabOpen[k];
+      var think = tn.reasoning || collabLiveThink[collabThinkKey(s, tn)] || '';
+      var roleTag = tn.role==='judge'?' 👨‍⚖️':(tn.role==='summary'?' 📝':'');
+      return '<div style="border-left:2px solid var(--border);padding:2px 6px;margin:4px 0'+(tn.failed?';opacity:.6':'')+'">'+
+        '<div style="font-size:10px;color:var(--text3)">R'+tn.round+' · '+esc(tn.model)+roleTag+(tn.failed?' · '+esc(t('collab.failed')):'')+'</div>'+
+        (think?'<div class="msg-think sub-think" onclick="toggleCollabThink(\''+esc(k)+'\')" title="'+esc(t('chat.thinkToggle'))+'" style="cursor:pointer;font-size:10px;color:#8b949e;font-style:italic;padding:2px 0;white-space:pre-wrap;word-break:break-all;max-height:'+(open?'none':'2.6em')+';overflow:'+(open?'visible':'hidden')+'">'+esc(think.slice(0,6000)).replace(/\n/g,'<br>')+'</div>':'')+
+        '<div style="font-size:11px;white-space:pre-wrap;word-break:break-word">'+esc(tn.content)+'</div>'+
+        '</div>';
+    }).join('');
+    if(s.conclusion) body += '<div style="border-top:1px dashed var(--border);margin-top:6px;padding-top:6px;font-size:11px"><b>🏁 '+esc(t('collab.conclusion'))+'</b><div style="white-space:pre-wrap;word-break:break-word;margin-top:2px">'+esc(s.conclusion)+'</div></div>';
+    if(s.error) body += '<div style="font-size:11px;color:#c62828;margin-top:4px">⚠ '+esc(s.error)+'</div>';
+    return '<div style="border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:8px">'+head+body+'</div>';
+  }).join('');
+}
+function toggleCollabThink(k){ if(collabOpen[k]) delete collabOpen[k]; else collabOpen[k]=1; _collabLastSig=''; renderCollabs(collabSessions); }
+async function cancelCollab(id){
+  try{
+    var d = await api('/api/subagents/collab/'+encodeURIComponent(id)+'/cancel', 'POST');
+    if(d && d.ok) toast(t('collab.cancelled')); else toast('⚠ '+_errMsg(d, t('collab.cancel')));
+  }catch(e){ toast('⚠ '+e.message); }
+}
+if (typeof window !== 'undefined') { window.cancelCollab = cancelCollab; window.toggleCollabThink = toggleCollabThink; }
+setInterval(function(){ loadSubAgents(); loadCollabs(); }, 15000);
+loadCollabs();
