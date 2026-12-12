@@ -191,8 +191,20 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       if (jwtUserId && jwtUserId !== userId && jwtNumericId !== userId) {
         return res.status(403).json({ error: '无权操作他人好友关系' });
       }
-      // 使用 DB 封装函数，自动处理 chatId 排序一致性
-      deleteFriendshipByPair(userId, friendId);
+      // 2026-12-12 FIX：:id 既可能是对方用户 id（前端传 friendId），也可能是好友关系行 id（friend-xxx）。
+      // 原来一律当用户 id 按配对删 → 传行 id 时删了空气却返回 ok（假成功）。
+      if (friendId.startsWith('friend-')) {
+        const row = getDB().prepare('SELECT from_user_id, to_user_id FROM friendships WHERE id = ?').get(friendId) as { from_user_id: string; to_user_id: string } | undefined;
+        if (!row) return res.status(404).json({ error: '好友关系不存在' });
+        if (String(row.from_user_id) !== userId && String(row.to_user_id) !== userId) {
+          return res.status(403).json({ error: '无权操作他人好友关系' });
+        }
+        const other = String(row.from_user_id) === userId ? String(row.to_user_id) : String(row.from_user_id);
+        deleteFriendshipByPair(userId, other);
+      } else {
+        // 使用 DB 封装函数，自动处理 chatId 排序一致性
+        deleteFriendshipByPair(userId, friendId);
+      }
       res.json({ ok: true, message: '好友已删除' });
     } catch (err: any) {
       res.status(500).json({ error: err.message });

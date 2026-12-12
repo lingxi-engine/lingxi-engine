@@ -2257,7 +2257,8 @@ function renderSearch() {
   const unique = searchResults.filter(u => { const k = String(u.numericId||u.id); if (seen.has(k)) return false; seen.add(k); return true; });
   c.innerHTML = unique.map(u => {
     const uid = String(u.numericId || u.id);
-    const isFriend = myFriends.some(f => String(f.friendId) === uid);
+    // 2026-12-12 FIX：uid 是数字号(10250)，friendId 是 u-xxxx，原来硬比永远 false → 加成功了仍显示「添加」
+    const isFriend = myFriends.some(f => String(f.friendId) === uid || String(f.numericId) === uid || (u.userId && String(f.friendId) === String(u.userId)));
     const isPending = outgoingRequests.some(r => String(r.toUserId) === uid && r.status === 'pending');
     const isMe = u.isSelf === true || uid === String(lanMeId) || String(u.userId || '') === String(clientId || '');
     let action;
@@ -2274,8 +2275,9 @@ async function sendRequest(to, _presetMsg, _instanceId) {
   if (!authToken && !clientId) { toast(t('toast.connectFirst')); return false; }
   // 防重复：先检查本地状。
   const uid = String(to);
-  if (myFriends.some(f => String(f.friendId) === uid)) { toast(t('friends.alreadyFriends')); return false; }
-  if (outgoingRequests.some(r => String(r.toUserId) === uid && r.status === 'pending')) { toast(t('friends.requestPending')); return false; }
+  // 2026-12-12 FIX：friendId 是 u-xxxx、uid 是数字号 10250，原来两者硬比永远不相等 → 防重复形同虚设
+  if (myFriends.some(f => String(f.friendId) === uid || String(f.numericId) === uid)) { toast(t('friends.alreadyFriends')); return false; }
+  if (outgoingRequests.some(r => (String(r.toUserId) === uid || String(r.toNumericId) === uid) && r.status === 'pending')) { toast(t('friends.requestPending')); return false; }
   // U1 修复：允许填写验证消息（可选），让对方知道你是谁、为何添加
   const message = (typeof _presetMsg === 'string' ? _presetMsg : '').trim().slice(0, 200);
   try {
@@ -2289,9 +2291,17 @@ async function sendRequest(to, _presetMsg, _instanceId) {
       d = await api('/api/lan/friend-request', 'POST', { fromUserId, toNumericId: Number(to), message, instanceId: _instanceId || undefined });
     }
     if (d.error) { toast(_errMsg(d, '发送失败')); return false; }
-    toast(t('friends.requestSent'));
-    // 立即更新本地状态，防止重复点击
-    outgoingRequests.push({ toUserId: uid, status: 'pending', toName: searchResults.find(u => String(u.numericId || u.id) === uid)?.displayName || (t('profile.defaultUser') + uid), createdAt: Date.now() });
+    // 2026-12-12 FIX：同实例 autoAccept 时后端直接返回 status='accepted'（已是好友）。
+    // 旧逻辑一律按「申请已发送」处理：塞一条假 pending、不刷新好友列表 → 搜索结果仍显示「添加」、
+    // 通讯录里也没人，用户以为「加不上好友」（反复点、反复「已发送」）。
+    if (d && d.status === 'accepted') {
+      toast(t('friends.addedDirect'));
+      await loadFriends().catch(() => {});
+    } else {
+      toast(t('friends.requestSent'));
+      // 立即更新本地状态，防止重复点击
+      outgoingRequests.push({ toUserId: uid, status: 'pending', toName: searchResults.find(u => String(u.numericId || u.id) === uid)?.displayName || (t('profile.defaultUser') + uid), createdAt: Date.now() });
+    }
     searchUsers(); loadRequests().catch(() => {});
     return true; // S5: 显式成功标志，供 friends-ui 判断是否提示「已发送」
   } catch(e) { toast(t('err.sendFail')); return false; }

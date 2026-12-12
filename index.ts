@@ -1309,6 +1309,11 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
               const raw2 = getDB();
               raw2.run('UPDATE users SET display_name = ?, status = ? WHERE id = ?', [user.username, 'online', localId]);
               void saveToDisk();
+            } else if (existing) {
+              // 2026-12-12 FIX：老用户重新登录（昵称没变）时原来完全不碰 status —— 上次 WS 断开被标 offline 后，
+              // 再登录个人中心仍显示「离线」。登录成功即视为在线；登出（/api/auth/logout）与 WS 全部断开时再置回 offline。
+              const raw2 = getDB();
+              raw2.run('UPDATE users SET status = ?, last_active_at = ? WHERE id = ?', ['online', Date.now(), localId]);
             }
           } catch (e: any) { console.warn(`[Auth] 平台用户 ${localId} 本地映射失败:`, e?.message || e); }
           // 注册到 Mesh 平台（让其他实例能找到此用户）
@@ -3597,13 +3602,19 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     });
     ws.on('close', () => {
       const set = clients.get(clientId);
+      let remaining = 0;
       if (set) {
         set.delete(ws);
+        remaining = set.size;
         if (set.size === 0) clients.delete(clientId);
       }
-      console.log('[WS] close:', clientId);
+      // 2026-12-12 FIX：同一用户还有其他活着的 socket（多标签页 / 刷新重连竞态）时不能标 offline。
+      // 原来 close 无条件写 offline + 广播 user.offline —— 新连接刚置 online，旧连接的 close 随后触发，
+      // 用户明明在线却被标成「离线」（个人中心显示离线的直接原因之一）。
+      console.log('[WS] close:', clientId, remaining > 0 ? `(仍有 ${remaining} 条连接，保持在线)` : '');
+      if (remaining > 0) return;
       broadcast({ type: 'user.offline', userId: clientId });
-      try { getDB().run('UPDATE users SET status = ? WHERE id = ?', ['offline', clientId]); } catch {}
+      try { getDB().run('UPDATE users SET status = ?, last_active_at = ? WHERE id = ?', ['offline', Date.now(), clientId]); } catch {}
     });
     ws.on('error', (err) => {
       console.error('[WS] error:', clientId, err.message);
