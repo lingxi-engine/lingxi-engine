@@ -1515,7 +1515,7 @@ export class AppConnectService {
 }
 
 /** 过滤中继转发的请求头：去掉 hop-by-hop 与敏感头 */
-function sanitizeRelayHeaders(headers: any, keepAuth = false): any {
+export function sanitizeRelayHeaders(headers: any, keepAuth = false): any {
   const out: any = {};
   const blocked = new Set([
     'host', 'connection', 'keep-alive', 'transfer-encoding', 'upgrade',

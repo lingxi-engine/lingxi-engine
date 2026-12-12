@@ -100,6 +100,10 @@ export function isTrustedLocalSource(req: Request): boolean {
   if (!inScope(clientAddr)) return false;
   // 纵深防御：socket 本身也必须在受信范围内，避免将来配置漂移把公网直连洗白
   if (!inScope(socketAddr)) return false;
+  // 2026-12-11 安全审计：反向中继转发的请求（app-connect handleRelayRequest 注入 x-lingxi-relayed）
+  // 在电脑端恒为 127.0.0.1 来源，但真实来源是 Hub 另一头的远程用户 —— 不是本机，不得享受本机信任。
+  // 检查放在这里而不是 jwtAuth 调用点：misc.ts / /metrics / localOnly 等 5 处直接调用点全部自动覆盖。
+  if (req.headers['x-lingxi-relayed']) return false;
   return true;
 }
 
@@ -122,9 +126,8 @@ export function jwtAuth(options: AuthOptions = {}) {
     // v2.0.5: 个人本地引擎兜底——未携带任何认证头时自动放行
     // 本地部署无需登录即可使用；v2.0.7 收紧：仅限本地/内网来源，公网来源不放行
     if (!authHeader && !adminTokenHeader) {
-      // 中继转发的请求（app-connect handleRelayRequest 注入 x-lingxi-relayed）不得享受内网免登录：
-      // 它在电脑端恒为 127.0.0.1 来源，否则 Hub 侧任何登录用户都能借中继以 admin 身份操控这台电脑。
-      if (!req.headers['x-lingxi-relayed'] && isTrustedLocalSource(req)) {
+      // 中继转发的请求已在 isTrustedLocalSource 内排除（x-lingxi-relayed），不享受内网免登录
+      if (isTrustedLocalSource(req)) {
         const platformAdmin = (globalThis as any).__platformAdminUser;
         if (platformAdmin) {
           // 平台模式：使用平台 admin 用户信息

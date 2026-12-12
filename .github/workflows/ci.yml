@@ -57,6 +57,12 @@ jobs:
         # --quiet 只看 error：让真问题能被看见，又不被 any 的噪音淹没。
         run: npx eslint . --quiet
 
+      - name: ESLint warning ratchet (warnings can only go down)
+        # 2026-12-11: 2903 条 warning（any 2312 / console 447 / import 75 / require-await 69）把真问题淹没了。
+        # 与 Monolith line ratchet 同一套规则：按规则记基线，任何规则的数量都只能降不能涨；
+        # 降了就 `npm run lint:ratchet -- --update-baseline` 把基线钉下去。
+        run: node scripts/eslint-warning-ratchet.mjs
+
       - name: API contract gate (frontend calls vs backend routes)
         # 2026-12-08: scripts/api-contract-scan.mjs 之前和 check-docs.mts 一样「存在但没接进 CI」。
         # 结果：986 个测试全绿，生产里却仍有一批「前端在调、后端已退役」的端点。
