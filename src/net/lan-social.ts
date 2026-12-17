@@ -440,7 +440,13 @@ export class LanSocialHub {
       incoming: incoming.map((r: any) => ({ ...r, fromName: resolve(r.fromUserId).displayName, fromNumericId: resolve(r.fromUserId).numericId })),
       // v2.1.7: 红点专用 —— 只含待处理(pending)申请，历史 accepted/denied 不参与计数
       pendingIncoming: (pendingIncoming || []).map((r: any) => ({ ...r, fromName: resolve(r.fromUserId).displayName, fromNumericId: resolve(r.fromUserId).numericId })),
-      outgoing: outgoing.map((r: any) => ({ ...r, toName: resolve(r.toUserId).displayName })),
+      // ★ FIX-PENDING-UI(2026-12-17): 只回 toName 时，前端只有内部 userId（u-a/u-b）和数字号，
+      // 跨实例申请的 toUserId 是 remote-xxx、同实例是 u-xxx，两侧都对不上 → 永远显示「加好友」。
+      // 统一补 toNumericId，前端按数字号即可命中。
+      outgoing: outgoing.map((r: any) => {
+        const to = resolve(r.toUserId);
+        return { ...r, toName: to.displayName, toNumericId: to.numericId };
+      }),
     };
   }
 

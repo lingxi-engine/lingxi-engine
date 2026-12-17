@@ -1,0 +1,14 @@
+HTTP/1.1 200 OK
+X-Content-Type-Options: nosniff
+X-Frame-Options: SAMEORIGIN
+X-XSS-Protection: 1; mode=block
+Referrer-Policy: strict-origin-when-cross-origin
+X-RateLimit-Limit: 240
+X-RateLimit-Remaining: 236
+Content-Type: application/json; charset=utf-8
+Content-Length: 3694
+ETag: W/"e6e-Qha1/th+s3CtGMx0PHt/G3RbJYs"
+Date: Thu, 17 Dec 2026 13:25:57 GMT
+Connection: keep-alive
+Keep-Alive: timeout=5
+

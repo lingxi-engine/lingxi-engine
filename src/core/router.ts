@@ -524,6 +524,25 @@ export class MessageRouter {
         onChunk: liveOnChunk,
         // ⭐ 时序封块：每轮正文流完、即将调工具时，通知前端封块（前端把 seal 事件按 msgId 处理）
         onSegmentEnd: onBroadcast ? () => onBroadcast({ type: 'agent.streaming.seal' }) : undefined,
+        // FIX-FAILOVER-STREAM (2026-12-17)：把同模型的其他 provider 交给 executor，
+        // 503/429 时能换 provider 重试，而不是对着同一个坏 provider 死磕。
+        // FIX-FAILOVER-CROSSMODEL(2026-12-17)：先同模型换 provider，备胎用尽再跨模型降级
+        alternates: (failedClient: OpenAI) => {
+          const same = this.aiHub.getFailoverCandidates(toolClient.resolvedModel, undefined, failedClient);
+          const cross = this.aiHub.getCrossModelFallbacks(toolClient.resolvedModel, failedClient);
+          const seen = new Set<string>();
+          const merged: Array<{ client: OpenAI; resolvedModel: string }> = [];
+          for (const c of [...same, ...cross]) {
+            const key = c.resolvedModel + '|' + (c.client as any).baseURL;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            merged.push(c);
+          }
+          if (same.length === 0 && cross.length > 0) {
+            console.warn(`[Router] ${toolClient.resolvedModel} 无同模型备胎 → 跨模型降级候选 ${cross.length} 个`);
+          }
+          return merged;
+        },
       }).finally(() => {
         clearTimeout(timeoutId);
         if (signal) signal.removeEventListener('abort', onExternalAbort);
@@ -617,6 +636,20 @@ export class MessageRouter {
               onThink,
         onChunk: liveOnChunk,
               onSegmentEnd: onBroadcast ? () => onBroadcast({ type: 'agent.streaming.seal' }) : undefined,
+              // FIX-FAILOVER-CROSSMODEL(2026-12-17)：续做路径同样支持跨模型降级
+              alternates: (failedClient: OpenAI) => {
+                const same = this.aiHub.getFailoverCandidates(toolClient.resolvedModel, undefined, failedClient);
+                const cross = this.aiHub.getCrossModelFallbacks(toolClient.resolvedModel, failedClient);
+                const seen = new Set<string>();
+                const merged: Array<{ client: OpenAI; resolvedModel: string }> = [];
+                for (const c of [...same, ...cross]) {
+                  const key = c.resolvedModel + '|' + (c.client as any).baseURL;
+                  if (seen.has(key)) continue;
+                  seen.add(key);
+                  merged.push(c);
+                }
+                return merged;
+              },
             });
           } catch (resumeErr: any) {
             // v2.8.0：不再无条件 break。

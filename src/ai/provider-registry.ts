@@ -12,6 +12,10 @@ import OpenAI from "openai";
 import { dataPath } from '../core/paths.js';
 
 const PROVIDERS_STORE_PATH = dataPath('providers.json');
+// ★ FIX-MODEL-TOMBSTONE(2026-12-17)：用户手动删掉的 provider id 记在这里。
+//   以前删除只从 providers.json 里抹掉条目，重启时 registerFromEnv() 又按 .env
+//   重新注册同一个 id → 用户"删掉的模型过一会儿又出现"。有墓碑后 env 不再复活它们。
+const REMOVED_STORE_PATH = dataPath('providers-removed.json');
 
 interface PersistedProvider {
   id: string; type: string; name: string; apiKey?: string;
@@ -63,11 +67,35 @@ export class ProviderRegistry {
             this.providers.set(e.id, { ...e, client });
           }
           console.log(`[ProviderRegistry] 从磁盘恢复 ${entries.length} 个 Provider`);
+          await this.applyTombstones();
           this.buildModelIndex();
           this.persist(); // 合并 env + 用户覆盖后统一存盘
           return entries.length;
         } catch (e) { console.warn('[ProviderRegistry] 恢复失败:', (e as Error).message); return 0; }
       })();
+    }
+
+    /**
+     * ★ FIX-MODEL-TOMBSTONE(2026-12-17)：读墓碑文件，把被用户删过、
+     * 但被 registerFromEnv() 按 .env 重新注册回来的 provider 再删掉。
+     */
+    private async applyTombstones(): Promise<void> {
+      try {
+        const { readFile } = await import('fs/promises');
+        const { existsSync } = await import('fs');
+        if (!existsSync(REMOVED_STORE_PATH)) return;
+        const raw = await readFile(REMOVED_STORE_PATH, 'utf8');
+        const ids: string[] = JSON.parse(raw);
+        for (const id of ids || []) {
+          this.removedIds.add(id);
+          if (this.providers.delete(id)) {
+            this.removeFromModelIndex(id);
+            console.log(`[ProviderRegistry] 已删除过的 Provider 不再复活: ${id}`);
+          }
+        }
+      } catch (e: any) {
+        console.warn('[ProviderRegistry] 删除记录读取失败（忽略）:', e?.message || e);
+      }
     }
 
     /** 建立/重建模型名 -> provider 反向索引 */
@@ -120,6 +148,29 @@ export class ProviderRegistry {
       }
     }
 
+  // ★ FIX-MODEL-TOMBSTONE(2026-12-17)：被用户删除过的 provider id（墓碑）
+  private removedIds = new Set<string>();
+  private removedChain: Promise<void> = Promise.resolve();
+
+  private persistRemoved(): void {
+    this.removedChain = this.removedChain
+      .then(async () => {
+        const { writeFile, mkdir } = await import('fs/promises');
+        const { dataDir } = await import('../core/paths.js');
+        await mkdir(dataDir(), { recursive: true });
+        await writeFile(REMOVED_STORE_PATH, JSON.stringify([...this.removedIds], null, 2), 'utf8');
+      })
+      .catch((e: any) => { console.warn('[ProviderRegistry] 删除记录保存失败:', e?.message || e); });
+  }
+
+  /** 用户手动重新添加同一个 id 时，撤销墓碑 */
+  private forgetRemoved(id: string): void {
+    if (this.removedIds.delete(id)) this.persistRemoved();
+  }
+
+  /** ★ FIX-MODEL-TOMBSTONE：读取墓碑清单（供启动同步与 UI 判断） */
+  getRemovedIds(): string[] { return [...this.removedIds]; }
+
   /** 保存所有 Provider 到磁盘（异步，不阻塞） */
   private persist(): void {
     void (async () => {
@@ -163,7 +214,10 @@ export class ProviderRegistry {
     this.providers.set(entry.id, newEntry);
     // 增量更新索引
     this.updateModelIndex(entry.id, newEntry);
-    if (!options?.skipPersist) this.persist();  // env 注册阶段不写盘，等 restore() 合并后再统一存
+    if (!options?.skipPersist) {
+      this.forgetRemoved(entry.id);  // ★ 用户手动添加 → 撤销墓碑
+      this.persist();  // env 注册阶段不写盘，等 restore() 合并后再统一存
+    }
     console.log(`[ProviderRegistry] 注册: ${entry.id} (${entry.name}), ${entry.models.length} 个模型`);
   }
 
@@ -172,6 +226,8 @@ export class ProviderRegistry {
     const ok = this.providers.delete(id);
     if (ok) {
       this.removeFromModelIndex(id);
+      this.removedIds.add(id);   // ★ 记墓碑：env 注册不能把它复活
+      this.persistRemoved();
       this.persist();  // 自动存盘
     }
     return ok;

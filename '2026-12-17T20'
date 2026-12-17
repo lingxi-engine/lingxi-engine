@@ -1,0 +1,18 @@
+C:\Users\Administrator\lingxi-engine\node_modules\better-sqlite3\lib\methods\wrappers.js:5
+	return this[cppdb].prepare(sql, this, false);
+	                   ^
+
+SqliteError: no such column: success
+    at Database.prepare (C:\Users\Administrator\lingxi-engine\node_modules\better-sqlite3\lib\methods\wrappers.js:5:21)
+    at [eval]:1:93
+    at runScriptInThisContext (node:internal/vm:219:10)
+    at node:internal/process/execution:451:12
+    at [eval]-wrapper:6:24
+    at runScriptInContext (node:internal/process/execution:449:60)
+    at evalFunction (node:internal/process/execution:283:30)
+    at evalTypeScript (node:internal/process/execution:295:3)
+    at node:internal/main/eval_string:71:3 {
+  code: 'SQLITE_ERROR'
+}
+
+Node.js v24.18.1

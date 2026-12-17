@@ -1,0 +1,48 @@
+# 后台"今天老是不工作" 诊断报告（2026-12-17）
+
+## 一、现象量化（data/main.db → ai_calls，今天 00:00–20:54）
+
+| 指标 | 数值 |
+|---|---|
+| AI 调用总数 | 7784 |
+| 失败 | 5262（**67.6%**） |
+| 成功 | 2522 |
+| prompt tokens | 82.94 M |
+| completion tokens | 1.58 M |
+
+## 二、根因（按错误条数排序，全部来自 ai_calls.error）
+
+1. **1946× `503 status code (no body)` @ `moonshotai/kimi-k3.1-pro`（NVIDIA `integrate.api.nvidia.com`），00:00–17:31**
+   白天主用模型几乎全程被 NVIDIA 网关 503，晚上另配 442×Connection error、136×ECONNRESET、42×429 → NVIDIA 通道整体不稳。
+2. **1853× `429 Rate limit exceeded: free-models-per-day` @ `nvidia/nemotron-3-ultra-550b-a55b:free`（OpenRouter），17:39–19:21**
+   OpenRouter 免费模型日额（账号 credits=0）被打满。
+3. **344× `402 You exceeded your current quota` @ `step-5-preview`（StepFun），18:45–19:21**
+   StepFun 配额/余额耗尽。
+4. **~440× `402 Insufficient Balance` @ `deepseek-flash`（全天，18 点 189 次最猛，19:44 后消失）**
+   DeepSeek 余额见底；20:55 复查余额仅 **3.95 CNY**（今天已烧 82.9M prompt token）。
+5. **7× `400 maximum context length is 1048576 tokens ... requested 1233785 tokens` @ `deepseek-flash`，20:27:50–20:28:04**
+   **这就是"搞好了吗怎么没看到结果"的直接原因**：会话上下文涨到 1.23 M token，请求被上游拒绝，那两轮回复根本没生成。
+   旧压缩逻辑只保留 head + 最后 8 条，若这 8 条本身巨大（一条工具结果几十万字符）或 messages<10 条，`dropped=0` 直接跳过压缩 → 漏网。
+
+## 三、已修的代码（20:42–20:47 改完，20:47:36 重启生效，PID 7484）
+
+| 修复 | 文件 | 内容 |
+|---|---|---|
+| FIX-FAILOVER-STREAM | `src/tools/executor.ts`、`src/core/router.ts` | executor 拿到 `alternates` 备胎 provider 列表，503/429 重试时**换 provider**而不是对着坏 provider 死磕（今天 2500+ 次 503 一次都没换过） |
+| FIX-CTX-HARDLIMIT | `src/tools/executor.ts` | 上下文硬上限保底处理：先按段丢最旧消息（成对丢 assistant+tool，保持配对合法），仍超就截断最大消息正文（留头尾 12k+6k 字符） |
+| FIX-MODEL-PERSIST / FIX-MODEL-TOMBSTONE | `index.ts`、`src/ai/provider-registry.ts` | providers.json ↔ AIHub 双向对齐、删除墓碑（`data/providers-removed.json`）、写盘串行化 + 原子写 |
+
+校验：`npx tsc --noEmit` 0 错误；`src/tests/model-health.test.ts` 15/15 通过。
+
+## 四、修复后现状（20:40–20:54）
+
+- 调用 **347 次，全部 ok**，最大 prompt 52 792 token（此前 1 234 785）
+- `/api/health`：ok，uptime 正常，db 正常
+- 说明：`.env` 于 18:28 改为 `ROUTE_ENABLED=false` + `DEFAULT_MODEL=deepseek-flash`，但**服务到 20:47 才重启**，所以改动之前一直在用 kimi/step-5/nemotron:free 这些已经挂掉的模型。
+
+## 五、还需要你（或我做）处理的
+
+1. **DeepSeek 充值**：余额 3.95 CNY，按今天的烧法撑不了多久；`ROUTE_ENABLED=false` 意味着全站只用 deepseek-flash，它一断就全挂。
+2. **OpenRouter**：要么充 10 credits 解锁 1000 免费请求/天，要么把 `:free` 模型从默认池移除。
+3. **StepFun**：配额用完 → 充值或换 key。
+4. 可选：给 `getFailoverCandidates` 加跨模型降级（如 deepseek-flash 全灭时退到 nvidia 上的同族模型），避免"单 provider 一断全挂"。

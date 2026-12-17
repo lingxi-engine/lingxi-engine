@@ -448,6 +448,14 @@ async function main() {
   // ── 重建记忆搜索索引 ──
   router.rebuildSearchIndex();
 
+  // ── P2-3: Provider 注册表 ──
+  // ★ FIX-MODEL-PERSIST(2026-12-17): 提前到模型同步之前创建并 restore。
+  //   providers.json 是用户模型列表的权威来源，必须先 restore 再 sync，
+  //   否则 syncNvidiaModels / syncOllamaModels 会拿着 .env 里的默认列表去算「现有模型」。
+  const providerRegistry = new ProviderRegistry();
+  providerRegistry.registerFromEnv();
+  await providerRegistry.restore();  // 恢复用户通过 UI 添加的 Provider（FIX: 必须 await，否则下方同步循环跑空）
+
   // ── 动态拉取模型列表 ──
   await aiHub.syncNvidiaModels();
   await aiHub.syncOllamaModels();
@@ -460,25 +468,44 @@ async function main() {
     defaultClientResult?.resolvedModel || defaultModel,
   );
 
-  // ── P2-3: Provider 注册表 ──
-  const providerRegistry = new ProviderRegistry();
-  providerRegistry.registerFromEnv();
-  await providerRegistry.restore();  // 恢复用户通过 UI 添加的 Provider（FIX: 必须 await，否则下方同步循环跑空）
-  // ── 启动同步：providers.json → AIHub（修复 .env 未配置但 UI 保存过的 provider 丢失问题）
-  const hubIds = new Set((aiHub.listProviders?.() || []).map((h: any) => h.id));
+  // ── 启动同步：providers.json ⇄ AIHub 双向对齐 ──
+  // ★ FIX-MODEL-PERSIST(2026-12-17): 旧实现只在 !hubIds.has(p.id) 时同步 →
+  //   内置 provider（nvidia-nim / local-ollama / deepseek / zhipu …）在 providers.json 里的
+  //   用户编辑永远进不了 AIHub；而 /api/providers 优先展示 AIHub 那份 →
+  //   症状就是「删掉的模型重启后又出现、新加的模型过阵子又消失」。
+  //   现在：providers.json 的 models/apiKey/baseUrl 无条件覆盖 AIHub（用户编辑优先）；
+  //   自动发现到的新模型（用户没删过、未被健康黑名单拉黑）再并集回 providers.json。
+  const LOCAL_TYPES = ['ollama', 'llama-cpp', 'vllm', 'lm-studio', 'tgi', 'custom'];
   for (const p of providerRegistry.list()) {
-    if (p.enabled !== false && !hubIds.has(p.id)) {
-      try {
-        aiHub.addProvider({
-          id: p.id, type: p.type as any,
-          apiKey: p.apiKey || '', baseUrl: p.baseUrl,
-          models: p.models, isLocal: p.isLocal,
-        });
-        console.log(`[ProviderSync] 恢复 → AIHub: ${p.id} (${(p.models || []).length} 模型)`);
-      } catch (e) { console.warn(`[ProviderSync] ${p.id} 同步失败:`, (e as Error).message); }
-    }
+    if (p.enabled === false) continue;
+    try {
+      const hubEntry = ((aiHub.listProviders?.() || []) as any[]).find((h: any) => h.id === p.id);
+      const hubModels: string[] = Array.isArray(hubEntry?.models) ? hubEntry.models : [];
+      const regModels: string[] = Array.isArray(p.models) ? [...p.models] : [];
+
+      // 1) 自动发现到的新模型（hub 有、providers.json 没有）→ 用户没删过、没被拉黑才补进来
+      const discovered = hubModels.filter(m =>
+        !!m && !regModels.includes(m) &&
+        !aiHub.isModelUserDeleted?.(p.id, m) &&
+        !aiHub.isModelBlacklisted?.(m));
+      if (discovered.length) {
+        for (const dm of discovered) providerRegistry.addModel(p.id, dm);
+        console.log('[ProviderSync] ' + p.id + ' 自动发现 ' + discovered.length + ' 个新模型: ' + discovered.join(', '));
+      }
+
+      // 2) providers.json → AIHub（无条件覆盖，以用户编辑为准）
+      const canAdd = !!(p.apiKey && p.apiKey.length > 0) || p.isLocal === true || LOCAL_TYPES.includes(String(p.type));
+      if (!canAdd) { console.warn('[ProviderSync] ' + p.id + ' 缺 API Key，跳过覆盖 AIHub（保留现有配置）'); continue; }
+      const finalModels = [...((providerRegistry.get(p.id)?.models) || regModels)];
+      aiHub.removeProvider?.(p.id);
+      aiHub.addProvider({
+        id: p.id, type: p.type as any,
+        apiKey: p.apiKey || '', baseUrl: p.baseUrl,
+        models: finalModels, isLocal: p.isLocal,
+      } as any);
+      console.log('[ProviderSync] ' + p.id + ' 已对齐 providers.json（' + finalModels.length + ' 模型）');
+    } catch (e) { console.warn('[ProviderSync] ' + p.id + ' 同步失败:', (e as Error).message); }
   }
-  console.log('[Providers] ', providerRegistry.list().length, '个 Provider,', providerRegistry.listModels().length, '个模型');
 
   // ── P2-1: MCP 管理器 ──
   const mcpManager = new MCPManager();
@@ -2319,6 +2346,11 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         aiHub.removeProvider(existing.id);  // ← 同步删除 AIHub 旧 provider
       }
       providerRegistry.register(body);
+      // FIX-DELETE-PERSIST(2026-12-18): 用户手动加回来的模型要解除「已删除」标记，
+      // 否则下次自动发现仍然当它被删过。
+      try {
+        for (const m of ((body as any).models || [])) aiHub.unmarkModelUserDeleted?.((body as any).id, String(m));
+      } catch {}
       // 同步到 AI Hub
       try {
         aiHub.addProvider({
@@ -2368,6 +2400,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         isLocal: existing.isLocal,
         enabled: existing.enabled,
       };
+      // FIX-DELETE-PERSIST(2026-12-18): 用户在设置里保存模型列表 → 明确在列表里的模型解除删除标记
+      try {
+        for (const m of (updated.models || [])) aiHub.unmarkModelUserDeleted?.(id, String(m));
+      } catch {}
       // 先删后加（replace 语义）
       providerRegistry.unregister(id);
       aiHub.removeProvider(id);
@@ -2403,6 +2439,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const modelName = String(req.params.model);
       const ok = providerRegistry.removeModel(providerId, modelName);
       if (!ok) return res.status(404).json({ error: '模型不存在' });
+      // FIX-DELETE-PERSIST(2026-12-18): 旧实现只从 providers.json 删掉，没留任何记录，
+      // 于是每次自动发现（index.ts 的 ProviderSync）/ 重启后又把模型灌回来 —— 用户视角就是
+      // 「我删掉的模型又出现了」。这里落一份删除清单，同步逻辑会跳过它。
+      try { aiHub.markModelUserDeleted?.(providerId, decodeURIComponent(modelName)); } catch (e: any) { console.warn('[Providers] 记录删除失败:', e?.message); }
       // 同步 AIHub
       try { aiHub.removeProvider(providerId); const p = providerRegistry.get(providerId); if (p) aiHub.addProvider({ id: p.id, type: p.type as any, apiKey: p.apiKey || '', baseUrl: p.baseUrl, models: p.models, isLocal: p.isLocal } as any); } catch {}
       console.log(`[Providers] 已移除模型: ${providerId}/${modelName}`);

@@ -6,6 +6,7 @@
 import { readFileSync, existsSync } from "fs";
 import "path";
 import OpenAI from "openai";
+import { logger } from '../core/logger.js';
 import { dataPath } from '../core/paths.js';
 import { computeDelayMs, DEFAULT_RETRY_BUDGET } from "../core/retry-coordinator.js";
 import { ModelHealthCache, probeModelHealth, isTimeoutLikeError, type ProbeResult } from "./model-health.js";
@@ -149,6 +150,16 @@ const NVIDIA_RECOMMENDED_MODELS = [
 // 防止 syncNvidiaModels() 反复把死模型灌回 providers。
 const MODEL_BLACKLIST_PATH = dataPath('nvidia-model-blacklist.json');
 
+// ★ FIX-MODEL-PERSIST(2026-12-17): 「用户主动删除的模型」清单。
+// 症状：在设置页删掉的模型，重启后又冒出来；新加的模型，过一阵又消失。
+// 原因：syncNvidiaModels()/syncOllamaModels() 每次启动都用远端列表**整体覆盖**
+//       provider 的 models 数组，用户编辑被抹平（providers.json 里的值只在
+//       AIHub 缺少该 provider 时才会被采用，内置 provider 永远轮不到）。
+// 解决：把用户删掉的模型名记在这里并落盘，自动同步时永远跳过它们；
+//       用户手动加回（或重新添加）时解除标记。
+const MODEL_USER_DELETED_PATH = dataPath('model-user-deleted.json');
+
+
 /** 模型级黑名单条目 */
 export interface ModelBlacklistEntry {
   model: string;
@@ -156,6 +167,7 @@ export interface ModelBlacklistEntry {
   reason: string; // 服务端返回的原始错误摘要
   at: string;     // ISO 时间戳
   count: number;  // 累计命中次数
+  until?: string; // FIX-402-TTL: 到期时间（ISO）。仅 402 余额/配额类条目会带，到期自动解封
 }
 
 // 默认提供商配置
@@ -415,6 +427,9 @@ export class AIHub {
   private readonly BLACKLIST_STATUSES = new Set([402, 403, 404, 410, 422]);
   private modelBlacklist = new Map<string, ModelBlacklistEntry>();
   private blacklistLoaded = false;
+  // 用户主动删除的模型：providerId -> 模型名集合（持久化于 MODEL_USER_DELETED_PATH）
+  private userDeleted = new Map<string, Set<string>>();
+  private userDeletedLoaded = false;
 
   constructor() {
       for (const cfg of DEFAULT_PROVIDERS) {
@@ -604,7 +619,11 @@ export class AIHub {
         const res = await fetch(tagUrl, { signal: AbortSignal.timeout(5000) });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as { models: { name: string }[] };
-        const models = (data.models || []).map((m) => m.name);
+        const discovered = (data.models || []).map((m) => m.name);
+        // ★ FIX-MODEL-PERSIST(2026-12-17): 原来是 `models = 远端全量列表` 直接覆盖 →
+        //   用户在设置页删掉的模型重启后又回来，手加的云端中继模型（如 glm-5.2:cloud）被抹掉。
+        //   改为合并：保留用户编辑，跳过用户删掉的模型。
+        const models = this.mergeDiscoveredModels('local-ollama', ollamaEntry.config.models || [], discovered);
         ollamaEntry.config.models = models;
         if (models.length > 0) {
           console.log(`[AI Hub] Ollama 检测到 ${models.length} 个本地模型: ${models.join(", ")}`);
@@ -616,7 +635,10 @@ export class AIHub {
         return models;
       } catch {
         console.log("[AI Hub] Ollama 未连接，本地模型不可用");
-        ollamaEntry.config.models = [];
+        // ★ FIX-MODEL-PERSIST(2026-12-17): 不再清空 models —— Ollama 临时没起来（服务没启/端口变了）
+        //   不该把用户在 UI 手加的模型（尤其 :cloud 中继壳）全部抹掉。
+        //   只把「非本条 provider 的云端中继模型」保留，同时把用户删掉的模型过滤掉。
+        ollamaEntry.config.models = (ollamaEntry.config.models || []).filter(m => !this.isModelUserDeleted('local-ollama', m));
         this.buildModelIndex();
         return [];
       }
@@ -667,15 +689,128 @@ export class AIHub {
       })();
     }
 
+  // ─────────── 用户删除模型清单（见 MODEL_USER_DELETED_PATH） ───────────
+
+  /** 读取用户删除清单（幂等、同步读盘，文件很小） */
+  private loadUserDeleted(): void {
+    if (this.userDeletedLoaded) return;
+    this.userDeletedLoaded = true;
+    try {
+      if (existsSync(MODEL_USER_DELETED_PATH)) {
+        const obj = JSON.parse(readFileSync(MODEL_USER_DELETED_PATH, 'utf8')) as Record<string, string[]>;
+        for (const [pid, list] of Object.entries(obj || {})) {
+          if (Array.isArray(list) && list.length) this.userDeleted.set(pid, new Set(list));
+        }
+        if (this.userDeleted.size) {
+          logger.info('AIHub', `已加载用户删除模型清单: ${[...this.userDeleted].map(([p, s]) => `${p}(${s.size})`).join(', ')}`);
+        }
+      }
+    } catch (err) {
+      const emsg = err instanceof Error ? err.message : String(err);
+      console.warn(`[AI Hub] 用户删除模型清单加载失败: ${emsg}`);
+    }
+  }
+
+  /** 写回用户删除清单（异步） */
+  private persistUserDeleted(): void {
+    void (async () => {
+      try {
+        const { writeFile, mkdir } = await import('fs/promises');
+        const { dirname } = await import('path');
+        await mkdir(dirname(MODEL_USER_DELETED_PATH), { recursive: true });
+        const obj: Record<string, string[]> = {};
+        for (const [pid, set] of this.userDeleted) obj[pid] = [...set].sort();
+        await writeFile(MODEL_USER_DELETED_PATH, JSON.stringify(obj, null, 2), 'utf8');
+      } catch (err) {
+        const emsg = err instanceof Error ? err.message : String(err);
+        console.warn(`[AI Hub] 用户删除模型清单保存失败: ${emsg}`);
+      }
+    })();
+  }
+
+  private userDeletedSet(providerId: string): Set<string> {
+    this.loadUserDeleted();
+    let set = this.userDeleted.get(providerId);
+    if (!set) { set = new Set(); this.userDeleted.set(providerId, set); }
+    return set;
+  }
+
+  /** 用户在 UI 删掉了某个模型 → 记住它，自动同步永远不再灌回来 */
+  markModelUserDeleted(providerId: string, model: string): void {
+    if (!providerId || !model) return;
+    this.userDeletedSet(providerId).add(model);
+    this.persistUserDeleted();
+    logger.info('AIHub', `已记录用户删除模型: ${providerId}/${model}（重启/自动同步后不会再回来）`);
+  }
+
+  /** 用户把模型加回来了（手动添加或重新添加）→ 解除删除标记 */
+  unmarkModelUserDeleted(providerId: string, model: string): void {
+    if (!providerId || !model) return;
+    const set = this.userDeletedSet(providerId);
+    let changed = set.delete(model);
+    const norm = this.normalizeModelName(model);
+    for (const m of [...set]) {
+      if (this.normalizeModelName(m) === norm) { set.delete(m); changed = true; }
+    }
+    if (changed) {
+      this.persistUserDeleted();
+      logger.info('AIHub', `已解除删除标记: ${providerId}/${model}（允许自动同步恢复）`);
+    }
+  }
+
+  /** 该模型是否被用户主动删除过（归一化匹配） */
+  isModelUserDeleted(providerId: string, model: string): boolean {
+    if (!providerId || !model) return false;
+    const set = this.userDeletedSet(providerId);
+    if (set.size === 0) return false;
+    if (set.has(model)) return true;
+    const norm = this.normalizeModelName(model);
+    for (const m of set) if (this.normalizeModelName(m) === norm) return true;
+    return false;
+  }
+
+  /** 查看用户删除清单快照（不传 providerId 返回全部） */
+  getUserDeletedModels(providerId?: string): Record<string, string[]> | string[] {
+    this.loadUserDeleted();
+    if (providerId) return [...(this.userDeleted.get(providerId) || new Set<string>())];
+    const out: Record<string, string[]> = {};
+    for (const [pid, set] of this.userDeleted) out[pid] = [...set].sort();
+    return out;
+  }
+
+  /**
+   * 把「自动发现的模型」合并进现有列表（而不是整体覆盖）。
+   * 规则：
+   *   1) 现有列表里被用户删掉的 → 踢掉；
+   *   2) 用户手加的（现有里、发现列表里没有的）→ 保留；
+   *   3) 发现的、用户没删过的 → 追加。
+   */
+  private mergeDiscoveredModels(providerId: string, existing: string[], discovered: string[]): string[] {
+    const keep = (existing || []).filter(m => !!m && !this.isModelUserDeleted(providerId, m));
+    const add = (discovered || []).filter(m => !!m && !this.isModelUserDeleted(providerId, m) && !keep.includes(m));
+    return Array.from(new Set([...keep, ...add]));
+  }
+
   /** 判断模型是否在黑名单（支持归一化匹配，裸名 ↔ 带 :free 后缀可互相命中） */
     isModelBlacklisted(model: string): boolean {
-      // 同步检查内存中的黑名单（异步加载已在后台触发）
       if (!model) return false;
-      if (this.modelBlacklist.has(model)) return true;
+      // FIX-402-TTL(2026-12-17)：带 until 的条目（402 余额/配额）到期自动解封并落盘
+      const live = (key: string): boolean => {
+        const e = this.modelBlacklist.get(key);
+        if (!e) return false;
+        if (e.until && Date.now() >= Date.parse(e.until)) {
+          this.modelBlacklist.delete(key);
+          this.persistModelBlacklist();
+          console.log(`[AI Hub] 黑名单到期自动解封: ${key}（曾是 HTTP ${e.status}）`);
+          return false;
+        }
+        return true;
+      };
+      if (this.modelBlacklist.has(model)) return live(model);
       const norm = this.normalizeModelName(model);
-      if (norm && norm !== model && this.modelBlacklist.has(norm)) return true;
-      for (const key of this.modelBlacklist.keys()) {
-        if (this.normalizeModelName(key) === norm) return true;
+      if (norm && norm !== model && this.modelBlacklist.has(norm)) return live(norm);
+      for (const key of [...this.modelBlacklist.keys()]) {
+        if (this.normalizeModelName(key) === norm) return live(key);
       }
       return false;
     }
@@ -692,12 +827,17 @@ export class AIHub {
       // 触发异步加载（如果还没加载）
       void this.loadModelBlacklist();
       const prev = this.modelBlacklist.get(model);
+      // FIX-402-TTL(2026-12-17)：402 是「余额/配额耗尽」，充值即可恢复的临时状态。
+      // 以前 402 与 404/410 一样永久拉黑 → 用户充完钱模型仍然是死的（只能手解封/重启）。
+      // 现在 402 只拉黑 30 分钟，到期自动解封重试；期间由故障转移接管。
+      const quotaTtl = status === 402 ? new Date(Date.now() + 30 * 60_000).toISOString() : undefined;
       const entry: ModelBlacklistEntry = {
         model,
         status,
         reason: String(reason || "").slice(0, 200),
         at: new Date().toISOString(),
         count: (prev?.count || 0) + 1,
+        ...(quotaTtl ? { until: quotaTtl } : {}),
       };
       this.modelBlacklist.set(model, entry);
       this.persistModelBlacklist();
@@ -741,8 +881,11 @@ export class AIHub {
       // 黑名单模型（目录里有但实测无授权/已下线）单独打印，便于排查
       const blocked = NVIDIA_RECOMMENDED_MODELS.filter(m => allModels.includes(m) && this.isModelBlacklisted(m));
       if (blocked.length) console.log(`[AI Hub] 已跳过黑名单模型 ${blocked.length} 个: ${blocked.join(", ")}`);
+      // ★ FIX-MODEL-PERSIST(2026-12-17): 原来是 `nvidiaEntry.config.models = available` 整体覆盖，
+      //   导致「设置页删掉的模型重启又出现、新加的模型过阵子消失」。
+      //   现在只做合并（mergeDiscoveredModels）：保留用户手加的、跳过用户删掉的、补齐新发现的。
       if (available.length > 0) {
-        nvidiaEntry.config.models = available;
+        nvidiaEntry.config.models = this.mergeDiscoveredModels('nvidia-nim', nvidiaEntry.config.models || [], available);
         console.log(`[AI Hub] NVIDIA NIM 推荐模型可用: ${available.join(", ")}`);
       } else {
         // 如果推荐模型不在列表里，用完整列表里的 instruct 模型
@@ -753,7 +896,7 @@ export class AIHub {
           .filter(m => !this.isModelBlacklisted(m))
           .slice(0, 8);
         if (instructModels.length > 0) {
-          nvidiaEntry.config.models = instructModels;
+          nvidiaEntry.config.models = this.mergeDiscoveredModels('nvidia-nim', nvidiaEntry.config.models || [], instructModels);
           console.log(`[AI Hub] NVIDIA NIM 自动选择: ${instructModels.join(", ")}`);
         }
       }
@@ -980,6 +1123,47 @@ export class AIHub {
   }
 
   /**
+   * ★ FIX-FAILOVER-CROSSMODEL(2026-12-17)：跨模型降级候选（tier-2）。
+   *
+   * 背景：今天（12-17）深火/StepFun/OpenRouter/NVIDIA 四个通道轮流挂，而 getFailoverCandidates
+   * 只做「同模型不同 provider」匹配 —— deepseek-flash 只有 deepseek 一个 provider，
+   * 它一 402 就全站哑火，没有任何备胎。这里提供「换模型」的第二梯队。
+   *
+   * 注意：不从 getFailoverCandidates 内部返回，避免破坏 verify-failover 场景6
+   * （未知模型必须返回空候选）的契约；由调用方在同模型备胎用尽后显式追加。
+   *
+   * 过滤：同一 client 排除、熔断中排除、健康缓存标不健康排除、永久黑名单排除、
+   *       非对话模型（embed/rerank/tts/image/审核）排除。
+   */
+  getCrossModelFallbacks(excludedModel: string, failedClient?: OpenAI, limit = 3): { client: OpenAI; resolvedModel: string }[] {
+    const out: { client: OpenAI; resolvedModel: string }[] = [];
+    const excluded = this.normalizeModelName(excludedModel);
+    const NON_CHAT = /embed|rerank|whisper|tts|audio|image|dall-?e|moderation|guard|bge|clip/i;
+    for (const [pid, entry] of this.providers) {
+      if (failedClient && entry.client === failedClient) continue;
+      const cfg: any = entry.config || {};
+      if (cfg.enabled === false) continue;
+      for (const m of (cfg.models || [])) {
+        if (!m) continue;
+        const nm = this.normalizeModelName(m);
+        if (m === excludedModel || nm === excluded) continue;
+        if (NON_CHAT.test(m)) continue;
+        if (this.isModelBlacklisted(m)) continue;
+        if (this.modelHealth.isUnhealthy(m)) continue;
+        const cbState = this.circuitBreaker.get(m);
+        if (cbState && cbState.failures >= this.CB_THRESHOLD && (Date.now() - cbState.lastFail) < this.CB_COOLDOWN) continue;
+        out.push({ client: entry.client, resolvedModel: m });
+        break; // 每个 provider 只取第一个可用模型，避免全是同一家的
+      }
+      if (out.length >= limit) break;
+    }
+    if (out.length) {
+      console.warn(`[AI Hub] 跨模型降级候选 ${out.length} 个（排除 ${excludedModel}）: ${out.map(o => o.resolvedModel).join(', ')}`);
+    }
+    return out;
+  }
+
+  /**
    * 获取特定角色的 AI 客户端（多模型协作）
    * role: 'tool'（工具调用/摘要/压缩）| 'reply'（最终回复）| 'default'
    */
@@ -1121,6 +1305,14 @@ export class AIHub {
     const cbKey = resolvedModel;
     // v2.0.46: 健康缓存快速失败 —— 近期探针/超时标记不健康的模型立即报错，
     // 避免对「目录在列但推理无响应」的幽灵模型干等客户端超时（调用方可走备胎接管）
+    // 2026-12-17 FIX: 显式指定模型也要过持久黑名单 —— 402/403/404/410 这类失效模型被拉黑后，
+    // 之前只有「推荐/选择」路径过滤，显式调用仍会反复打（当天 deepseek-flash、step-5-preview
+    // 两个 402 余额不足的模型合计失败 872 次）。命中即快速失败，并给出可操作提示。
+    if (this.isModelBlacklisted(cbKey)) {
+      const bl = this.modelBlacklist.get(cbKey) || this.modelBlacklist.get(this.normalizeModelName(cbKey));
+      const why = bl ? `HTTP ${bl.status} ${String(bl.reason || '').slice(0, 120)}` : '已拉黑';
+      throw new Error(`模型已停用: ${cbKey}（${why}）。请换用其他模型，或在后台「模型黑名单」里解除后重试`);
+    }
     const healthMark = this.modelHealth.getMark(cbKey);
     if (healthMark) {
       const remainS = Math.ceil((healthMark.until - Date.now()) / 1000);
@@ -1172,6 +1364,20 @@ export class AIHub {
         };
       } catch (error: any) {
         lastError = error;
+        // 2026-12-17 FIX: 额度类失败（402 余额不足 / 429 日配额用尽）当天不会自愈；
+        // 上游 5xx（当天 nvidia moonshotai/kimi-k3.1-pro 全天 503，累计 2314 次）也不该
+        // 在 60s 熔断冷却一到就被再踩一次。统一写健康缓存，后续请求入口直接快速失败走备胎。
+        {
+          const st = Number(error?.status) || 0;
+          const emsg = String(error?.message || error);
+          if (st === 402) {
+            this.modelHealth.markUnhealthy(cbKey, `余额/额度不足: ${emsg.slice(0, 80)}`, 30 * 60_000);
+          } else if (st === 429 && /free-models-per-day|insufficient[_\s](balance|quota)|exceeded your current quota|quota exceeded/i.test(emsg)) {
+            this.modelHealth.markUnhealthy(cbKey, `配额用尽: ${emsg.slice(0, 80)}`, 6 * 3600_000);
+          } else if (st >= 500) {
+            this.modelHealth.markUnhealthy(cbKey, `上游 ${st}: ${emsg.slice(0, 60)}`, 3 * 60_000);
+          }
+        }
         // P1-2 修复：429 限流是临时错误，不计入熔断器
         if (error.status !== 429) {
           const cb = this.circuitBreaker.get(cbKey) || { failures: 0, lastFail: 0 };
@@ -1186,7 +1392,9 @@ export class AIHub {
         }
         // 不可重试的"配置类"错误直接抛（400/401/403/404/410/422）
         // 旧逻辑只拦 401/403/404，导致 400(非法ID)、410(已下线) 被白重试 3 次 + 指数退避
-        if (this.FATAL_STATUSES.has(error.status)) {
+        // 2026-12-17 FIX-402-FAILOVER: 402 仍记录黑名单，但不再在这里直接抛 ——
+        // 交给下方 402 分支先试备胎（今天 deepseek-flash 402 共 191 次，全部变成硬失败）。
+        if (this.FATAL_STATUSES.has(error.status) && error.status !== 402) {
           console.error(`[AI Hub] 不可重试的错误 (${request.model}, HTTP ${error.status}):`, error.message);
           // 持久化模型级黑名单：400/403/404/410/422 代表模型本身不可用，避免下次再被 sync 灌回
           this.recordModelFailure(resolvedModel, error.status, error.message);
@@ -1222,6 +1430,15 @@ export class AIHub {
         // 402 余额不足：对同一 provider 重试毫无意义，跳过指数退避立即故障转移。
         // 2026-11-11 起 402 同时进 FATAL_STATUSES 与 BLACKLIST_STATUSES（见上方常量），
         // 上面 FATAL_STATUSES 分支会先抛出并记录黑名单，这里只作为兜底（当 provider 有备胎时仍可救回）。
+        // 2026-12-17 FIX-QUOTA-FAILOVER: 429 里有一类不是限流而是「当日免费额度用尽」
+        // （openrouter free-models-per-day，今天 1852 次）。重试毫无意义，直接换备胎。
+        if (error.status === 429 && /free-models-per-day|insufficient[_\s](balance|quota)|exceeded your current quota|quota exceeded/i.test(String(error.message || ''))) {
+          console.error(`[AI Hub] 429 配额用尽 (${request.model})，立即故障转移`);
+          this.modelHealth.markUnhealthy(cbKey, `配额用尽: ${String(error.message || '').slice(0, 80)}`, 6 * 3600_000);
+          const rescuedByQuota = await tryFailover('配额用尽');
+          if (rescuedByQuota) return rescuedByQuota;
+          throw new Error(`AI 生成失败(配额用尽且无可用备胎): ${error.message}`);
+        }
         if (error.status === 402) {
           console.error(`[AI Hub] 402 余额不足 (${request.model})，立即故障转移`);
           const rescued = await tryFailover('402 快速转移');

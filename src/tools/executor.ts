@@ -12,6 +12,7 @@
  *   - 连续可重试失败超过上限才置 ai_errors，且不立即放弃（由 autonomy 续跑兜底）
  *   - 致命错误（400/401/403/404/410/422）立刻停，避免无意义空转
  */
+import type { OpenAI } from "openai";
 import "../core/autonomy.js";
 import { estimateMessagesTokens } from "../core/compaction.js";
 import { runWithRetry, retryBudgetFromEnv, describeRetryEvents } from "../core/retry-coordinator.js";
@@ -130,6 +131,13 @@ export interface RunToolsOptions {
   /** 是否高亮压缩工具结果 */
   highlightCompacted?: boolean;
   availableTools?: ToolDefinition[];
+  /**
+   * FIX-FAILOVER-STREAM (2026-12-17)：备胎 provider 解析器。
+   * 传入「还有哪些 provider 也能跑这个模型」，失败时切换过去重试。
+   * 旧实现里 executor 全程只拿一个 client，503/429 时只能对着同一个坏 provider
+   * 死磕全部重试次数（12-17 一天内 2500+ 次 503 一次都没换过 provider）。
+   */
+  alternates?: (failedClient: OpenAI) => Array<{ client: OpenAI; resolvedModel?: string }>;
 }
 
 /** ─────────────────────────────────────────────
@@ -416,7 +424,7 @@ export function prepareMessagesForRequest(messages: ChatMessage[], model: string
 }
 
 export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
-  const { client, model, registry, agentId, chatId, temperature = 0.7, maxTokens = 4096, signal, forceComplete = false, requireCompletion = false, onChunk, onThink, onSegmentEnd, onToolCall, onToolResult } = options;
+  const { client, model, registry, agentId, chatId, temperature = 0.7, maxTokens = 4096, signal, forceComplete = false, requireCompletion = false, onChunk, onThink, onSegmentEnd, onToolCall, onToolResult, alternates } = options;
 
   const messages = (options.messages || []).slice();
   const maxIterations = options.maxIterations ?? 50;
@@ -437,6 +445,45 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
 
   let idleRounds = 0;
   let consecutiveToolFailures = 0;
+  // ── 备胎 provider 接管（FIX-FAILOVER-STREAM 2026-12-17）──
+  // 状态放在循环外：一旦切到能用的 provider，后续轮次继续用它，不再打回原 provider。
+  let activeClient: OpenAI = client;
+  let activeModel: string = model;
+  let alternateIdx = -1;
+  let alternatesLoaded = false;
+  let lastCallFailed = false;
+  const alternateList: Array<{ client: OpenAI; resolvedModel: string }> = [];
+  const rotateToAlternate = (): boolean => {
+    if (typeof alternates !== 'function') return false;
+    if (!alternatesLoaded) {
+      alternatesLoaded = true;
+      try {
+        // FIX-FAILOVER-CROSSMODEL(2026-12-17)：去重键从「client」改为「client + model」
+        // 以前同一 provider 换模型也会被当重复丢掉 → 跨模型降级在同 provider 内失效。
+        const seen: Array<{ client: OpenAI; model: string }> = [{ client, model }];
+        for (const c of (alternates(activeClient) || [])) {
+          if (!c || !c.client) continue;
+          const rm = c.resolvedModel || model;
+          if (seen.some(p => p.client === c.client && p.model === rm)) continue;
+          seen.push({ client: c.client, model: rm });
+          alternateList.push({ client: c.client, resolvedModel: rm });
+        }
+        if (alternateList.length) {
+          console.warn(`[Executor] 备胎候选 ${alternateList.length} 个可用（模型 ${model}）`);
+        }
+      } catch (e) {
+        console.warn('[Executor] 备胎候选解析失败（忽略）:', e instanceof Error ? e.message : e);
+      }
+    }
+    if (alternateIdx + 1 >= alternateList.length) return false;
+    alternateIdx++;
+    const next = alternateList[alternateIdx];
+    activeClient = next.client;
+    activeModel = next.resolvedModel;
+    console.warn(`[Executor] 备胎接管 → ${activeModel}（第 ${alternateIdx + 1}/${alternateList.length} 个）`);
+    return true;
+  };
+
   let lastToolSignature = '';
   let sameSignatureCount = 0;
   let searchCallCount = 0;
@@ -468,7 +515,7 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
     // 阈值略低于常见上限，给 max_tokens 留出空间。
     try {
       const budget = parseInt(process.env.TOOL_LOOP_MAX_TOKENS || '60000', 10);
-      const est = estimateMessagesTokens(messages as any);
+      const est = estimateMessagesTokens(messages);
       if (est > budget) {
         const head = messages.slice(0, 2);          // system + 首条用户消息
         // 边界对齐（2026-12-02 修复）：
@@ -503,6 +550,38 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
           messages.splice(0, messages.length, ...repairedAfterCompact);
           console.warn(`[Executor] 上下文超预算(${est}>${budget})，压缩 ${dropped} 条中间消息，剩余 ${messages.length} 条`);
         }
+      }
+
+      // 2026-12-17 FIX-CTX-HARDLIMIT: 上面的压缩只保留 head + 最近 8 条。两种情况会漏：
+      //   a) 最近 8 条本身就巨大（单条 tool 结果是几十万字符的文件内容）；
+      //   b) messages 不足 10 条时 dropped=0，直接跳过压缩。
+      // 漏掉后仍然发出上百 token 级的请求，上游回 400（今天 step-5-preview 400 共 351 次，
+      // 典型报错「maximum context length is 1048576 tokens. However, you requested 1233785 tokens」）。
+      // 这里补最后一道硬收敛：先按“段”丢最旧的消息（连同配对的 tool 结果，保持配对合法），
+      // 仍超就把最大的那条消息正文截断（保留头尾，中间标注）。
+      const hardLimit = budget + 8000;
+      let guardRounds = 0;
+      while (estimateMessagesTokens(messages) > hardLimit && messages.length > 4 && guardRounds++ < 200) {
+        const idx = 2; // 保留 system 与首条 user 指令
+        let end = idx + 1;
+        const seg = messages[idx] as ChatMessage;
+        if (seg?.role === 'assistant' && seg.tool_calls?.length) {
+          while (end < messages.length && messages[end]?.role === 'tool') end++;
+        }
+        messages.splice(idx, end - idx);
+      }
+      if (estimateMessagesTokens(messages) > hardLimit) {
+        for (let k = messages.length - 1; k >= 0; k--) {
+          const cur = messages[k];
+          if (typeof cur?.content === 'string' && cur.content.length > 24000) {
+            const raw = cur.content as string;
+            cur.content = `${raw.slice(0, 12000)}\n…[内容过长已截断，原文共 ${raw.length} 字符]…\n${raw.slice(-6000)}`;
+          }
+        }
+      }
+      const finalEst = estimateMessagesTokens(messages);
+      if (finalEst > hardLimit) {
+        console.warn(`[Executor] 上下文仍超硬上限(${finalEst} > ${hardLimit})，已尽力裁剪，剩余 ${messages.length} 条`);
       }
     } catch (ctxErr: any) {
       console.warn('[Executor] 上下文预算检查失败（不阻塞）:', ctxErr?.message || ctxErr);
@@ -566,25 +645,31 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
     // 规则比预期更严），接口报 reasoning_content 400 时就地自愈一次：给所有缺字段的 assistant
     // 补空串后重试，避免一次格式问题直接判死整轮任务。
     let rcHealTried = false;
-    const callOnce = async (): Promise<OpenAIChatResponse> => {
+    const callOnce = async (attempt = 0): Promise<OpenAIChatResponse> => {
+      // FIX-FAILOVER-STREAM：上一次失败后，先换一个 provider 再重试
+      if (attempt >= 1 && lastCallFailed) rotateToAlternate();
+      const paramsForCall = activeModel === model ? requestParams : { ...requestParams, model: activeModel };
       try {
-        return await requestCompletion(client, requestParams, signal, onChunk, onThink) as OpenAIChatResponse;
-      } catch (e: any) {
+        const okResp = await requestCompletion(activeClient, paramsForCall, signal, onChunk, onThink) as OpenAIChatResponse;
+        lastCallFailed = false;
+        return okResp;
+      } catch (e) {
+        lastCallFailed = true;
         const emsg = e instanceof Error ? e.message : String(e);
         if (!rcHealTried && !signal?.aborted && /reasoning_content/i.test(emsg)) {
           rcHealTried = true;
           let healed = 0;
-          for (const mm of requestParams.messages as any[]) {
+          for (const mm of paramsForCall.messages as Array<{ role?: string; reasoning_content?: string | null }>) {
             if (mm?.role === 'assistant' && mm.reasoning_content == null) { mm.reasoning_content = ''; healed++; }
           }
           console.warn(`[Executor] 检测到 reasoning_content 400，自愈重试：为 ${healed} 条 assistant 消息补空 reasoning_content`);
-          return await requestCompletion(client, requestParams, signal, onChunk, onThink) as OpenAIChatResponse;
+          return await requestCompletion(activeClient, paramsForCall, signal, onChunk, onThink) as OpenAIChatResponse;
         }
         throw e;
       }
     };
     const retryOut = await runWithRetry(
-      async () => callOnce(),
+      async (attempt: number) => callOnce(attempt),
       {
         ...retryBudgetFromEnv('Executor'),
         maxAttempts: AI_RETRY_PER_ITER,

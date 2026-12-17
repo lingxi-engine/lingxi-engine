@@ -432,6 +432,8 @@ function showFilePreview(path, content, truncated) {
     '<div class="ws-file-head"><span class="ws-file-title">📄 ' + esc(name) + '</span>' +
     '<span class="ws-file-path">' + esc(path) + '</span>' +
     '<button class="ws-file-copy" onclick="navigator.clipboard.writeText(this.getAttribute(\'data-p\'));toast(\'已复制路径\')" data-p="' + esc(path).replace(/"/g, '&quot;') + '">复制路径</button>' +
+    // ★ FIX-DOC-PREVIEW(2026-12-17): 报告（.docx/.xlsx/.pptx/.pdf）走 raw 直出，新标签页原生打开/另存
+    '<button class="ws-file-open" onclick="window.open(\'/api/workspace/file?raw=1&path=\' + encodeURIComponent(this.getAttribute(\'data-p\')), \'_blank\')" data-p="' + esc(path).replace(/"/g, '&quot;') + '">新窗口打开</button>' +
     '<button class="ws-file-close" onclick="this.parentNode.parentNode.style.display=\'none\'">✕</button></div>' +
     '<pre class="ws-file-body">' + esc(content) + '</pre>' +
     (truncated ? '<div class="ws-file-foot">文件较大，仅显示前部分内容</div>' : '') +
@@ -2258,11 +2260,13 @@ async function searchUsers() {
       data = await platformApi('/api/lan/search?q=' + encodeURIComponent(q), 'GET');
       // v2.0.9: token 失效。01/ok:false）时清除。token 并回退本地免登录搜。
       if (!data || data.ok === false) { data = await api('/api/lan/search?q=' + encodeURIComponent(q), 'GET'); }
-      searchResults = (data.results || []).map(u => ({ id: String(u.numericId), displayName: u.displayName, numericId: u.numericId }));
+      // ★ FIX-PENDING-UI(2026-12-17): 保留 userId，pending/自己 判定需要内部 ID 兜底
+      searchResults = (data.results || []).map(u => ({ id: String(u.numericId), displayName: u.displayName, numericId: u.numericId, userId: u.userId }));
     } else {
       // v2.0.9: 未登录也统一走免鉴权 /api/lan/search，避免 /api/users 需要登录。
       data = await api('/api/lan/search?q=' + encodeURIComponent(q), 'GET');
-      searchResults = (data.results || []).map(u => ({ id: String(u.numericId), displayName: u.displayName, numericId: u.numericId }));
+      // ★ FIX-PENDING-UI(2026-12-17): 保留 userId，pending/自己 判定需要内部 ID 兜底
+      searchResults = (data.results || []).map(u => ({ id: String(u.numericId), displayName: u.displayName, numericId: u.numericId, userId: u.userId }));
     }
     renderSearch();
   } catch(e) { document.getElementById('searchResult').innerHTML = '<div style="padding:10px;color:#ef4444;font-size:12px">'+t('err.searchFail')+'</div>'; }
@@ -2277,7 +2281,7 @@ function renderSearch() {
     const uid = String(u.numericId || u.id);
     // 2026-12-12 FIX：uid 是数字号(10250)，friendId 是 u-xxxx，原来硬比永远 false → 加成功了仍显示「添加」
     const isFriend = myFriends.some(f => String(f.friendId) === uid || String(f.numericId) === uid || (u.userId && String(f.friendId) === String(u.userId)));
-    const isPending = outgoingRequests.some(r => String(r.toUserId) === uid && r.status === 'pending');
+    const isPending = outgoingRequests.some(r => r.status === 'pending' && (String(r.toUserId) === uid || (u.userId && String(r.toUserId) === String(u.userId)) || String(r.toNumericId) === uid));
     const isMe = u.isSelf === true || uid === String(lanMeId) || String(u.userId || '') === String(clientId || '');
     let action;
     if (isMe) action = '<span style="color:var(--text3);font-size:11px">'+t('friends.me')+'</span>';

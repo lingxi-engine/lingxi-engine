@@ -3,7 +3,7 @@
  */
 import { createPublicKey } from 'crypto';
 import { readFileSync, statSync } from 'fs';
-import { join, resolve, extname, isAbsolute } from 'path';
+import { join, resolve, extname, isAbsolute, basename } from 'path';
 import { Router } from 'express';
 import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, setPeerKeyHandler, sendPeerMessage, getMeshInfo, getInstanceId, setUsersProvider, type PeerMessage } from '../core/instance-mesh.js';
 import { verifyMeshSignature, meshMessageRateLimit, loadOrCreateFederationKeyPair, signMeshMessage, toBase64URL, fromBase64URL } from '../core/mesh-security.js';
@@ -16,6 +16,8 @@ import type { ServerContext } from '../server/context.js';
 import { getAiCallStats, listAiCalls, type AiCallStatus } from '../storage/ai-calls.js';
 import { getChatMode, setChatMode, CHAT_MODES, listUsers, addMessage } from '../storage/db.js';
 import { getWorkspaceRoot } from '../tools/builtin.js';
+// ★ FIX-DOC-PREVIEW(2026-12-17): Word/Excel/PPT/PDF 报告此前无法在网页里打开，走这里抽文本
+import { readOfficeDocument } from '../tools/office-reader.js';
 
 export function createMiscRoutes(ctx: ServerContext): Router {
   const router = Router();
@@ -95,6 +97,15 @@ export function createMiscRoutes(ctx: ServerContext): Router {
     '.html', '.htm', '.css', '.scss', '.yml', '.yaml', '.csv', '.log', '.xml', '.svg', '.ini', '.toml',
     '.sh', '.ps1', '.bat', '.sql', '.env.example', '.gitignore', '.dockerfile', '.lock']);
   const WS_PREVIEW_MAX_BYTES = 1024 * 1024;
+  // ★ FIX-DOC-PREVIEW(2026-12-17): 二进制文档类（报告常用格式）
+  const WS_DOC_EXTS = new Set(['.docx', '.xlsx', '.pptx', '.pdf']);
+  const WS_DOC_MAX_BYTES = 50 * 1024 * 1024;
+  const WS_DOC_MIME: Record<string, string> = {
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    '.pdf': 'application/pdf',
+  };
   const WS_PREVIEW_MAX_CHARS = 200 * 1000;
   router.get('/workspace/file', (req, res) => {
     try {
@@ -134,9 +145,47 @@ export function createMiscRoutes(ctx: ServerContext): Router {
       }
 
       const ext = extname(resolved).toLowerCase();
+
+      // ★ FIX-DOC-PREVIEW(2026-12-17): 报告是 .docx/.xlsx/.pptx/.pdf 时原来直接 415「不支持预览」。
+      //   现在：默认抽文本回 JSON（前端弹层直接能看）；
+      //        ?raw=1 时按原样 inline 返回正确 MIME，浏览器/新标签页可以直接打开或另存。
+      if (WS_DOC_EXTS.has(ext)) {
+        const stDoc = statSync(resolved);
+        if (stDoc.size > WS_DOC_MAX_BYTES) {
+          return res.status(413).json({ ok: false, error: `文档过大（${stDoc.size} 字节），预览上限 ${Math.round(WS_DOC_MAX_BYTES / 1024 / 1024)}MB` });
+        }
+        const rawFlag = String((req.query as any).raw || '') === '1' || String((req.query as any).raw || '') === 'true';
+        if (rawFlag) {
+          res.setHeader('Content-Type', WS_DOC_MIME[ext] || 'application/octet-stream');
+          res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(basename(resolved))}`);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          return res.sendFile(resolved);
+        }
+        const docResult = readOfficeDocument(resolved);
+        if (!docResult.ok) return res.status(415).json({ ok: false, error: docResult.error || '文档解析失败' });
+        const docFull = docResult.content || '';
+        const docTrunc = docFull.length > WS_PREVIEW_MAX_CHARS;
+        return res.json({
+          ok: true, path: rel, size: stDoc.size, ext, docType: docResult.type,
+          truncated: docTrunc, content: docTrunc ? docFull.slice(0, WS_PREVIEW_MAX_CHARS) : docFull,
+        });
+      }
+
       if (!WS_PREVIEW_EXTS.has(ext)) return res.status(415).json({ ok: false, error: `不支持预览的文件类型 ${ext || '(无扩展名)'}` });
       const st = statSync(resolved);
       if (st.size > WS_PREVIEW_MAX_BYTES) return res.status(413).json({ ok: false, error: `文件过大（${st.size} 字节），预览上限 1MB` });
+
+      // 2026-12-18 FIX-MD-RAW: 文本类报告（.md/.txt/.csv/...）之前 raw=1 完全被忽略，
+      // 新标签页里弹出来的是一坨 JSON（实测 curl 返回 application/json 14024 字节），
+      // 用户视角就是「报告打不开」。这里按原样 inline 返回纯文本。
+      // 故意统一给 text/plain：.html/.svg 若按 text/html 返回，同源下等于存了一个 XSS 落脚点。
+      const rawTextFlag = String((req.query as any).raw || '') === '1' || String((req.query as any).raw || '') === 'true';
+      if (rawTextFlag) {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(basename(resolved))}`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        return res.sendFile(resolved);
+      }
 
       const buf = readFileSync(resolved);
       if (buf.includes(0)) return res.status(415).json({ ok: false, error: '二进制文件不支持预览' });

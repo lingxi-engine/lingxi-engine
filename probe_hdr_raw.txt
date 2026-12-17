@@ -1,0 +1,18 @@
+HTTP/1.1 200 OK
+X-Content-Type-Options: nosniff
+X-Frame-Options: SAMEORIGIN
+X-XSS-Protection: 1; mode=block
+Referrer-Policy: strict-origin-when-cross-origin
+X-RateLimit-Limit: 240
+X-RateLimit-Remaining: 237
+Content-Type: text/plain; charset=utf-8
+Content-Disposition: inline; filename*=UTF-8''DIAGNOSIS-20261217-backend-errors.md
+Accept-Ranges: bytes
+Cache-Control: public, max-age=0
+Last-Modified: Thu, 17 Dec 2026 12:55:21 GMT
+ETag: W/"dbe-1a284124b7f"
+Content-Length: 3518
+Date: Thu, 17 Dec 2026 13:25:57 GMT
+Connection: keep-alive
+Keep-Alive: timeout=5
+

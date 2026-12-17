@@ -90,6 +90,8 @@ interface RelayChannel {
 }
 
 const TICKET_TTL_MS = 60_000;
+/** 中继连接需稳定存活这么久，才认为「连上了」并清零重连退避 */
+const RELAY_STABLE_MS = 10_000;
 const RELAY_PING_INTERVAL_MS = 30_000;
 const RELAY_REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RELAY_PENDING = 64;
@@ -1076,8 +1078,13 @@ export class AppConnectService {
         return; // 必须返回：否则会继续执行下面的 ws.onopen 赋值，ws 为 null 直接抛 TypeError
       }
 
+      // ★ FIX-RELAY-FLAP(2026-12-17): 原实现在 onopen 里把 attempt 直接清零，
+      // 结果当 Hub 建立后又立刻 close(1005) 时，每次重连的退避都被重置成 1~2s，
+      // 于是形成「连上→立刻断→1s 后再连」的死循环（12-17 11:37~13:43 触发 3648 次，
+      // 刷了 7 万行日志、拖满事件循环）。改为：只有稳定存活 >= RELAY_STABLE_MS 才算成功。
+      let openedAt = 0;
       ws.onopen = () => {
-        attempt = 0;
+        openedAt = Date.now();
         console.log('[AppConnect] relay established');
       };
       ws.onmessage = async (ev: any) => {
@@ -1110,6 +1117,8 @@ export class AppConnectService {
         this.localBridges.clear();
         if (closed || gen !== this.relayGen) return;
         const code = Number(ev?.code || 1006);
+        // ★ FIX-RELAY-FLAP(2026-12-17): 稳定存活过才清零退避计数，避免抖动期指数退避失效
+        if (openedAt && Date.now() - openedAt >= RELAY_STABLE_MS) attempt = 0;
         const fatal = (code === 4001 || code === 4003 || code === 1008);
         let delay: number;
         if (fatal) {
