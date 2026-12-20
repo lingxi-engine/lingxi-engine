@@ -58,6 +58,14 @@ const PEER_STALE_MS = 10000;
 /** 广播地址 */
 const BROADCAST_ADDR = '255.255.255.255';
 
+/**
+ * 2026-12-19: 多播组地址。
+ * 背景：同机多实例（如 3456 + 3457 同时跑）各自 bind UDP 3457 + SO_REUSEADDR，
+ * Windows 上只有一个 socket 能收到广播/单播包 → 邻居表永远为空、好友申请发不出去。
+ * 多播是唯一在多进程共享同一 UDP 端口时仍能全部收到的方案（mDNS/SSDP 都这么做）。
+ */
+const MCAST_GROUP = process.env.LAN_MCAST_GROUP || '239.255.45.57';
+
 export interface LanUser {
   id: string;          // user-xxxx
   numericId: number;   // 数字 ID（社交层稳定键）
@@ -206,6 +214,14 @@ function sendBeacon() {
       if (err && addr === BROADCAST_ADDR) console.error('[LAN] 广播失败:', err.message);
     });
   }
+  // 2026-12-19: 同时发多播（同机多实例场景唯一可靠的通道）
+  try {
+    socket.send(buf, 0, buf.length, port, MCAST_GROUP, (err) => {
+      if (err && process.env.LAN_DEBUG) console.warn('[LAN] 多播发送失败:', err.message);
+    });
+  } catch (e: any) {
+    if (process.env.LAN_DEBUG) console.warn('[LAN] 多播发送异常:', e?.message || e);
+  }
 }
 
 function handlePacket(msg: Buffer, rinfo: dgram.RemoteInfo) {
@@ -279,6 +295,25 @@ export function startLanDiscovery(cfg: LanDiscoveryConfig): void {
       socket!.setBroadcast(true);
     } catch (e: any) {
       console.error('[LAN] 设置广播失败:', e.message);
+    }
+    // 2026-12-19: 加入多播组，实现同机多实例共享发现端口
+    try {
+      socket!.setMulticastLoopback(true);
+    } catch { /* Windows 上默认即开，忽略 */ }
+    try {
+      const ips = getLanIps();
+      let joined = 0;
+      for (const ip of ips) {
+        try { socket!.addMembership(MCAST_GROUP, ip); joined++; } catch { /* 单网卡失败不影响其他 */ }
+      }
+      if (!joined) {
+        try { socket!.addMembership(MCAST_GROUP); joined++; } catch (e: any) {
+          console.warn('[LAN] 多播加组失败:', e?.message || e);
+        }
+      }
+      console.log('[LAN] 多播组已加入 ' + MCAST_GROUP + ' (网卡 ' + joined + '/' + ips.length + ')');
+    } catch (e: any) {
+      console.warn('[LAN] 多播初始化失败，仅用广播:', e?.message || e);
     }
     console.log(`[LAN] 发现服务已启动 端口=${port} 实例=${selfInstanceId} 本机IP=${getLanIp()}`);
     // 立即广播一次，随后周期性广播

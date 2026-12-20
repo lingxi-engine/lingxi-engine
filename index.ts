@@ -90,7 +90,7 @@ import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
 import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, type PeerMessage } from './src/core/instance-mesh.js';
-import { startLanDiscovery, getLanPeers, getLanSelfInfo, registerMeshPeer, type LanUser } from './src/net/lan-discovery.js';
+import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
 import { LanSocialHub, LAN_SOCIAL_CHANNEL } from './src/net/lan-social.js';
 import { fetchPlatform } from './src/net/platform-fetch.js';
@@ -101,6 +101,7 @@ import { SearchManager } from './src/tools/search-providers.js';
 import { UsageTracker } from './src/core/usage-tracker.js';
 import { MCPManager } from './src/mcp/adapter.js';
 import { ProviderRegistry } from './src/ai/provider-registry.js';
+import { syncProviderRegistryToHub } from './src/ai/provider-sync.js';
 import { BrowserManager } from './src/tools/browser.js';
 import { TaskOrchestrator } from './src/tools/task-orchestrator.js';
 import { PluginManager } from './src/plugins/plugin-manager.js';
@@ -147,6 +148,7 @@ import { createEvaluationRoutes } from './src/routes/evaluation.js';
 import { registerAgentGrantsRoutes, ensureAgentGrantsSchema, migrateLegacyAgentParticipants, startGrantReminders } from './src/routes/agent-grants.js';
 import { createAgiRoutes } from './src/routes/agi.js';
 import { registerAppConnectRoutes } from './src/routes/app-connect.js';
+import { resolveAvailablePort, setupDemoData, ensureUserSetup } from './src/routes/bootstrap-helpers.js';
 import { registerFriendsChatsRoutes } from './src/routes/friends-chats.js';
 import { createGoalOutcomeRoutes } from './src/routes/goals-outcomes.js';
 import { createMiscRoutes } from './src/routes/misc.js';
@@ -468,44 +470,8 @@ async function main() {
     defaultClientResult?.resolvedModel || defaultModel,
   );
 
-  // ── 启动同步：providers.json ⇄ AIHub 双向对齐 ──
-  // ★ FIX-MODEL-PERSIST(2026-12-17): 旧实现只在 !hubIds.has(p.id) 时同步 →
-  //   内置 provider（nvidia-nim / local-ollama / deepseek / zhipu …）在 providers.json 里的
-  //   用户编辑永远进不了 AIHub；而 /api/providers 优先展示 AIHub 那份 →
-  //   症状就是「删掉的模型重启后又出现、新加的模型过阵子又消失」。
-  //   现在：providers.json 的 models/apiKey/baseUrl 无条件覆盖 AIHub（用户编辑优先）；
-  //   自动发现到的新模型（用户没删过、未被健康黑名单拉黑）再并集回 providers.json。
-  const LOCAL_TYPES = ['ollama', 'llama-cpp', 'vllm', 'lm-studio', 'tgi', 'custom'];
-  for (const p of providerRegistry.list()) {
-    if (p.enabled === false) continue;
-    try {
-      const hubEntry = ((aiHub.listProviders?.() || []) as any[]).find((h: any) => h.id === p.id);
-      const hubModels: string[] = Array.isArray(hubEntry?.models) ? hubEntry.models : [];
-      const regModels: string[] = Array.isArray(p.models) ? [...p.models] : [];
-
-      // 1) 自动发现到的新模型（hub 有、providers.json 没有）→ 用户没删过、没被拉黑才补进来
-      const discovered = hubModels.filter(m =>
-        !!m && !regModels.includes(m) &&
-        !aiHub.isModelUserDeleted?.(p.id, m) &&
-        !aiHub.isModelBlacklisted?.(m));
-      if (discovered.length) {
-        for (const dm of discovered) providerRegistry.addModel(p.id, dm);
-        console.log('[ProviderSync] ' + p.id + ' 自动发现 ' + discovered.length + ' 个新模型: ' + discovered.join(', '));
-      }
-
-      // 2) providers.json → AIHub（无条件覆盖，以用户编辑为准）
-      const canAdd = !!(p.apiKey && p.apiKey.length > 0) || p.isLocal === true || LOCAL_TYPES.includes(String(p.type));
-      if (!canAdd) { console.warn('[ProviderSync] ' + p.id + ' 缺 API Key，跳过覆盖 AIHub（保留现有配置）'); continue; }
-      const finalModels = [...((providerRegistry.get(p.id)?.models) || regModels)];
-      aiHub.removeProvider?.(p.id);
-      aiHub.addProvider({
-        id: p.id, type: p.type as any,
-        apiKey: p.apiKey || '', baseUrl: p.baseUrl,
-        models: finalModels, isLocal: p.isLocal,
-      } as any);
-      console.log('[ProviderSync] ' + p.id + ' 已对齐 providers.json（' + finalModels.length + ' 模型）');
-    } catch (e) { console.warn('[ProviderSync] ' + p.id + ' 同步失败:', (e as Error).message); }
-  }
+  // ── 启动同步：providers.json ⇄ AIHub 双向对齐（实现见 src/ai/provider-sync.ts）──
+  syncProviderRegistryToHub(providerRegistry, aiHub);
 
   // ── P2-1: MCP 管理器 ──
   const mcpManager = new MCPManager();
@@ -4094,7 +4060,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       // v2.0.11: 优先使用 body 中的 fromUserId（前端传的是本地用户ID），
       // 仅在 body 没有时才从 JWT 中取。之前优先取 JWT sub 导致 auto-admin
       // 模式下 fromUserId 恒为 'admin'，好友申请记错发送者，接收方看不到申请。
-      const { fromUserId: bodyFromUserId, toNumericId, message } = req.body || {};
+      const { fromUserId: bodyFromUserId, toNumericId, message, instanceId: bodyInstanceId } = req.body || {};
       // 如果 JWT 是 auto-admin 回退模式（sid=admin-auto/admin-token），不用 admin 作为 fromUserId
       
       const selfId = lanUserId(req, bodyFromUserId) || '';
@@ -4121,13 +4087,15 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           ? { sameInstance: String(target.id) !== String(me?.id || ''), isSelf: String(target.id) === String(me?.id || ''), target }
           : { sameInstance: false, isSelf: false, target: undefined };
         if (resolved.isSelf) return res.status(400).json({ error: '不能添加自己为好友' });
-        if (resolved.sameInstance && resolved.target && me) {
+        const _targetRemoteInstance = !!bodyInstanceId && bodyInstanceId !== getLanInstanceId();
+        if (resolved.sameInstance && resolved.target && me && !_targetRemoteInstance) {
           const r = pairAndCreateRoom({
             sendFriendRequest: (f, t, m) => db.sendFriendRequest(f, t, m),
             respondFriendRequest: (rid, act) => db.respondFriendRequest(rid, act),
             getUser: (u) => db.getUser(u) as any,
             createChat: (id, type, ws, nm) => db.createChat(id, type, ws, nm),
             addParticipant: (id, chatId, userId, agentId, role) => db.addParticipant(id, chatId, userId, agentId, role),
+            getFriendshipByPair: (a, b) => db.getFriendshipByPair(a, b),
           }, me as any, resolved.target, message || '', { autoAccept: true });
           if (!r.ok) return res.status(400).json({ error: r.error });
           // 通知被加的一方（在线时立刻在「新朋友」里看到）
@@ -4145,13 +4113,30 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         console.warn('[friends] 同实例好友处理失败，回退 LAN:', e?.message || e);
       }
 
-      const r = await lanSocial.sendFriendRequest(fromUserId, Number(toNumericId), message || '');
+      let r: any;
+      try {
+        r = await lanSocial.sendFriendRequest(fromUserId, Number(toNumericId), message || '', bodyInstanceId || undefined);
+      } catch (e: any) {
+        console.warn('[friends] 跨实例好友申请失败:', e?.message || e);
+        return res.status(400).json({ ok: false, error: e?.message || '好友申请发送失败' });
+      }
+      // 2026-12-18 修复：跨实例申请成功时，除对端引擎落库外，本机也记一条 outgoing pending，
+      // 否则前端只看到「已发送」但本机 friend-requests 的 outgoing 为空 → 状态显示「等待验证」却查不到记录。
+      try {
+        const _t = (db.searchUsers(String(toNumericId), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(toNumericId));
+        if (_t && db.getUser(fromUserId)) {
+          const _lr = db.sendFriendRequest(fromUserId, _t.id, message || '') as any;
+          if (_lr && _lr.error && !/已发送|已经是好友/.test(String(_lr.error))) console.warn('[friends] 本机 outgoing 记录失败:', _lr.error);
+        }
+      } catch (e: any) { console.warn('[friends] 本机 outgoing 记录异常:', e?.message || e); }
+      // 2026-12-18 诊断：把跨实例申请的结果打出来，便于定位「显示等待验证但对方收不到」。
+      console.log('[friends] cross-instance friend-request result:', JSON.stringify({ toNumericId, instanceId: bodyInstanceId || null, ok: r && r.ok, error: r && r.error, requestId: r && r.requestId }));
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
 
   app.get('/api/lan/friend-requests', requireAuth, (req, res) => {
-    const userId = lanUserId(req, req.query.userId as string) || '';
+    const userId = (req.query.userId as string) || lanUserId(req) || '';
     res.json({ ok: true, ...lanSocial.friendRequests(userId) });
   });
 
@@ -4771,98 +4756,6 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   process.on('SIGTERM', () => { void gracefulExit('SIGTERM').catch((e: any) => { console.error('[Shutdown] 退出异常:', e?.message || e); process.exit(1); }); });
 }
 
-/**
- * 探测端口是否可用；autoPort 为 true 时被占用则自动 +1 顺延（最多 20 次）。
- * 用于单机多实例共存，避免 EADDRINUSE 直接崩溃。
- */
-async function resolveAvailablePort(startPort: number, autoPort: boolean): Promise<number> {
-  const { createServer } = await import('net');
-  const probe = (p: number) => new Promise<boolean>((resolve) => {
-    const srv = createServer();
-    srv.once('error', () => resolve(false));
-    srv.once('listening', () => srv.close(() => resolve(true)));
-    srv.listen(p, '0.0.0.0');
-  });
-
-  let p = startPort;
-  for (let i = 0; i < (autoPort ? 20 : 1); i++) {
-    if (await probe(p)) {
-      if (p !== startPort) console.log(`[Port] ${startPort} 被占用，自动改用 ${p}`);
-      return p;
-    }
-    if (!autoPort) break;
-    p++;
-  }
-  console.error(`[FATAL] 端口 ${startPort} 已被占用。`);
-  console.error(`  - 换端口: node index.ts --port ${startPort + 1}`);
-  console.error(`  - 或自动顺延: node index.ts --auto-port`);
-  console.error(`  - 多实例还需隔离数据: --data-dir data2`);
-  process.exit(1);
-}
-
-function setupDemoData(db: any, manager: any, toolRegistry?: any) {
-  // 重启后重新绑定技能（ToolRegistry 是内存的，重启后空了）
-  if (toolRegistry) {
-    const agents = db.listAgents();
-    for (const agent of agents) {
-      toolRegistry.bindSkills(agent.id || agent.agent_id, ['general-assistant']);
-    }
-    if (agents.length > 0) console.log(`[Tools] ${agents.length} 个 Agent 已重新绑定通用助手技能`);
-  }
-}
-
-// 访客连接时自动创建专属用户 + 聊天 + Agent
-function ensureUserSetup(clientId: string, db: any, manager: any, toolRegistry?: any) {
-  try {
-    const existing = db.getUser(clientId);
-    if (existing) {
-      // 用户已存在：更新状态为在线 + 补 numeric_id
-            try {
-              const raw = getDB();
-              if (!existing.numeric_id) {
-                const nextId = nextNumericId();
-                raw.run(`UPDATE users SET numeric_id = ?, display_name = CASE WHEN display_name = '访客' OR display_name IS NULL THEN ? ELSE display_name END WHERE id = ?`, [nextId, `用户${nextId}`, clientId]);
-              }
-              raw.run('UPDATE users SET status = ?, last_active_at = ? WHERE id = ?', ['online', Date.now(), clientId]);
-            } catch (e: any) {
-              // 2026-12-05 FIX：原来写 catch {} 完全静默。上面那条 UPDATE 曾因 SQL 双引号字面量
-              // （display_name = "访客"）在 better-sqlite3 下必抛 no such column，
-              // 导致 numeric_id 补分配与 status=online 一起被跳过，且每次连接白耗一个 nextNumericId() 序号。
-              // 现在 SQL 已改单引号；这里保留告警，避免再出现「静默失败 + 无人知晓」。
-              console.warn(`[UserSetup] 访客 ${clientId} 状态/numeric_id 更新失败: ${e.message}`);
-            }
-      const chats = db.listChats();
-      const userChats = chats.filter((c: any) => {
-        const ps = db.getChatParticipants(c.id);
-        return ps.some((p: any) => p.user_id === clientId);
-      });
-      if (userChats.length > 0) return;
-      // 用户存在但没有聊天，创建一个
-      const agent = manager.register(clientId, 'AI助手', '你是一个友好实用的AI助手，可帮用户查信息、回答问题、搜索资料。文件操作在安全沙箱内进行。shell_exec仅在沙箱开启且命令在白名单内时才可用。', 'semi');
-      const chatId = `chat-${clientId}`;
-      db.createChat(chatId, 'private');
-      db.addParticipant(`p-${clientId}-user`, chatId, clientId, undefined, 'owner');
-      db.addParticipant(`p-${clientId}-agent`, chatId, undefined, agent.id, 'agent');
-      if (toolRegistry) toolRegistry.bindSkills(agent.id, ['general-assistant']);
-      console.log('[Auto] 为已有用户创建聊天:', clientId);
-      return;
-    }
-    // 全新用户
-        const nextId = nextNumericId();
-        db.createUser(clientId, `用户${nextId}`);
-        const raw = getDB();
-        raw.run('UPDATE users SET numeric_id = ?, status = ?, display_name = ? WHERE id = ?', [nextId, 'online', `用户${nextId}`, clientId]);
-    const agent = manager.register(clientId, 'AI助手', '你是一个友好实用的AI助手，可帮用户查信息、回答问题、搜索资料。文件操作在安全沙箱内进行。shell_exec仅在沙箱开启且命令在白名单内时才可用。', 'semi');
-    const chatId = `chat-${clientId}`;
-    db.createChat(chatId, 'private');
-    db.addParticipant(`p-${clientId}-user`, chatId, clientId, undefined, 'owner');
-    db.addParticipant(`p-${clientId}-agent`, chatId, undefined, agent.id, 'agent');
-    if (toolRegistry) toolRegistry.bindSkills(agent.id, ['general-assistant']);
-    console.log('[Auto] 新用户就绪:', clientId, '数字ID:', nextId);
-  } catch (err: any) {
-    console.error('[Auto] 用户设置失败:', clientId, err.message || err);
-  }
-}
 
 main().catch((err: any) => {
   console.error('启动失败:', err);

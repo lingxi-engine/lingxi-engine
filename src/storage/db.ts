@@ -463,6 +463,7 @@ export const db = {
 
   // Other
   deleteFriendshipByPair: (userId1: string, userId2: string) => deleteFriendshipByPair(userId1, userId2),
+  getFriendshipByPair: (userId1: string, userId2: string) => getFriendshipByPair(userId1, userId2),
   syncAgentToPrivateChats: (userId: string) => syncAgentToPrivateChats(userId),
 
   // Messages
@@ -542,6 +543,7 @@ export class DB {
 
   // Other
   deleteFriendshipByPair(userId1: string, userId2: string) { return deleteFriendshipByPair(userId1, userId2); }
+  getFriendshipByPair(userId1: string, userId2: string) { return getFriendshipByPair(userId1, userId2); }
   syncAgentToPrivateChats(userId: string) { return syncAgentToPrivateChats(userId); }
 }
 

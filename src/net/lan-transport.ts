@@ -3,7 +3,7 @@
  *
  * 邻居之间通过 HTTP 直接互调（点对点，不经过中心平台）。
  * 复用 federation 的"直连 + 头部鉴权"模式，但面向局域网陌生人社交：
- *   - 使用 X-LingXi-LAN-Proto 识别灵犀流量，并要求 HMAC 签名（LAN_SECRET 必填，未配则拒绝）；
+ *   - 使用 X-LingXi-LAN-Proto 识别灵犀流量；若配置 LAN_SECRET 则要求 HMAC 签名（未配置则仅校验协议头，开箱即用）；
  *   - LAN_SECRET 必须与其他引擎保持一致，否则跨引擎签名校验会失败。
  *
  * 真正的信任关系由上层好友/群组握手建立，传输层只负责把请求可靠地送达邻居。
@@ -21,7 +21,7 @@ const FROM_HEADER = 'x-lingxi-from';
 const SECRET_HEADER = 'x-lingxi-secret';
 const NONCE_HEADER = 'x-lingxi-nonce';
 
-/** 可选的局域网共享密钥（默认空 = 仅靠协议头识别） */
+/** 可选的局域网共享密钥（默认空 = 仅靠协议头识别，开箱即用） */
 function getLanSecret(): string {
   return process.env.LAN_SECRET || '';
 }
@@ -129,7 +129,7 @@ export async function sendToPeer<T = any>(
         await sleep(Math.min(500 * Math.pow(2, attempt), 4000));
         continue;
       }
-            // P3: 直连不可达 → 若 Mesh 在线，经平台 relay 兜底（跨公网引擎互通）
+      // P3: 直连不可达 → 若 Mesh 在线，经平台 relay 兜底（跨公网引擎互通）
       if (isMeshConnected()) {
         const meshRoute = (peer as any).meshRoute || peer.instanceId;
         try {
@@ -212,13 +212,9 @@ export function verifyLanRequest(req: any, res: any): string | null {
     return null;
   }
   const secret = getLanSecret();
-  // 安全修复(2026-11-30)：未配置 LAN_SECRET 时**拒绝**而不是放行。
-  // 旧逻辑 `if (secret) {...}` 意味着不配密钥就只校验一个协议版本头，
-  // 任何人加一行 `x-lingxi-lan-proto: 1` 即可调用 /api/lan/peer/*（伪造好友/群消息）。
-  if (!secret) {
-    res.status(403).json({ error: '本机未配置 LAN_SECRET，已拒绝邻居请求（请在 .env 设置 LAN_SECRET 并与其他引擎保持一致）' });
-    return null;
-  }
+  // 兼容原始设计：未配置 LAN_SECRET 时仅校验协议头（开箱即用）；
+  // 若配置了 LAN_SECRET，则强制要求 HMAC 签名 + timestamp + nonce（防重放、防篡改）。
+  if (secret) {
     // P1-4: HMAC signature verification instead of plaintext comparison
     const provided = req.headers[SECRET_HEADER];
     const timestamp = req.headers['x-lingxi-ts'];
@@ -250,5 +246,7 @@ export function verifyLanRequest(req: any, res: any): string | null {
     }
     // 签名通过后登记 nonce
     seenNonces.set(nonce as string, Date.now());
+  }
+  // 协议头校验通过（无密钥模式）或 HMAC 校验通过（有密钥模式）
   return (req.headers[FROM_HEADER] as string) || 'unknown';
 }

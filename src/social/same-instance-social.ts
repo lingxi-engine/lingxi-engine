@@ -45,6 +45,8 @@ export interface PairDeps {
   createChat?: (id: string, type: 'private' | 'group', sharedWorkspace?: string, name?: string, ownerId?: string) => any;
   /** db.addParticipant(id, chatId, userId?, agentId?, role?) */
   addParticipant?: (id: string, chatId: string, userId?: string, agentId?: string, role?: string) => any;
+  /** db.getFriendshipByPair(userA, userB) —— 可选，用于重复申请时回填 requestId */
+  getFriendshipByPair?: (userId1: string, userId2: string) => any;
 }
 
 /** 私聊 chatId 口径：与前端 openChatFriend() 完全一致（数字 ID 排序后拼接） */
@@ -77,7 +79,20 @@ export function pairAndCreateRoom(
     // 已是好友 / 已有待处理申请：不再报错，按现状返回，前端提示更友好
     const dup = /已|重复|exist/i.test(String(r.error));
     if (!dup) return { ok: false, error: String(r.error), status: 'error' };
-    return { ok: true, status: r.status === 'accepted' ? 'accepted' : 'pending', requestId: r.id, chatId: safeChatId(deps, fromNid, toNid) };
+    // 2026-12-20 修：db.sendFriendRequest 在「已存在 pending 行」时只返回 { error }（不带 id/status），
+    // 旧代码直接返回 requestId=undefined → 前端「等待验证」点同意时拿不到 requestId。
+    // 这里补查一次已有关系行，把真实的 id/status 带回去。
+    let dupId = r.id;
+    let dupStatus = r.status;
+    try {
+      const anyDeps = deps as any;
+      if (!dupId && typeof anyDeps.getFriendshipByPair === 'function') {
+        const g = anyDeps.getFriendshipByPair(fromId, toId);
+        if (g) { dupId = g.id; dupStatus = g.status; }
+      }
+    } catch { /* ignore */ }
+    const finalStatus = dupStatus === 'accepted' ? 'accepted' : 'pending';
+    return { ok: true, status: finalStatus, requestId: dupId, chatId: finalStatus === 'accepted' ? safeChatId(deps, fromNid, toNid) : undefined };
   }
 
   let status = String((r && (r as any).status) || 'pending');

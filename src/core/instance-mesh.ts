@@ -254,7 +254,7 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
       reconnectAttempt = 0;
       console.log('[Mesh] 握手完成 ✅');
       // 握手成功后立即发一次心跳
-      const platformUrl = platformWsUrl.replace('/mesh', '').replace('ws://', 'http://').replace('wss://', 'https://');
+      const platformUrl = platformWsUrl.replace(/\/mesh$/, '').replace('ws://', 'http://').replace('wss://', 'https://');
       void sendHeartbeat(platformUrl, token, port, agents);
       // P2P：握手完成后尝试广播公钥 + 向在线 peers 建 DataChannel
       if (p2p?.isReady()) bootstrapP2P();
@@ -485,8 +485,8 @@ export function startInstanceMesh(
 
   // 平台 WebSocket mesh URL: http://... -> ws://... 的 /mesh 路径
   const platformWsUrl = `${platformUrl
-    .replace('https://', 'ws://')
-    .replace('http://', 'ws://')
+    .replace(/^https:\/\//i, 'wss://')
+    .replace(/^http:\/\//i, 'ws://')
     .replace(/\/$/, '')}/mesh`;
 
   connectMesh(platformWsUrl, token, port, agents);

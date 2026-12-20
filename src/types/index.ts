@@ -97,6 +97,7 @@ export interface Database {
 
   // Other
   deleteFriendshipByPair(userId1: string, userId2: string): void;
+  getFriendshipByPair(userId1: string, userId2: string): any;
   syncAgentToPrivateChats(userId: string): void;
 }
 

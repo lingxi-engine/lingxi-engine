@@ -533,7 +533,7 @@ export class MessageRouter {
           const seen = new Set<string>();
           const merged: Array<{ client: OpenAI; resolvedModel: string }> = [];
           for (const c of [...same, ...cross]) {
-            const key = c.resolvedModel + '|' + (c.client as any).baseURL;
+            const key = `${c.resolvedModel}|${(c.client as any).baseURL}`;
             if (seen.has(key)) continue;
             seen.add(key);
             merged.push(c);
@@ -643,7 +643,7 @@ export class MessageRouter {
                 const seen = new Set<string>();
                 const merged: Array<{ client: OpenAI; resolvedModel: string }> = [];
                 for (const c of [...same, ...cross]) {
-                  const key = c.resolvedModel + '|' + (c.client as any).baseURL;
+                  const key = `${c.resolvedModel}|${(c.client as any).baseURL}`;
                   if (seen.has(key)) continue;
                   seen.add(key);
                   merged.push(c);

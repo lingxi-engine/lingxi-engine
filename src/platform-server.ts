@@ -128,7 +128,16 @@ function makeSqlJsCompat(raw: Database.Database) {
     },
     exec(sql: string) {
       const rows = raw.prepare(sql).all() as any[];
-      if (!rows.length) return [];
+      if (!rows.length) {
+        // 2026-12-20 修：PRAGMA table_info 等语句在空结果时也必须返回列名，
+        // 否则 migrateUsersTable/migrateHireOrders 的 cols 恒为 []，
+        // 每次启动都会重复 ALTER TABLE ADD COLUMN 并静默失败。
+        try {
+          const cols = raw.prepare(sql).columns().map((c: any) => c.name);
+          if (cols.length) return [{ columns: cols, values: [] }];
+        } catch { /* 非查询语句，忽略 */ }
+        return [];
+      }
       const columns = Object.keys(rows[0]);
       return [{ columns, values: rows.map(r => columns.map(c => r[c])) }];
     },
@@ -217,7 +226,9 @@ CREATE TABLE IF NOT EXISTS hire_orders (
   buyer_id TEXT NOT NULL,
   goal TEXT DEFAULT '',
   price INTEGER DEFAULT 0,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  request_id TEXT DEFAULT '',
+  idem_key TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS instances (
   id TEXT PRIMARY KEY,
@@ -250,6 +261,7 @@ async function initDB() {
   sqlDb = makeSqlJsCompat(raw);
   raw.exec(SCHEMA); // 多语句 DDL 必须用原生 exec，run/prepare 只接受单语句
   migrateUsersTable();
+  migrateHireOrders();
   saveDB();
   migrateFromJson();
 }
@@ -279,6 +291,18 @@ function migrateUsersTable() {
     addIf('status', 'TEXT DEFAULT "active"');
   } catch (e: any) {
     console.error('[DB] migrateUsersTable 失败:', e.message);
+  }
+}
+
+// [平台统一] hire_orders 补 request_id 幂等列 + 唯一索引（老库平滑迁移）
+function migrateHireOrders() {
+  try {
+    const cols = sqlDb.exec("PRAGMA table_info(hire_orders)")[0]?.values?.map((r: any) => r[1]) || [];
+    if (!cols.includes('request_id')) sqlDb.run("ALTER TABLE hire_orders ADD COLUMN request_id TEXT DEFAULT ''");
+    if (!cols.includes('idem_key')) sqlDb.run("ALTER TABLE hire_orders ADD COLUMN idem_key TEXT DEFAULT ''");
+    sqlDb.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_hire_orders_idem ON hire_orders(idem_key) WHERE idem_key <> ''");
+  } catch (e: any) {
+    console.error('[DB] migrateHireOrders 失败:', e.message);
   }
 }
 
@@ -659,39 +683,85 @@ app.get('/api/hire/market', (req, res) => {
   res.json({ ok: true, list });
 });
 
+// 2026-12-20 安全加固：事务原子化 + 余额条件更新 + requestId 幂等（防并发双扣/中间态）
 app.post('/api/hire/order', (req, res) => {
   const uid = authUser(req);
   if (!uid) return res.status(401).json({ error: '未登录' });
-  const { listingId, goal } = req.body || {};
-  const stmt = sqlDb.prepare(`SELECT id, owner_id, price_per_task, status FROM hires WHERE id = $id`);
-  stmt.bind({ $id: listingId });
-  if (!stmt.step()) { stmt.free(); return res.status(404).json({ error: '该员工不可用' }); }
-  const h = stmt.getAsObject();
-  stmt.free();
+  const body = req.body || {};
+  const listingId = String(body.listingId || '');
+  const goal = String(body.goal || '');
+  const requestId = String(body.requestId || req.headers['x-request-id'] || '').trim().slice(0, 128);
+  if (!listingId) return res.status(400).json({ error: '缺 listingId' });
+  const idemKey = requestId ? `${uid}:${requestId}` : '';
+
+  // 幂等命中：同买家 + 同 requestId 已下过单 → 直接返回原订单，不再扣款
+  if (idemKey) {
+    const st = sqlDb.prepare('SELECT id, listing_id, price FROM hire_orders WHERE idem_key = $k');
+    st.bind({ $k: idemKey });
+    if (st.step()) {
+      const o = st.getAsObject();
+      st.free();
+      return res.json({ ok: true, orderId: o.id, reused: true, message: '已下单，等待对方引擎执行' });
+    }
+    st.free();
+  }
+
+  const hSt = sqlDb.prepare('SELECT id, owner_id, price_per_task, status FROM hires WHERE id = $id');
+  hSt.bind({ $id: listingId });
+  if (!hSt.step()) { hSt.free(); return res.status(404).json({ error: '该员工不可用' }); }
+  const h = hSt.getAsObject();
+  hSt.free();
   if (h.status !== 'active') return res.status(404).json({ error: '该员工不可用' });
+  if (String(h.owner_id) === String(uid)) return res.status(400).json({ error: '不能雇佣自己' });
 
-  const price = h.price_per_task as number;
-  // P0-1 修复: 参数化查询
-  const crStmt = sqlDb.prepare("SELECT balance FROM credits WHERE user_id = $u");
-  crStmt.bind({ $u: uid });
-  const bal = crStmt.step() ? (crStmt.getAsObject().balance as number) : 0;
-  crStmt.free();
-  if (bal < price) return res.status(402).json({ error: `积分不足，需 ${price} 积分` });
+  const price = Number(h.price_per_task);
+  if (!Number.isInteger(price) || price <= 0 || price > 100000) {
+    return res.status(400).json({ error: '价格无效' });
+  }
 
-  sqlDb.run(`UPDATE credits SET balance = balance - $p WHERE user_id = $u`, { $p: price, $u: uid });
-  sqlDb.run(`INSERT INTO credits (user_id, balance) VALUES ($u, $p) ON CONFLICT(user_id) DO UPDATE SET balance = balance + $p2`,
-    { $u: h.owner_id, $p: price, $p2: price });
-  sqlDb.run(`UPDATE hires SET last_order_at = $t WHERE id = $id`, { $t: Date.now(), $id: listingId });
-  sqlDb.run(`INSERT INTO hire_orders (listing_id, buyer_id, goal, price, created_at) VALUES ($l,$b,$g,$p,$c)`,
-    { $l: listingId, $b: uid, $g: goal || '', $p: price, $c: Date.now() });
+  let orderId = 0;
+  let remaining = 0;
+  try {
+    sqlDb.__raw.transaction(() => {
+      // 余额条件更新：余额不足时 changes=0，杜绝「先读后扣」竞态下的余额透支
+      const dec = sqlDb.run(
+        'UPDATE credits SET balance = balance - $p WHERE user_id = $u AND balance >= $p',
+        { $p: price, $u: uid });
+      if (!dec || dec.changes !== 1) {
+        const err: any = new Error('insufficient_balance');
+        err.__insufficient = true;
+        throw err;
+      }
+      sqlDb.run(`INSERT INTO credits (user_id, balance) VALUES ($u, $p)
+        ON CONFLICT(user_id) DO UPDATE SET balance = balance + $p2`,
+        { $u: h.owner_id, $p: price, $p2: price });
+      sqlDb.run('UPDATE hires SET last_order_at = $t WHERE id = $id', { $t: Date.now(), $id: listingId });
+      const ins = sqlDb.run(
+        'INSERT INTO hire_orders (listing_id, buyer_id, goal, price, created_at, request_id, idem_key) VALUES ($l,$b,$g,$p,$c,$r,$k)',
+        { $l: listingId, $b: uid, $g: goal, $p: price, $c: Date.now(), $r: requestId, $k: idemKey });
+      orderId = Number((ins && ins.lastInsertRowid) || 0);
+
+      const st = sqlDb.prepare('SELECT balance FROM credits WHERE user_id = $u');
+      st.bind({ $u: uid });
+      remaining = st.step() ? (st.getAsObject().balance as number) : 0;
+      st.free();
+    });
+  } catch (e: any) {
+    if (e && e.__insufficient) return res.status(402).json({ error: `积分不足，需 ${price} 积分` });
+    if (idemKey && /UNIQUE/i.test(String(e && e.message))) {
+      // 并发同 requestId 撞唯一索引 → 幂等返回已有订单
+      const st = sqlDb.prepare('SELECT id FROM hire_orders WHERE idem_key = $k');
+      st.bind({ $k: idemKey });
+      const hit = st.step() ? st.getAsObject() : null;
+      st.free();
+      if (hit) return res.json({ ok: true, orderId: hit.id, reused: true, message: '已下单，等待对方引擎执行' });
+    }
+    console.error('[hire/order] 下单事务失败:', e && e.message);
+    return res.status(500).json({ error: '下单失败，请重试' });
+  }
+
   saveDB();
-
-  // P0-1 修复: 参数化查询
-  const cr2Stmt = sqlDb.prepare("SELECT balance FROM credits WHERE user_id = $u");
-  cr2Stmt.bind({ $u: uid });
-  const remaining = cr2Stmt.step() ? (cr2Stmt.getAsObject().balance as number) : 0;
-  cr2Stmt.free();
-  res.json({ ok: true, remaining, message: '已下单，等待对方引擎执行' });
+  res.json({ ok: true, orderId, remaining, message: '已下单，等待对方引擎执行' });
 });
 
 app.get('/api/hire/my-orders', (req, res) => {

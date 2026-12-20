@@ -208,7 +208,15 @@ export class LanSocialHub {
     // 本地先记一条 pending（ outgoing ）；若已存在 pending/accepted 则短路，避免重复通知对方
     const localPending = sendFriendRequest(fromUser.id, targetAlias, message) as { id?: string; error?: string };
     if (localPending && localPending.error) {
-      return { ok: false, error: localPending.error };
+      // 2026-12-18 修复：本地已存在 pending 行时不再直接返回错误。
+      // 典型场景：上次发给对方时对方引擎拒收/网络失败，但本地回滚漏删或对方其实没收到 →
+      // 用户看到「等待验证」，对方却永远收不到申请，且重试被「好友请求已发送」短路。
+      // 只要本地是 pending（未 accepted），就继续把申请发给对方引擎，由对方去重。
+      const msg = String(localPending.error || '');
+      if (msg.includes('已经是好友') || msg.includes('无法添加')) {
+        return { ok: false, error: msg };
+      }
+      // pending / 其他可重试情况：放行，继续转发给对方引擎
     }
 
     // 发给对方引擎
@@ -220,6 +228,13 @@ export class LanSocialHub {
         toNumericId,
         message,
       });
+      // 2026-12-18 修复：对端返回 { error } 时，sendToPeer 可能 resolve 而非 reject，
+      // 旧代码直接 spread 后返回 ok:true → 前端显示「等待验证」但对方根本没收到。
+      if (resp && (resp as any).error) {
+        // 2026-12-18 fix: rollback local outgoing pending when peer returned error
+        try { deleteFriendshipByPair(fromUser.id, targetAlias); } catch {}
+        return { ok: false, error: String((resp as any).error) };
+      }
       return { ok: true, ...resp };
     } catch (e) {
       deleteFriendshipByPair(fromUser.id, targetAlias);
@@ -241,19 +256,38 @@ export class LanSocialHub {
       numericId: from.numericId, displayName: from.displayName, agentId: from.agentId,
     });
     // 找到本机目标用户
-    const target = this.localUsers().find((u) => u.numericId === toNumericId) || this.primaryLocalUser();
-    if (!target) return { error: '本机没有可接收好友请求的用户' };
+    // 2026-12-18 修复：不再静默回退到主用户——数字 ID 对不上时把申请塞给 primaryLocalUser，
+    // 会表现为「对方收不到/收到的是别人的申请」。先按 numericId 精确匹配，再按数字字符串兜底，
+    // 都找不到就返回明确错误（发送方 sendToPeer 会抛错并回滚本地 pending）。
+    const _nid = Number(toNumericId);
+    const target = this.localUsers().find((u) => Number(u.numericId) === _nid)
+      || this.localUsers().find((u) => String(u.numericId) === String(toNumericId));
+    if (!target) return { error: `本机没有数字 ID 为 ${toNumericId} 的用户（请确认对方在本引擎注册且数字 ID 正确）` };
     const result = sendFriendRequest(fromAlias, target.id, message || '');
-    // 修复：写入失败（重复申请/已是好友等）时必须如实返回错误，
-    // 否则发送方看到"已发送"，但本机数据库根本没有记录，接收方永远查不到。
-    if (result.error) return { error: result.error };
+    // 2026-12-18 修复：对方引擎已收到过同一申请（本地已有 pending 行）时，
+    // sendFriendRequest 会返回 error「好友请求已发送，等待对方确认」→ 旧代码原样返回 error →
+    // 发送方 sendToPeer 抛错并回滚本地 pending → 发送方界面「等待验证」消失/对方明明有申请。
+    // 这里把「已存在 pending」视为幂等成功，直接返回已有 requestId，并重发一次社交面板广播。
+    let reqId = (result as any).id as string | undefined;
+    const errMsg = String((result as any).error || '');
+    if (errMsg) {
+      if (errMsg.includes('已经是好友')) return { ok: true, alreadyFriends: true };
+      if (errMsg.includes('等待') || errMsg.includes('已发送')) {
+        const row = getFriendshipByPair(fromAlias, target.id) as any;
+        // 2026-12-18 fix: row may be undefined if the pending row is keyed by numeric/alias variant;
+        // fall back to scanning getFriendRequests so the broadcast still carries a valid requestId.
+        reqId = (row && row.id) || (() => { try { const fr: any = getFriendRequests(target.id); const hit = [...(fr.incoming||[]), ...(fr.pendingIncoming||[])].find((x: any) => String(x.from_user_id||x.fromUserId||'') === String(fromAlias)); return hit && (hit.id || hit.requestId); } catch { return undefined; } })();
+      } else {
+        return { error: errMsg };
+      }
+    }
     // 通知本机社交面板
     this.broadcast({
       type: 'lan.friend.request', chatId: LAN_SOCIAL_CHANNEL,
-      from: { ...from, userId: fromAlias }, toUserId: target.id, message: message || '', requestId: result.id,
+      from: { ...from, userId: fromAlias }, toUserId: target.id, message: message || '', requestId: reqId,
       timestamp: Date.now(),
     });
-    return { ok: true, requestId: result.id };
+    return { ok: true, requestId: reqId };
   }
 
   /** 本机用户处理好友请求（accept/reject） */
@@ -349,6 +383,25 @@ export class LanSocialHub {
     // 尝试多种方式找到 pending 的好友申请记录（S7 别名行 / 历史 raw ID 行 / remote-% 占位行）
     let row = this.findFriendshipByPair(localTo, fromAlias);
     if (!row && fromAlias !== String(from.userId)) row = this.findFriendshipByPair(localTo, String(from.userId));
+    // 2026-12-18 修复：发送方 /api/lan/friend-request 兜底在本机记的 outgoing pending 行是
+    // to_user_id = 对方本机 user id（数字 ID 形态），与 fromAlias 对不上 → 这里补一轮
+    // 「数字 ID / 别名」匹配，否则接受回执到发送方后找不到 pending 行，会补建一条新行，
+    // 旧 pending 行永远卡在「等待验证」。
+    if (!row && from.numericId != null) {
+      const _cands = [String(from.numericId), String(from.userId)];
+      for (const c of _cands) {
+        if (c && c !== fromAlias) { row = this.findFriendshipByPair(localTo, c); if (row) break; }
+      }
+    }
+    if (!row && from.numericId != null) {
+      try {
+        const raw = getDB();
+        const stmt = raw.prepare("SELECT * FROM friendships WHERE from_user_id = ? AND to_user_id = ? AND status = 'pending' LIMIT 1");
+        stmt.bind([localTo, String(from.numericId)]);
+        if (stmt.step()) row = stmt.getAsObject();
+        stmt.free();
+      } catch { /* 忽略 */ }
+    }
     if (!row) {
       // 旧版发请求时用 remote-{numericId} 占位，直接搜 from_user_id + to_user_id LIKE 'remote-%'
       try {
@@ -423,6 +476,15 @@ export class LanSocialHub {
   friendRequests(userId: string) {
     // FIX-ALL(2026-11-04): userId 可能是 numeric_id 字符串，getFriendRequests 内部已做双形态匹配
     const { incoming, outgoing, pendingIncoming } = getFriendRequests(userId);
+    // 2026-12-18 修复：本机用户给「跨实例/同站其他用户」发申请时，本机 friendships 里也可能落一条
+    // to_user_id = 对方真实本地 user id 的 pending 行（见 index.ts /api/lan/friend-request 兜底记录）。
+    // 这种行不会出现在 outgoing（from=本机用户）里，但会出现在 incoming（to=本机用户）里 → 自己收到自己的申请，
+    // 前端「新朋友」红点误报。这里按 fromUserId===本机用户 的 incoming 过滤掉。
+    const _selfIds = new Set<string>([String(userId)]);
+    { const _u = getUser(userId); if (_u) { _selfIds.add(String(_u.id)); if (_u.numeric_id != null) _selfIds.add(String(_u.numeric_id)); } }
+    const _selfIncoming = incoming.filter((r: any) => _selfIds.has(String(r.fromUserId)));
+    const _incoming = incoming.filter((r: any) => !_selfIds.has(String(r.fromUserId)));
+    const _outgoing = [...outgoing, ..._selfIncoming];
     const resolve = (uid: string) => {
       const local = this.localUsers().find((u) => u.id === uid || String(u.numericId) === String(uid));
       if (local) return { displayName: local.displayName, numericId: local.numericId };
@@ -437,13 +499,13 @@ export class LanSocialHub {
       return { displayName: uid };
     };
     return {
-      incoming: incoming.map((r: any) => ({ ...r, fromName: resolve(r.fromUserId).displayName, fromNumericId: resolve(r.fromUserId).numericId })),
+      incoming: _incoming.map((r: any) => ({ ...r, fromName: resolve(r.fromUserId).displayName, fromNumericId: resolve(r.fromUserId).numericId })),
       // v2.1.7: 红点专用 —— 只含待处理(pending)申请，历史 accepted/denied 不参与计数
-      pendingIncoming: (pendingIncoming || []).map((r: any) => ({ ...r, fromName: resolve(r.fromUserId).displayName, fromNumericId: resolve(r.fromUserId).numericId })),
+      pendingIncoming: (pendingIncoming || []).filter((r: any) => !_selfIds.has(String(r.fromUserId))).map((r: any) => ({ ...r, fromName: resolve(r.fromUserId).displayName, fromNumericId: resolve(r.fromUserId).numericId })),
       // ★ FIX-PENDING-UI(2026-12-17): 只回 toName 时，前端只有内部 userId（u-a/u-b）和数字号，
       // 跨实例申请的 toUserId 是 remote-xxx、同实例是 u-xxx，两侧都对不上 → 永远显示「加好友」。
       // 统一补 toNumericId，前端按数字号即可命中。
-      outgoing: outgoing.map((r: any) => {
+      outgoing: _outgoing.map((r: any) => {
         const to = resolve(r.toUserId);
         return { ...r, toName: to.displayName, toNumericId: to.numericId };
       }),

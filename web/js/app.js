@@ -2261,12 +2261,12 @@ async function searchUsers() {
       // v2.0.9: token 失效。01/ok:false）时清除。token 并回退本地免登录搜。
       if (!data || data.ok === false) { data = await api('/api/lan/search?q=' + encodeURIComponent(q), 'GET'); }
       // ★ FIX-PENDING-UI(2026-12-17): 保留 userId，pending/自己 判定需要内部 ID 兜底
-      searchResults = (data.results || []).map(u => ({ id: String(u.numericId), displayName: u.displayName, numericId: u.numericId, userId: u.userId }));
+      searchResults = (data.results || []).map(u => ({ id: String(u.numericId), displayName: u.displayName, numericId: u.numericId, userId: u.userId, instanceId: u.instanceId || '' }));
     } else {
       // v2.0.9: 未登录也统一走免鉴权 /api/lan/search，避免 /api/users 需要登录。
       data = await api('/api/lan/search?q=' + encodeURIComponent(q), 'GET');
       // ★ FIX-PENDING-UI(2026-12-17): 保留 userId，pending/自己 判定需要内部 ID 兜底
-      searchResults = (data.results || []).map(u => ({ id: String(u.numericId), displayName: u.displayName, numericId: u.numericId, userId: u.userId }));
+      searchResults = (data.results || []).map(u => ({ id: String(u.numericId), displayName: u.displayName, numericId: u.numericId, userId: u.userId, instanceId: u.instanceId || '' }));
     }
     renderSearch();
   } catch(e) { document.getElementById('searchResult').innerHTML = '<div style="padding:10px;color:#ef4444;font-size:12px">'+t('err.searchFail')+'</div>'; }
@@ -2287,12 +2287,12 @@ function renderSearch() {
     if (isMe) action = '<span style="color:var(--text3);font-size:11px">'+t('friends.me')+'</span>';
     else if (isFriend) action = '<span style="color:#4ade80;font-size:11px">'+t('friends.isFriend')+'</span>';
     else if (isPending) action = '<span style="color:#f59e0b;font-size:11px">'+t('friends.requestedStatus')+'</span>';
-    else action = '<button class="btn-sm btn-accept" onclick="askAddFriend(\''+uid+'\')">'+t('social.addFriend')+'</button>';
+    else action = '<button class="btn-sm btn-accept" onclick="askAddFriend(\''+uid+'\',\''+(u.displayName||'').replace(/'/g,'')+'\',\''+(u.instanceId||'')+'\')">'+t('social.addFriend')+'</button>';
     const avatar = '<div style="width:36px;height:36px;border-radius:50%;background:var(--bg3);display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0">'+esc((u.displayName||'?')[0].toUpperCase())+'</div>';
     return '<div class="friend-item" style="display:flex;align-items:center;gap:10px">'+avatar+'<div style="flex:1;min-width:0"><div style="font-size:13px;color:var(--text);font-weight:500">'+esc(u.displayName)+'</div><div style="font-size:11px;color:var(--text3)">ID: '+uid+'</div></div><div>'+action+'</div></div>';
   }).join('');
 }
-function askAddFriend(to, name) { if (window.LxFriends) { LxFriends.openRequestDialog(String(to), name || ''); } else { sendRequest(to); } }
+function askAddFriend(to, name, inst) { if (window.LxFriends) { LxFriends.openRequestDialog(String(to), name || '', inst || ''); } else { sendRequest(to, '', inst || ''); } }
 async function sendRequest(to, _presetMsg, _instanceId) {
   if (!authToken && !clientId) { toast(t('toast.connectFirst')); return false; }
   // 防重复：先检查本地状。
@@ -2333,7 +2333,7 @@ async function loadFriends() {
   try {
     let d;
     if (authToken) {
-      d = await platformApi('/api/lan/friends', 'GET');
+      d = await platformApi('/api/lan/friends?userId=' + encodeURIComponent(lanMeId || clientId), 'GET');
       // v2.0.11: platformApi 失败时回退到本。API
       if (!d || d.ok === false) {
         // 平台失败只回退本地接口，不清 token
@@ -2422,7 +2422,7 @@ async function loadRequests() {
   try {
     let d;
     if (authToken) {
-      d = await platformApi('/api/lan/friend-requests', 'GET');
+      d = await platformApi('/api/lan/friend-requests?userId=' + encodeURIComponent(lanMeId || clientId), 'GET');
       // v2.0.11: platformApi 失败。01/token无效/空响应）时回退到本。API
       // 修复：回退查询必须。lanMeId（本机真。DB 用户 ID），clientId 。friendships.to_user_id 不匹配会导致收不到请。
       if (!d || d.ok === false) {
@@ -2527,7 +2527,7 @@ async function respondReq(rid, action) {
   try {
     let d;
     if (authToken) {
-      d = await platformApi('/api/lan/friend-respond', 'POST', { requestId: rid, action });
+      d = await platformApi('/api/lan/friend-respond', 'POST', { requestId: rid, action, userId: lanMeId || clientId });
       // v2.0.11: platformApi 失败时回退本地 API
       if (!d || d.ok === false) { d = await api('/api/friends/respond', 'POST', { requestId: rid, action }); }
       if (d.error) { toast(d.error); return; }
@@ -4788,8 +4788,8 @@ function lanRefresh() {
   } else if (lanTab === 'friends') {
     if (!authToken) { list.innerHTML = '<div class="empty">' + t('social.loginToView') + '</div>'; return; }
     Promise.all([
-      platformApi('/api/lan/friend-requests', 'GET'),
-      platformApi('/api/lan/friends', 'GET'),
+      platformApi('/api/lan/friend-requests?userId=' + encodeURIComponent(lanMeId || clientId), 'GET'),
+      platformApi('/api/lan/friends?userId=' + encodeURIComponent(lanMeId || clientId), 'GET'),
     ]).then(([rq, fr]) => lanRenderFriends((rq && rq.incoming) || [], (fr && fr.friends) || []));
   } else {
     api('/api/lan/groups', 'GET').then(d => lanRenderGroups((d && d.groups) || []));
@@ -4951,7 +4951,7 @@ async function lanAddFriend(numericId) {
 
 async function lanRespondFriend(requestId, action) {
   try {
-    const r = await platformApi('/api/lan/friend-respond', 'POST', { requestId, action });
+    const r = await platformApi('/api/lan/friend-respond', 'POST', { requestId, action, userId: lanMeId || clientId });
     if (r && !r.error) toast(action === 'accept' ? t('social.friendAdded') : t('friends.rejected'));
     else toast('⚠' + (r.error || t('err.operationFail')));
     lanRefresh();
@@ -5057,7 +5057,7 @@ async function loadLanPickerList() {
   } catch(e) {}
   // 平台好友
   try {
-    var fr = await platformApi('/api/lan/friends', 'GET');
+    var fr = await platformApi('/api/lan/friends?userId=' + encodeURIComponent(lanMeId || clientId), 'GET');
     var friends = (fr && fr.friends) || [];
     for (var fi = 0; fi < friends.length; fi++) {
       var f = friends[fi];
