@@ -442,3 +442,27 @@ _shots/
 /_backup_*
 /_quarantine_*/
 tmp/ 
+
+# 2026-12-20: 探测残留（含内部诊断报告，勿入库）
+/tmp_probe_*.json
+/tmp_probe_*.txt
+
+# 2026-12-20: 多播/局域网测试数据目录 + 根目录临时 json/txt 残留
+/data-mcast-*/
+/tmp-instances.json
+/tmp-lan-*.json
+/tmp_fr.json
+/audit.json
+/audit_err.txt
+/dr.json
+/dr.txt
+/out.txt
+/1797400000000
+/1797500000000
+
+# 2026-12-20: 根目录调试脚本残留
+/_fix_inst*.mjs
+/fix_fr.js
+
+# 2026-12-20: 线上页面比对临时抓取目录
+/work/
