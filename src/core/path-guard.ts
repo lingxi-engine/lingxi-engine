@@ -14,6 +14,7 @@ import { resolve, sep, isAbsolute } from 'path';
 /** 沙箱关闭时仍然禁止访问的敏感位置（小写、正斜杠、子串匹配） */
 const BLOCKED_WHEN_SANDBOX_OFF = [
   'c:/windows/', 'c:/windows/system32',
+  'c:/program files/', 'c:/program files (x86)/', 'c:/programdata/', 'c:/boot/',
   '/etc/shadow', '/etc/passwd', '/proc/kcore', '/sys/firmware',
   // 审查补充：凭据与密钥目录，避免 Agent 误读/误传
   '/.ssh/', '/.gnupg/', '/.aws/credentials', '/.kube/config',
@@ -77,8 +78,11 @@ export function guardToolPath(inputPath: string, opts: GuardToolPathOptions): st
   const base = opts.base;
   const raw = String(inputPath ?? '');
   if (!raw) throw new Error('路径不能为空');
+  const looksLikeWindowsAbsolute =
+    /^[a-zA-Z]:[\\/]/.test(raw) ||
+    /^\\\\[^\\\\]+[\\/]/.test(raw);
 
-  if (opts.sandboxEnabled || (opts.sessionIsolated && isAbsolute(raw))) {
+  if (opts.sandboxEnabled || (opts.sessionIsolated && (isAbsolute(raw) || looksLikeWindowsAbsolute))) {
     const resolved = resolve(base, raw);
     if (!isInsideBase(resolved, base)) {
       throw new Error(opts.sandboxEnabled
@@ -92,7 +96,7 @@ export function guardToolPath(inputPath: string, opts: GuardToolPathOptions): st
   }
 
   if (!opts.sandboxEnabled) {
-    if (!isAbsolute(raw)) return resolve(base, raw);
+    if (!isAbsolute(raw) && !looksLikeWindowsAbsolute) return resolve(base, raw);
     const normalized = raw.replace(/\\/g, '/').toLowerCase();
     for (const b of BLOCKED_WHEN_SANDBOX_OFF) {
       if (normalized.includes(b)) throw new Error(`安全限制：禁止访问敏感位置 (${b})`);
