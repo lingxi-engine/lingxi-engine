@@ -131,6 +131,20 @@
         <code class="cmd" id="cmd-win">irm https://www.lingxi-engine.com/install.ps1 | iex</code>
         <button class="copy" data-target="cmd-win">复制</button>
       </div>
+
+      <div class="tips" style="margin-top:14px;border-color:rgba(251,191,36,.5);background:rgba(251,191,36,.08)">
+        ⚠️ <b>Win10 老机器装不上？</b>Windows 自带的 PowerShell 5.1 默认只走 TLS 1.0，会报「<b>请求被中止: 未能创建 SSL/TLS 安全通道</b>」。把下面这一整行复制进<b>管理员 PowerShell</b> 的<b>同一个窗口</b>执行即可（先强制 TLS 1.2）：
+        <div class="cmdbox" style="margin-top:10px">
+          <code class="cmd" id="cmd-win-tls">[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm https://www.lingxi-engine.com/install.ps1 | iex</code>
+          <button class="copy" data-target="cmd-win-tls">复制</button>
+        </div>
+        还不行就用系统自带的 curl.exe 下到本地再执行（完全绕开 PowerShell 的 TLS）：
+        <div class="cmdbox" style="margin-top:10px">
+          <code class="cmd" id="cmd-win-curl">curl.exe -fL -o &#34;$env:USERPROFILE\install.ps1&#34; https://www.lingxi-engine.com/install.ps1; powershell -ExecutionPolicy Bypass -File &#34;$env:USERPROFILE\install.ps1&#34;</code>
+          <button class="copy" data-target="cmd-win-curl">复制</button>
+        </div>
+        另外：需要 Windows 10 <b>1809 以上</b>（脚本解包依赖 tar.exe）；两台电脑互加好友时，两边 <b>.env</b> 里的 <b>MESH_TOKEN</b> 必须改成<b>同一个值</b>并重启；账号请在<b>各自机器</b>的 http://localhost:3456 上注册。
+      </div>
       <div class="tips">💡 安装完成后运行 <b>start.bat</b>，浏览器打开 <b>http://localhost:3456</b>。</div>
     </div>
   </div>
