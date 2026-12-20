@@ -49,8 +49,8 @@ import 'dotenv/config';
   }
 })();
 // LAN_SECRET 迁移（2026-11-18）：停用 P1-B 自动生成的 per-instance 密钥（跨引擎 HMAC 必失败 → 加好友加不上）。
-// 不再自动生成 LAN_SECRET；默认空 = 仅协议头识别（原始设计），跨引擎好友/群组开箱即用。
-// 如需私有局域网 HMAC 鉴权，请在所有引擎手动设置相同的 LAN_SECRET。
+// 不再自动生成 LAN_SECRET；未配置时入站 LAN peer 请求 fail-closed。
+// LAN peer 通信必须在所有引擎手动设置相同的 LAN_SECRET。
 (() => {
   try {
     const envPath = path.join(process.cwd(), '.env');
@@ -60,7 +60,7 @@ import 'dotenv/config';
     if (migrated) {
       writeFileSync(envPath, text, 'utf8');
       delete process.env.LAN_SECRET;
-      console.log('[LAN] 已停用自动生成的 LAN_SECRET（每实例不同会导致跨引擎加好友 403）。跨引擎好友/群组恢复可用；如需私有局域网鉴权请在所有引擎手动设置相同的 LAN_SECRET。');
+      console.log('[LAN] 已停用自动生成的 LAN_SECRET（每实例不同会导致跨引擎加好友 403）。请在所有引擎手动设置相同的 LAN_SECRET。');
     }
   } catch { /* 绝不阻断启动 */ }
 })();
@@ -2618,6 +2618,22 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   // ── 灵犀 MVP 闭环（任务/报价/合同/交付/争议/结算/通知/审计/智能体预算）──
   // ── 好友/会话路由（含 PATCH /api/chats/:id/name 会话重命名）──
   // v2.0.25: 此前该模块仅被测试引用，主入口从未注册 → 生产环境改名端点 404
+  function getLocalLanUsers(): LanUser[] {
+    const agentByUser = new Map<string, string>();
+    for (const a of manager.list() as any[]) {
+      const owner = a.userId || a.user_id;
+      if (owner && !agentByUser.has(owner)) agentByUser.set(owner, a.id);
+    }
+    return (db.listUsers() as any[])
+      .filter((u) => u.numeric_id)
+      .map((u) => ({
+        id: u.id,
+        numericId: u.numeric_id,
+        displayName: u.display_name || u.username || u.id,
+        agentId: agentByUser.get(u.id),
+      }));
+  }
+  const lanSocial = new LanSocialHub({ router, manager, broadcast, getLocalUsers: getLocalLanUsers });
   registerFriendsChatsRoutes(app, { db, requireAuth, broadcast, getLanSocial: () => lanSocial } as any);
 
   // AI 使用权授权（加好友默认无授权，需主人同意；FEATURE_AGENT_GRANTS=off 可回滚）
@@ -3814,24 +3830,6 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   // ────────────────────────────────────────
   // 局域网社交 (LAN Social) — 同网段引擎自动发现 + ID 加好友 + 群组双聊天 + 多智能体
   // ────────────────────────────────────────
-  // 本机用户列表（含数字 ID 与各自灵犀引擎），供灯塔广播与社交层共用
-  function getLocalLanUsers(): LanUser[] {
-    const agentByUser = new Map<string, string>();
-    for (const a of manager.list() as any[]) {
-      const owner = a.userId || a.user_id;
-      if (owner && !agentByUser.has(owner)) agentByUser.set(owner, a.id);
-    }
-    return (db.listUsers() as any[])
-      .filter((u) => u.numeric_id)
-      .map((u) => ({
-        id: u.id,
-        numericId: u.numeric_id,
-        displayName: u.display_name || u.username || u.id,
-        agentId: agentByUser.get(u.id),
-      }));
-  }
-
-  const lanSocial = new LanSocialHub({ router, manager, broadcast, getLocalUsers: getLocalLanUsers });
   // P3: LAN-RPC over Mesh 分发器 — 跨公网好友/群组同步（relay 已用 MESH_TOKEN 鉴权实例身份）
   setLanRpcHandler(async (rpcPath: string, rpcBody: any, fromMeshInstance: string) => {
     // 剥离可伪造字段，注入可信来源
@@ -3866,6 +3864,8 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       case '/api/lan/peer/friend-request':
         return lanSocial.handleIncomingFriendRequest(body);
       case '/api/lan/peer/friend-accept': return lanSocial.handleFriendAccept(body);
+      case '/api/lan/peer/private-message': return lanSocial.handlePrivateMessage(body);
+      case '/api/lan/peer/key-exchange': return lanSocial.handleKeyExchange(body);
       case '/api/lan/peer/group-invite': return lanSocial.handleGroupInvite(body);
       case '/api/lan/peer/group-message': return lanSocial.handleGroupMessage(body);
       case '/api/lan/peer/group-mode': return lanSocial.handleGroupMode(body);
@@ -4281,6 +4281,14 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   app.post('/api/lan/peer/friend-accept', (req, res) => {
     if (verifyLanRequest(req, res) === null) return;
     sendPeerResult(res, lanSocial.handleFriendAccept(req.body));
+  });
+  app.post('/api/lan/peer/private-message', (req, res) => {
+    if (verifyLanRequest(req, res) === null) return;
+    sendPeerResult(res, lanSocial.handlePrivateMessage(req.body));
+  });
+  app.post('/api/lan/peer/key-exchange', (req, res) => {
+    if (verifyLanRequest(req, res) === null) return;
+    sendPeerResult(res, lanSocial.handleKeyExchange(req.body));
   });
   app.post('/api/lan/peer/group-invite', (req, res) => {
     if (verifyLanRequest(req, res) === null) return;

@@ -311,7 +311,7 @@ export function startLanDiscovery(cfg: LanDiscoveryConfig): void {
           console.warn('[LAN] 多播加组失败:', e?.message || e);
         }
       }
-      console.log('[LAN] 多播组已加入 ' + MCAST_GROUP + ' (网卡 ' + joined + '/' + ips.length + ')');
+      console.log(`[LAN] 多播组已加入 ${MCAST_GROUP} (网卡 ${joined}/${ips.length})`);
     } catch (e: any) {
       console.warn('[LAN] 多播初始化失败，仅用广播:', e?.message || e);
     }

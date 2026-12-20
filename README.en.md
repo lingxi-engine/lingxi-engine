@@ -110,7 +110,7 @@ mobile-app/           # Android / iOS clients
 - The sandbox is **opt-in**; enable `SANDBOX_ENABLED=true` before exposing code execution to untrusted users.
 - `/metrics` and admin endpoints require a trusted local source or `X-Admin-Token`.
 - Never commit `.env` — it is gitignored. See [SECURITY.md](SECURITY.md) if present, otherwise open a private issue for vulnerabilities.
-- Cross-engine friendships work out of the box; set an identical `LAN_SECRET` on all engines if you want private-LAN HMAC authentication.
+- Cross-engine LAN peer traffic requires an identical `LAN_SECRET` on every engine; requests are rejected when it is missing.
 
 ## 🧪 Development
 

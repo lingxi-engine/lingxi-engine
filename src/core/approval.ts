@@ -219,15 +219,21 @@ export class ApprovalManager {
     // 写系统关键目录需审批（2026-12-08 加固：大小写不敏感 + 先 resolve 消掉 `..` 穿越）
     // 旧实现直接对原始字符串 startsWith：`c:\windows\x.dll`、`..\..\Windows\x` 都能绕过。
     if (tool === 'write_file' && args.path) {
-      const sysPaths = process.platform === 'win32'
-        ? ['c:/windows', 'c:/program files', 'c:/program files (x86)', 'c:/programdata', 'c:/boot']
-        : ['/etc', '/usr', '/bin', '/sbin', '/boot', '/sys', '/proc'];
+      const sysPaths = [
+        '/etc', '/usr', '/bin', '/sbin', '/boot', '/sys', '/proc',
+        'c:/windows', 'c:/program files', 'c:/program files (x86)',
+        'c:/programdata', 'c:/boot',
+      ];
       const raw = String(args.path);
       let normalized: string;
-      try {
-        normalized = resolve(raw).replace(/\\/g, '/').toLowerCase();
-      } catch {
+      if (/^[a-zA-Z]:[\\/]/.test(raw) || /^\\\\/.test(raw)) {
         normalized = raw.replace(/\\/g, '/').toLowerCase();
+      } else {
+        try {
+          normalized = resolve(raw).replace(/\\/g, '/').toLowerCase();
+        } catch {
+          normalized = raw.replace(/\\/g, '/').toLowerCase();
+        }
       }
       // 用「目录边界」比较，避免 c:/windows.old 被误判成 c:/windows
       if (sysPaths.some(p => normalized === p || normalized.startsWith(`${p}/`))) return true;
