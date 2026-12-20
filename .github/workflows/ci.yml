@@ -210,9 +210,9 @@ jobs:
               fi
             fi
           }
-          check index.ts 4807
-          check web/js/app.js 5906
-          check src/storage/db.ts 2300
+          check index.ts 4395
+          check web/js/app.js 5550
+          check src/storage/db.ts 1893
           [ "$FAIL" = "0" ] && echo "line ratchet: all monoliths within caps"
 
       - name: "Shell scripts - syntax check + LF gate"
