@@ -1,7 +1,7 @@
 {
     "version": "2.0.47",
-    "commit": "8662f3b",
-    "buildTime": "2026-12-01T14:38:30.7873561Z",
+    "commit": "0fbd3bb",
+    "buildTime": "2026-12-21T12:49:36.3655981Z",
     "builder": "pack-release.ps1",
     "highlights": [
         "跨实例（多台电脑）社交全链路：LAN 发现 → 互相加好友 → 跨实例私聊/建群/群聊 → 群里调用对方 AI 实时回话",
