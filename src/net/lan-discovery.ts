@@ -324,6 +324,15 @@ export function startLanDiscovery(cfg: LanDiscoveryConfig): void {
 }
 
 /** 停止局域网发现 */
+/**
+ * FIX-20261220-beacon-refresh: 立即广播一次信标。
+ * 场景：新用户注册 / 用户下线后，邻居的 users 列表最多要等 BEACON_INTERVAL_MS(3s) 才刷新，
+ * 期间跨实例「建群/搜人」会解析不到刚注册的用户。注册成功后调用本函数消除该窗口。
+ */
+export function announceLanNow(): void {
+  try { sendBeacon(); } catch (e: any) { if (process.env.LAN_DEBUG) console.warn('[LAN] 立即广播异常:', e?.message || e); }
+}
+
 export function stopLanDiscovery(): void {
   stopMdns();
   if (beaconTimer) { clearInterval(beaconTimer); beaconTimer = null; }

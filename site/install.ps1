@@ -41,20 +41,26 @@ function W-Fail($m) {
 }
 
 # --- 1. Node.js ---
+$arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "arm64" } elseif ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x86" }
 W-Info "Checking Node.js..."
 $needNode = $true
+# better-sqlite3@12.11.1 is a NATIVE module: its prebuilt binaries exist ONLY for
+# Node 22/24/25/26 (ABI 127/137/141/147). On Node 18/20/23 prebuild-install gets a
+# 404 and npm falls back to node-gyp, which needs Visual Studio C++ Build Tools.
+# A machine that already has Node 18 or 20 (very common) therefore FAILS install
+# with "better-sqlite3 native module failed to load". So require an ABI that has
+# a prebuilt binary instead of a bare ">= 18".
 try {
     $nv = [int]((node -v) -replace 'v','' -replace '\..*','')
-    if ($nv -ge 18) { W-OK "Node.js $(node -v) found"; $needNode = $false }
-    else { W-Warn "Node.js too old ($(node -v)), need 18+" }
+    if (@(22,24,25,26) -contains $nv) { W-OK "Node.js $(node -v) found"; $needNode = $false }
+    else { W-Warn "Node.js $(node -v) has no prebuilt better-sqlite3 binary (needs 22/24/25/26); will install Node 22 LTS" }
 } catch { W-Info "Node.js not found" }
 
 if ($needNode) {
     if (-not $isAdmin) {
-        W-Fail "Node.js 18+ is required and the MSI installer needs Administrator rights. Right-click PowerShell -> 'Run as administrator', then run the install command again. Or install Node.js manually from https://nodejs.org and re-run."
+        W-Fail "Installing Node.js needs Administrator rights. Right-click PowerShell -> 'Run as administrator', then run the install command again. Or install Node.js 22 LTS manually from https://nodejs.org and re-run."
     }
     W-Info "Installing Node.js 22 LTS..."
-    $arch = if ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x86" }
     $urls = @(
         "https://cdn.npmmirror.com/binaries/node/v22.16.0/node-v22.16.0-$arch.msi",
         "https://nodejs.org/dist/v22.16.0/node-v22.16.0-$arch.msi"
@@ -81,7 +87,7 @@ if ($needNode) {
         if (-not $nodeNow) { throw "node still not on PATH after install" }
         W-OK "Node.js $nodeNow installed"
     } catch {
-        W-Fail "Node.js install failed ($($_.Exception.Message)). Install manually from https://nodejs.org (LTS, 18+), open a NEW PowerShell window, then re-run this installer."
+        W-Fail "Node.js install failed ($($_.Exception.Message)). Install Node.js 22 LTS manually from https://nodejs.org, open a NEW PowerShell window, then re-run this installer."
     }
 }
 
@@ -239,8 +245,9 @@ if (-not $npmOK) {
 }
 # esbuild needs its platform binary; --omit=optional skipped it. Top it up explicitly.
 $ErrorActionPreference = "Continue"
-if (-not (Test-Path (Join-Path $InstallDir "node_modules\@esbuild\win32-x64"))) {
-    & npm install "@esbuild/win32-x64" --no-save --no-audit --no-fund --registry=$usedReg 2>&1 | Out-Null
+$esbPkg = if ($arch -eq "arm64") { "@esbuild/win32-arm64" } else { "@esbuild/win32-x64" }
+if (-not (Test-Path (Join-Path $InstallDir "node_modules\@esbuild\win32-x64")) -and -not (Test-Path (Join-Path $InstallDir "node_modules\@esbuild\win32-arm64"))) {
+    & npm install $esbPkg --no-save --no-audit --no-fund --registry=$usedReg 2>&1 | Out-Null
 }
 $ErrorActionPreference = $prevEAP
 # HONEST verification gates (the old script printed [OK] even when npm failed twice):
@@ -345,7 +352,7 @@ try {
 $starterBody = @"
 @echo off
 title LingXi Engine
-cd /d "C:\Users\Administrator\lingxi-engine"
+cd /d "$InstallDir"
 echo ============================================
 echo   LingXi Engine - starting...
 echo   First start may take 30-60 seconds.

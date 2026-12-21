@@ -16,12 +16,12 @@
 import { findMeshUserByNumericId, getInstanceId } from '../core/instance-mesh.js';
 import type { MessageRouter } from '../core/router.js';
 import { encryptForPeer, decryptFromPeer, getPeerPublicKey, setPeerPublicKey, getIdentityPublicKeyB64, isE2EE } from '../security/e2ee.js';
-import { createChat, addParticipant, addMessage, setChatMode, getChatById, listMessages, messageExists, sendFriendRequest, respondFriendRequest, getFriendRequests, listFriends, getFriendshipById, getFriendshipByPair, createLanGroup, getLanGroup, listLanGroups, setLanGroupMode, addLanGroupMember, getLanGroupMembers, upsertLanRemoteIdentity, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, getAgentByUserId, getUser, getUserByNumericId, saveLanGroupInvite, getLanGroupInvite, listLanGroupInvites, updateLanGroupInviteStatus, getDB, deleteFriendshipByPair, deleteLanGroup, removeLanGroupMember, makePrivateChatId } from '../storage/db.js';
+import { createChat, addParticipant, addMessage, setChatMode, getChatById, listMessages, messageExists, sendFriendRequest, respondFriendRequest, getFriendRequests, listFriends, getFriendshipById, getFriendshipByPair, createLanGroup, getLanGroup, listLanGroups, setLanGroupMode, addLanGroupMember, getLanGroupMembers, upsertLanRemoteIdentity, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, getAgentByUserId, getUser, getUserByNumericId, saveLanGroupInvite, getLanGroupInvite, listLanGroupInvites, updateLanGroupInviteStatus, getDB, deleteFriendshipByPair, deleteLanGroup, removeLanGroupMember, makePrivateChatId, setLanGroupMemberAgentId } from '../storage/db.js';
 import {
-  getLanPeers, getLanPeer, findPeerByNumericId, getLanInstanceId, registerMeshPeer,
+  getLanPeers, getLanPeer, findPeerByNumericId, getLanInstanceId, registerMeshPeer, getMeshPeer,
   type LanPeer, type LanUser,
 } from './lan-discovery.js';
-import { xlanAlias, parseXlanAlias, makeCrossEnginePrivateChatId } from './lan-identity.js';
+import { xlanAlias, parseXlanAlias, isXlanAlias, makeCrossEnginePrivateChatId } from './lan-identity.js';
 import { sendToPeer } from './lan-transport.js';
 
 /** 社交面板订阅的专用频道（WS chatId） */
@@ -517,32 +517,66 @@ export class LanSocialHub {
   // ════════════════════════════════════════════
 
   /**
-   * 创建局域网群组并邀请成员（按数字 ID）。
+   * 创建局域网群组并邀请成员。
    * @param ownerUserId 本机创建者
    * @param name 群名
-   * @param memberNumericIds 成员数字 ID 列表（可含创建者自己）
+   * @param memberRefs 成员标识列表：
+   *   - number | '数字号'              → 数字 ID（本机优先，其次邻居；与创建者同号时视为创建者本人）
+   *   - 'xlan:<instanceId>:<userId>'   → 跨实例别名，按实例精确定位
+   *     （各实例数字号/用户号都自 10000 起自增，跨实例必然撞号，远端成员必须用别名）
    */
-  async createGroup(ownerUserId: string, name: string, memberNumericIds: number[], chatMode = 'free'): Promise<any> {
+  async createGroup(ownerUserId: string, name: string, memberRefs: Array<string | number>, chatMode = 'free'): Promise<any> {
     const owner = this.localUsers().find((u) => u.id === ownerUserId) || this.primaryLocalUser();
     if (!owner) throw new Error('本机没有可用用户');
+    const selfInstanceId = String(getLanInstanceId());
 
     const groupId = `lg-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     createLanGroup(groupId, name, getLanInstanceId(), chatMode);
 
-    // 收集成员：创建者 + 各数字 ID 对应的用户
+    // 收集成员：创建者 + 各成员标识对应的用户
+    // FIX-20261220-group-member-alias:
+    //   1) 去重键改成 instanceId+userId —— 跨实例 userId 同样会撞号（各实例首个用户都是 10001），
+    //      只按 userId 去重会把远端成员当成本机成员吞掉，建群结果只剩 1 人。
+    //   2) 成员标识支持跨实例别名 xlan:<instanceId>:<userId> —— 否则对方数字号与创建者相同时，
+    //      会被 "nid === owner.numericId" 直接 continue 掉，对方永远收不到群邀请。
     const members: AgentRosterEntry[] = [];
+    const memberKey = (instanceId: string, userId: string) => instanceId + '|' + userId;
     const addMember = (u: { id: string; numericId: number; displayName: string; agentId?: string }, instanceId: string, isLocal: boolean) => {
-      if (members.some((m) => m.userId === u.id)) return;
+      const key = memberKey(String(instanceId), String(u.id));
+      if (members.some((m) => memberKey(String(m.instanceId || ''), String(m.userId)) === key)) return;
       members.push({ userId: u.id, numericId: u.numericId, displayName: u.displayName, agentId: u.agentId, instanceId, isLocal });
     };
     addMember(owner as any, getLanInstanceId(), true);
 
     const invitedPeers: LanPeer[] = [];
-    for (const nid of memberNumericIds) {
-      if (nid === owner.numericId) continue;
-      // 先找本机
+    for (const raw of (memberRefs || [])) {
+      const alias = typeof raw === 'string' ? parseXlanAlias(raw) : null;
+
+      // ① 跨实例别名：按 instanceId + 原始 userId 精确定位，绝不与本机同号用户混淆
+      if (alias) {
+        if (alias.instanceId === selfInstanceId) {
+          // 指向本机：创建者自己跳过，其他本机用户按 userId 落成本机成员
+          const self = this.localUsers().find((u) => String(u.id) === alias.rawUserId);
+          if (self && String(self.id) !== String(owner.id)) addMember(self as any, selfInstanceId, true);
+          continue;
+        }
+        const foundAlias = await this.resolvePeerByAlias(alias.instanceId, alias.rawUserId);
+        if (!foundAlias) throw new Error(`未找到实例 ${alias.instanceId} 上的用户 ${alias.rawUserId}`);
+        addMember(foundAlias.user as any, foundAlias.peer.instanceId, false);
+        upsertLanRemoteIdentity({ userId: foundAlias.user.id, instanceId: foundAlias.peer.instanceId, numericId: foundAlias.user.numericId, displayName: foundAlias.user.displayName, agentId: foundAlias.user.agentId });
+        if (!invitedPeers.some((p) => p.instanceId === foundAlias.peer.instanceId)) invitedPeers.push(foundAlias.peer);
+        continue;
+      }
+
+      // ② 纯数字号（兼容老调用）：本机优先，其次邻居；与创建者同号且本机确有该用户 → 视为创建者本人
+      const nid = Number(raw);
+      if (!Number.isFinite(nid) || !nid) throw new Error(`成员标识无效: ${String(raw)}`);
       const localU = this.localUsers().find((u) => u.numericId === nid);
-      if (localU) { addMember(localU as any, getLanInstanceId(), true); continue; }
+      if (localU) {
+        if (String(localU.id) === String(owner.id)) continue;
+        addMember(localU as any, selfInstanceId, true);
+        continue;
+      }
       // 再找邻居
       const found = await this.resolvePeerByNumericId(nid);
       if (!found) throw new Error(`未找到数字 ID 为 ${nid} 的在线邻居`);
@@ -588,11 +622,20 @@ export class LanSocialHub {
     }
 
     // P0-3 修复: 不再自动接受，保存邀请并通知前端让用户确认
-    // 找到本机被邀请的用户
+    // FIX-20261220-group-invite-recipient: 数字号跨实例不唯一（各实例自 10000 起自增），
+    // 且本机可能残留旧用户同号。只在本实例成员里找收件人，instanceId+userId 优先、
+    // numericId 仅作本实例内的辅助匹配；找不到就明确报错，不再兜底 localUsers[0]（通常是 admin 10000）。
     const localUsers = this.localUsers();
-    const invitedUser = localUsers.find(u =>
-      members.some((m: any) => m.numericId === u.numericId)
-    ) || localUsers[0];
+    const selfInstanceId = String(getLanInstanceId());
+    const localMembers = (members as any[]).filter((m: any) => String(m.instanceId) === selfInstanceId);
+    const invitedUser = localMembers.length
+      ? (localUsers.find(u => localMembers.some((m: any) => String(m.userId) === String(u.id)))
+          || localUsers.find(u => localMembers.some((m: any) => Number(m.numericId) === Number(u.numericId))))
+      : undefined;
+    if (!invitedUser) {
+      console.warn('[LAN] 群邀请无匹配的本机受邀用户，跳过落库: group=', group.id, 'localMembers=', localMembers.length);
+      return { error: '本机没有匹配的受邀用户' };
+    }
 
     if (invitedUser) {
       try {
@@ -664,6 +707,30 @@ export class LanSocialHub {
         });
       } catch (e: any) {
         console.error('[LAN] 通知群创建者接受失败:', e.message);
+      }
+      // FIX-20261220: 把本机成员的 agentId 回传给创建者引擎——否则发起方成员表里
+      // 远程成员 agent_id 恒为 null，群里 @ 不到对方的智能体。
+      try {
+        const selfInst = getLanInstanceId();
+        const mine = (getLanGroupMembers(group.id) as any[])
+          .filter((m: any) => String(m.instance_id) === selfInst)
+          .map((m: any) => {
+            const lu = this.localUsers().find((u) => u.id === m.user_id);
+            return {
+              instanceId: selfInst, userId: m.user_id, numericId: m.numeric_id,
+              displayName: m.display_name, agentId: (lu && lu.agentId) || m.agent_id || undefined,
+            };
+          });
+        if (mine.some((m) => m.agentId)) {
+          await sendToPeer(ownerPeer, '/api/lan/peer/group-member-added', {
+            groupId: group.id,
+            group: { id: group.id, name: group.name, ownerInstance: invite.owner_instance || group.ownerInstance, chatMode: group.chatMode || 'free' },
+            members: [],
+            addedMembers: mine,
+          });
+        }
+      } catch (e: any) {
+        console.error('[LAN] 回传本机成员 agentId 失败:', e.message);
       }
     }
 
@@ -737,8 +804,21 @@ export class LanSocialHub {
     setChatMode(aChat, chatMode);
     for (const m of members) {
       // P3: Mesh 场景下成员 instanceId 可能是对端视角的 Mesh ID；本机用户一律归一到本实例并补齐 agentId
-      const localMatch = this.localUsers().find((u) => u.id === m.userId);
+      // FIX-20261220-materialize-local-owner: 跨实例 userId 会撞号（各实例自 10001 起自增），
+      // 只按 userId 匹配会把对端成员误判为本机（也会被覆盖 instanceId 成自己的实例）。
+      // 规则：成员带 instanceId 且明确不是本实例 → 一律按远程成员处理；仅缺失或等于本实例时才做本地匹配。
+      const memberInst = String((m as any).instanceId || '');
+      const localMatch = (!memberInst || memberInst === getLanInstanceId())
+        ? this.localUsers().find((u) => u.id === m.userId)
+        : undefined;
       if (localMatch) { m.instanceId = getLanInstanceId(); if (!m.agentId) m.agentId = localMatch.agentId; }
+      // FIX-20261220-group-agentid: 远程成员 agentId 缺失时用远程身份缓存补一次，避免 null 覆盖库里已有值
+      if (!m.agentId) {
+        try {
+          const rid: any = getLanRemoteIdentity(String(m.userId)) || getLanRemoteIdentityByNumericId(Number(m.numericId));
+          if (rid && rid.agent_id) m.agentId = String(rid.agent_id);
+        } catch { /* 忽略 */ }
+      }
       // 2026-11-11 FIX：db.addLanGroupMember 是位置参数签名（groupId,userId,numericId,displayName,instanceId,role,agentId），
       // 老代码按对象传参 → 第一个参数变成对象、其余全 undefined，成员永远加不进去。
       addLanGroupMember(groupId, m.userId, m.numericId, m.displayName, m.instanceId, 'member', m.agentId);
@@ -755,43 +835,146 @@ export class LanSocialHub {
     try { addParticipant(id, chatId, userId, agentId, role); } catch { /* 重复忽略 */ }
   }
 
+  /**
+   * FIX-20261220-alias-wait-user: 邻居信标每 3s 刷一次 users 列表，
+   * 刚注册的用户可能还不在邻居的 users 里 —— 直接失败会让「跨实例建群/拉人」莫名其妙报
+   * 「未找到实例 X 上的用户 Y」。这里最多重试 8 次（约 6.4s）等信标追上。
+   */
+  private async resolvePeerByAlias(instanceId: string, rawUserId: string): Promise<{ peer: LanPeer; user: LanUser } | undefined> {
+    for (let i = 0; i < 8; i++) {
+      const hit = await this.resolvePeerByAliasOnce(instanceId, rawUserId);
+      if (hit) return hit;
+      if (i < 7 && !getMeshPeer(instanceId)) await new Promise((r) => setTimeout(r, 800));
+      else if (i < 7) await new Promise((r) => setTimeout(r, 800));
+    }
+    return undefined;
+  }
+
+  /**
+   * FIX-20261220-group-agentid: 邻居信标出于隐私刻意不带 agentId（见 lan-discovery buildBeacon），
+   * 于是跨实例成员落库时 agent_id 恒为 null → 群里 @ 不到对方智能体、agent-invoke 校验必失败。
+   * 需要 agentId 的路径上主动问对方引擎要（/api/lan/peer/user-lookup），并写回远程身份缓存。
+   */
+  private async enrichPeerUser(peer: LanPeer, user: LanUser): Promise<LanUser> {
+    if (!user) return user;
+    if (user.agentId) return user;
+    try {
+      const cached: any = getLanRemoteIdentity(String(user.id)) || getLanRemoteIdentityByNumericId(Number(user.numericId));
+      if (cached && cached.agent_id) return { ...user, agentId: String(cached.agent_id) };
+    } catch { /* 缓存不可用忽略 */ }
+    try {
+      const r: any = await sendToPeer(peer, '/api/lan/peer/user-lookup', {
+        ids: [String(user.id)], numericIds: [Number(user.numericId)],
+      });
+      const hit = Array.isArray(r?.users) ? r.users[0] : undefined;
+      if (hit && hit.agentId) {
+        upsertLanRemoteIdentity({
+          userId: user.id, instanceId: peer.instanceId, numericId: user.numericId,
+          displayName: user.displayName, agentId: String(hit.agentId),
+        });
+        return { ...user, agentId: String(hit.agentId) };
+      }
+    } catch (e: any) {
+      if (process.env.LAN_DEBUG) console.warn('[LAN] user-lookup 失败:', e?.message || e);
+    }
+    return user;
+  }
+
+  /** FIX-20261220-group-member-alias: 按跨实例别名定位远端用户（LAN 邻居 → Mesh 虚拟邻居） */
+  private async resolvePeerByAliasOnce(instanceId: string, rawUserId: string): Promise<{ peer: LanPeer; user: LanUser } | undefined> {
+    const pick = (peer?: LanPeer): { peer: LanPeer; user: LanUser } | undefined => {
+      if (!peer) return undefined;
+      const users = (peer.users || []) as LanUser[];
+      const u = users.find((x: any) => String(x.id ?? x.userId) === String(rawUserId))
+        || users.find((x: any) => String(x.numericId) === String(rawUserId));
+      return u ? { peer, user: u } : undefined;
+    };
+    const lan = pick(getLanPeer(instanceId));
+    if (lan) return { peer: lan.peer, user: await this.enrichPeerUser(lan.peer, lan.user) };
+    const mesh = pick(getMeshPeer(instanceId));
+    if (mesh) return { peer: mesh.peer, user: await this.enrichPeerUser(mesh.peer, mesh.user) };
+    // Mesh 兜底：远端只登记了 user 级映射，还没有 peer 的 users 列表
+    const asNum = Number(rawUserId);
+    if (!Number.isFinite(asNum) || !asNum) return undefined;
+    const meshUser = await findMeshUserByNumericId(asNum);
+    if (!meshUser || meshUser.instanceId !== instanceId) return undefined;
+    registerMeshPeer({ lanInstanceId: meshUser.instanceId, meshInstanceId: meshUser.instanceId, lanIp: meshUser.lanIp, port: meshUser.port, users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }] });
+    const mp = getLanPeer(instanceId) || getMeshPeer(instanceId);
+    if (!mp) return undefined;
+    return { peer: mp, user: { id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName } as LanUser };
+  }
+
   /** P1: 邀请好友/用户加入已有群组（本地落库 + 邻居引擎同步，幂等） */
   /** P3: LAN 优先、Mesh 兜底的邻居解析（建群/拉群共用） */
   private async resolvePeerByNumericId(nid: number): Promise<{ peer: LanPeer; user: LanUser } | undefined> {
     const lan = findPeerByNumericId(nid);
-    if (lan) return lan;
+    if (lan) return { peer: lan.peer, user: await this.enrichPeerUser(lan.peer, lan.user) };
     const meshUser = await findMeshUserByNumericId(nid);
     if (!meshUser) return undefined;
     registerMeshPeer({ lanInstanceId: meshUser.instanceId, meshInstanceId: meshUser.instanceId, lanIp: meshUser.lanIp, port: meshUser.port, users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }] });
     const mp = getLanPeer(meshUser.instanceId);
     if (!mp) return undefined;
-    return { peer: mp, user: { id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName } as LanUser };
+    const meshLanUser = { id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName } as LanUser;
+    return { peer: mp, user: await this.enrichPeerUser(mp, meshLanUser) };
   }
 
-  async inviteToGroup(groupId: string, byUserId: string, memberNumericIds: number[]): Promise<any> {
+  async inviteToGroup(groupId: string, byUserId: string, memberRefs: Array<string | number>): Promise<any> {
     const g = getLanGroup(groupId);
     if (!g) throw new Error('群组不存在');
-    if (!Array.isArray(memberNumericIds) || !memberNumericIds.length) throw new Error('memberNumericIds 必填');
+    if (!Array.isArray(memberRefs) || !memberRefs.length) throw new Error('memberNumericIds 必填');
     const existing = getLanGroupMembers(groupId) as any[];
-    const existingNids = new Set(existing.map((m) => Number(m.numeric_id)));
+    // FIX-20261220-group-member-alias: 去重键由 numeric_id 改成 instanceId+userId —— 跨实例数字号/用户号都撞号，
+    // 按数字号去重会把另一台机器上的同号用户当成「已在群里」直接跳过（拉人进群看似成功实际没加）。
+    const existingKeys = new Set(existing.map((m) => String(m.instance_id || '') + '|' + String(m.user_id || '')));
+    const selfInstanceId = String(getLanInstanceId());
     const added: AgentRosterEntry[] = [];
     const invitedPeers: LanPeer[] = [];
-    for (const raw of memberNumericIds) {
+    for (const raw of memberRefs) {
+      const alias = typeof raw === 'string' ? parseXlanAlias(raw) : null;
+
+      // ① 跨实例别名：按 instanceId + 原始 userId 精确定位
+      if (alias) {
+        if (alias.instanceId === selfInstanceId) {
+          const self = this.localUsers().find((u) => String(u.id) === alias.rawUserId);
+          if (!self) throw new Error(`本机不存在用户 ${alias.rawUserId}`);
+          const k = selfInstanceId + '|' + String(self.id);
+          if (!existingKeys.has(k)) {
+            existingKeys.add(k);
+            added.push({ userId: self.id, numericId: self.numericId, displayName: self.displayName, agentId: self.agentId, instanceId: selfInstanceId, isLocal: true });
+          }
+          continue;
+        }
+        const fa = await this.resolvePeerByAlias(alias.instanceId, alias.rawUserId);
+        if (!fa) throw new Error(`未找到实例 ${alias.instanceId} 上的用户 ${alias.rawUserId}`);
+        const ka = fa.peer.instanceId + '|' + String(fa.user.id);
+        if (existingKeys.has(ka)) continue;
+        existingKeys.add(ka);
+        added.push({ userId: fa.user.id, numericId: fa.user.numericId, displayName: fa.user.displayName, agentId: fa.user.agentId, instanceId: fa.peer.instanceId, isLocal: false });
+        upsertLanRemoteIdentity({ userId: fa.user.id, instanceId: fa.peer.instanceId, numericId: fa.user.numericId, displayName: fa.user.displayName, agentId: fa.user.agentId });
+        if (!invitedPeers.some((p) => p.instanceId === fa.peer.instanceId)) invitedPeers.push(fa.peer);
+        continue;
+      }
+
+      // ② 纯数字号（兼容老调用）：本机优先，其次邻居
       const nid = Number(raw);
-      if (!nid || existingNids.has(nid)) continue;
-      // 先找本机
+      if (!nid) continue;
       const localU = this.localUsers().find((u) => u.numericId === nid);
       if (localU) {
-        added.push({ userId: localU.id, numericId: localU.numericId, displayName: localU.displayName, agentId: localU.agentId, instanceId: getLanInstanceId(), isLocal: true });
-      } else {
-        // 再找邻居
-        const found = await this.resolvePeerByNumericId(nid);
-        if (!found) throw new Error(`未找到数字 ID 为 ${nid} 的在线邻居`);
-        added.push({ userId: found.user.id, numericId: found.user.numericId, displayName: found.user.displayName, agentId: found.user.agentId, instanceId: found.peer.instanceId, isLocal: false });
-        upsertLanRemoteIdentity({ userId: found.user.id, instanceId: found.peer.instanceId, numericId: found.user.numericId, displayName: found.user.displayName, agentId: found.user.agentId });
-        if (!invitedPeers.some((p) => p.instanceId === found.peer.instanceId)) invitedPeers.push(found.peer);
+        const k = selfInstanceId + '|' + String(localU.id);
+        if (!existingKeys.has(k)) {
+          existingKeys.add(k);
+          added.push({ userId: localU.id, numericId: localU.numericId, displayName: localU.displayName, agentId: localU.agentId, instanceId: selfInstanceId, isLocal: true });
+        }
+        continue;
       }
-      existingNids.add(nid);
+      const found = await this.resolvePeerByNumericId(nid);
+      if (!found) throw new Error(`未找到数字 ID 为 ${nid} 的在线邻居`);
+      const k2 = found.peer.instanceId + '|' + String(found.user.id);
+      if (existingKeys.has(k2)) continue;
+      existingKeys.add(k2);
+      added.push({ userId: found.user.id, numericId: found.user.numericId, displayName: found.user.displayName, agentId: found.user.agentId, instanceId: found.peer.instanceId, isLocal: false });
+      upsertLanRemoteIdentity({ userId: found.user.id, instanceId: found.peer.instanceId, numericId: found.user.numericId, displayName: found.user.displayName, agentId: found.user.agentId });
+      if (!invitedPeers.some((p) => p.instanceId === found.peer.instanceId)) invitedPeers.push(found.peer);
     }
     if (!added.length) return { ok: true, added: 0, note: '所选用户均已在群中' };
     // 本地落库：成员 + 两个聊天参与者（materializeGroupLocally 幂等）
@@ -820,6 +1003,19 @@ export class LanSocialHub {
     return { ok: true, added: added.length, groupId };
   }
 
+  /**
+   * FIX-20261220-group-agentid: 邻居引擎查询本机用户身份（含 agentId）。
+   * 信标里为隐私不带 agentId，跨实例建群/拉人需要有这个入口才能把 agent_id 落全。
+   */
+  handleUserLookup(body: any): any {
+    const ids = Array.isArray(body?.ids) ? body.ids.map((x: any) => String(x)) : [];
+    const nids = Array.isArray(body?.numericIds) ? body.numericIds.map((x: any) => Number(x)) : [];
+    const users = this.localUsers()
+      .filter((u) => ids.includes(String(u.id)) || nids.includes(Number(u.numericId)))
+      .map((u) => ({ id: u.id, numericId: u.numericId, displayName: u.displayName, agentId: u.agentId }));
+    return { ok: true, instanceId: getLanInstanceId(), users };
+  }
+
   /** P1: 接收创建者引擎的群成员新增同步（幂等；本地无群则按完整名单建群） */
   handleGroupMemberAdded(body: any): any {
     const { groupId, group, members, addedMembers } = body || {};
@@ -833,6 +1029,13 @@ export class LanSocialHub {
     const toAdd = isNew ? (members || []) : (Array.isArray(addedMembers) ? addedMembers : []);
     if (toAdd.length) {
       this.materializeGroupLocally(groupId, group.name, group.ownerInstance || getLanInstanceId(), group.chatMode || 'free', toAdd);
+    }
+    // FIX-20261220-group-agentid: 成员行早已存在时（群主先落库、对方后补 agentId），
+    // 也要把补传的 agentId 写进去，否则群里始终 @ 不到对方智能体。
+    for (const m of [...(members || []), ...(addedMembers || [])] as any[]) {
+      if (m && m.agentId && groupId && m.userId && m.instanceId) {
+        try { setLanGroupMemberAgentId(groupId, String(m.userId), String(m.instanceId), String(m.agentId)); } catch { /* 忽略 */ }
+      }
     }
     this.broadcast({ type: 'lan.group.member.added', chatId: LAN_SOCIAL_CHANNEL, groupId, timestamp: Date.now() });
     return { ok: true };
@@ -962,6 +1165,20 @@ export class LanSocialHub {
     } catch {}
     // 去重：已落库则直接返回，不再重复广播（否则前端会收到重复消息）
     if (msg.id && messageExists(msg.id)) return { ok: true, dedup: true };
+    // FIX-20261220-group-sender-alias: 两台电脑各自第一个账号都是 10001，跨实例群里 senderId 会撞号
+    // （收端 isMe 判断/昵称解析会认错人）。统一用 xlan:<instanceId>:<userId> 作 senderId，昵称进 metadata。
+    const gFromInst = String((body as any).fromInstance || '');
+    const gSelfInst = String(getLanInstanceId());
+    const gRemoteSender = !!gFromInst && gFromInst !== gSelfInst;
+    if (gRemoteSender) {
+      const rawSid = String(msg.senderId || '');
+      if (rawSid && !isXlanAlias(rawSid)) msg.senderId = xlanAlias(gFromInst, rawSid);
+    }
+    const gMeta: any = {};
+    if (msg.reasoning) gMeta.reasoning = msg.reasoning;
+    if (msg.senderName) gMeta.senderName = msg.senderName;
+    if (gRemoteSender) gMeta.fromInstance = gFromInst;
+    const gMetaOrUndef = Object.keys(gMeta).length ? gMeta : undefined;
     try {
     // FIX-ALL: route human-box messages into agents chat mirror too
     try {
@@ -971,12 +1188,12 @@ export class LanSocialHub {
         const aChat = agentChatId(gid);
         const mirrorId = `${msg.id || ''}-mirror`;
         if (mirrorId && !messageExists(mirrorId)) {
-          addMessage({ id: mirrorId, chatId: aChat, senderType: msg.senderType || 'user', senderId: msg.senderId, content: msg.content, type: 'text', timestamp: msg.ts, metadata: msg.reasoning ? { reasoning: msg.reasoning } : undefined });
+          addMessage({ id: mirrorId, chatId: aChat, senderType: msg.senderType || 'user', senderId: msg.senderId, content: msg.content, type: 'text', timestamp: msg.ts, metadata: gMetaOrUndef });
           this.broadcast({ type: 'message.new', chatId: aChat, from: msg.senderId, senderId: msg.senderId, senderType: msg.senderType || 'user', senderName: msg.senderName, content: msg.content, msgId: mirrorId, timestamp: msg.ts });
         }
       }
     } catch {}
-      addMessage({ id: msg.id, chatId, senderType: msg.senderType || 'user', senderId: msg.senderId, content: msg.content, type: 'text', timestamp: msg.ts, metadata: msg.reasoning ? { reasoning: msg.reasoning } : undefined });
+      addMessage({ id: msg.id, chatId, senderType: msg.senderType || 'user', senderId: msg.senderId, content: msg.content, type: 'text', timestamp: msg.ts, metadata: gMetaOrUndef });
     } catch {
       // 并发写入触发主键冲突时兜底，视为已去重，避免向 peer 返回 500
       return { ok: true, dedup: true };
@@ -1325,8 +1542,8 @@ export class LanSocialHub {
     // P3: Mesh relay 来源校验 — _meshFromInstance 由本地分发器从已鉴权 relay 消息注入（远端 body 不可伪造）
     const meshFrom = String((body as any)._meshFromInstance || '');
     const meshOk = !!meshFrom && invokeMembers.some((m: any) => {
-      if (m.instanceId === getLanInstanceId()) return false;
-      const p = getLanPeer(m.instanceId) as any;
+      if (memberInst(m) === getLanInstanceId()) return false;
+      const p = getLanPeer(memberInst(m)) as any;
       return !!p && p.meshRoute === meshFrom;
     });
     if (!meshOk) {
@@ -1337,8 +1554,8 @@ export class LanSocialHub {
       }
       const memberIps = new Set<string>();
       for (const m of invokeMembers) {
-        if (m.instanceId !== getLanInstanceId()) {
-          const peer = getLanPeer(m.instanceId);
+        if (memberInst(m) !== getLanInstanceId()) {
+          const peer = getLanPeer(memberInst(m));
           if (peer?.lanIp && peer.lanIp !== 'mesh') memberIps.add(String(peer.lanIp).replace(/^::ffff:/, ''));
         }
       }
@@ -1372,8 +1589,8 @@ export class LanSocialHub {
     const members = getLanGroupMembers(groupId);
     if (!members.length) return true;
     return members.some((m: any) => {
-      if (m.instanceId === getLanInstanceId()) return false;
-      const p = getLanPeer(m.instanceId) as any;
+      if (memberInst(m) === getLanInstanceId()) return false;
+      const p = getLanPeer(memberInst(m)) as any;
       return !!p && p.meshRoute === fromMeshInstance;
     });
   }
@@ -1382,8 +1599,8 @@ export class LanSocialHub {
     const members = getLanGroupMembers(groupId);
     const peers: LanPeer[] = [];
     for (const m of members) {
-      if (m.instanceId === getLanInstanceId()) continue;
-      const p = getLanPeer(m.instanceId);
+      if (memberInst(m) === getLanInstanceId()) continue;
+      const p = getLanPeer(memberInst(m));
       if (p && !peers.some((x) => x.instanceId === p.instanceId)) peers.push(p);
     }
     return peers;
@@ -1393,7 +1610,7 @@ export class LanSocialHub {
   private groupRemoteInstanceIds(groupId: string): string[] {
     const ids = new Set<string>();
     for (const m of getLanGroupMembers(groupId)) {
-      if (m.instanceId && m.instanceId !== getLanInstanceId()) ids.add(m.instanceId);
+      if (memberInst(m) && memberInst(m) !== getLanInstanceId()) ids.add(memberInst(m) as string);
     }
     return [...ids];
   }
@@ -1530,10 +1747,22 @@ export class LanSocialHub {
 
   /** 群成员编排视图 */
   private buildRoster(groupId: string): AgentRosterEntry[] {
-    return (getLanGroupMembers(groupId) as any[]).map((m) => ({
-      userId: m.user_id, numericId: m.numeric_id, displayName: m.display_name, agentId: m.agent_id,
-      instanceId: m.instance_id, isLocal: m.instance_id === getLanInstanceId(),
-    }));
+    // FIX-20261220-group-agentid: 库里 agent_id 可能是历史 null，本机成员现算、远程成员查身份缓存兜底
+    return (getLanGroupMembers(groupId) as any[]).map((m) => {
+      const isLocal = m.instance_id === getLanInstanceId();
+      let agentId: string | undefined = m.agent_id || undefined;
+      if (!agentId && isLocal) {
+        const lu = this.localUsers().find((u) => String(u.id) === String(m.user_id));
+        if (lu && lu.agentId) agentId = lu.agentId;
+      }
+      if (!agentId) {
+        try {
+          const rid: any = getLanRemoteIdentity(String(m.user_id)) || getLanRemoteIdentityByNumericId(Number(m.numeric_id));
+          if (rid && rid.agent_id) agentId = String(rid.agent_id);
+        } catch { /* 忽略 */ }
+      }
+      return { userId: m.user_id, numericId: m.numeric_id, displayName: m.display_name, agentId, instanceId: m.instance_id, isLocal };
+    });
   }
 
   // ════════════════════════════════════════════
@@ -1637,3 +1866,6 @@ export class LanSocialHub {
     return getFriendshipByPair(fromUserId, toUserId);
   }
 }
+
+/** 兼容 DB 行(snake_case) 与内存对象(camelCase) 的实例 ID 取值 */
+function memberInst(m: any): string { return (m && (m.instance_id ?? m.instanceId)) || ''; }

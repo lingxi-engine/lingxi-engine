@@ -466,3 +466,7 @@ tmp/
 
 # 2026-12-20: 线上页面比对临时抓取目录
 /work/
+
+# e2e dual-instance test data (2026-12-20)
+.e2e-dual/
+official-social-route-check.json

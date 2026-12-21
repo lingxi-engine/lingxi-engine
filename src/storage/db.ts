@@ -871,7 +871,7 @@ function _dbInit(db: Database.Database) {
       role TEXT NOT NULL DEFAULT 'member',
       joined_at INTEGER NOT NULL,
       agent_id TEXT,
-      UNIQUE(group_id, user_id)
+      UNIQUE(group_id, instance_id, user_id)
     );
 
     CREATE TABLE IF NOT EXISTS lan_remote_identities (
@@ -1023,7 +1023,61 @@ export function runMigrations(opts: { autoAddMissingColumns: boolean; failFast: 
   const checksum = tables.map(t => t.name).join(',').length.toString(16);
 
   if (added > 0) console.log(`[migration] 本轮共补 ${added} 列`);
+  // FIX-20261220: lan_group_members 唯一键从 (group_id,user_id) 迁到 (group_id,instance_id,user_id)
+  try { migrateLanGroupMembersInstanceKey(); } catch (e: any) { drift.push('lan_group_members key migrate failed: ' + e.message); }
+
   return { drift, checksum };
+}
+
+/**
+ * FIX-20261220-lan-group-member-key:
+ * 老库 lan_group_members 是 UNIQUE(group_id,user_id)。跨实例群聊里两台机器的第一个用户都是 10001，
+ * 后写的成员行会把先写的整行覆盖（建群人自己从群里消失、member_count 只剩 1）。
+ * 这里一次性重建表：唯一键改为 (group_id,instance_id,user_id)，老行补上新 id 规则。
+ */
+export function migrateLanGroupMembersInstanceKey(): boolean {
+  if (!_db) return false;
+  if (!hasTable(_db, 'lan_group_members')) return false;
+  try {
+    const row = _db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='lan_group_members'`).get() as any;
+    const ddl = String(row?.sql || '');
+    if (/UNIQUE\s*\(\s*group_id\s*,\s*instance_id/i.test(ddl)) return false; // 已是新结构
+    _db.exec('BEGIN');
+    _db.exec(`
+      CREATE TABLE lan_group_members_new (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        numeric_id INTEGER,
+        display_name TEXT,
+        instance_id TEXT,
+        role TEXT NOT NULL DEFAULT 'member',
+        joined_at INTEGER NOT NULL,
+        agent_id TEXT,
+        UNIQUE(group_id, instance_id, user_id)
+      )
+    `);
+    _db.exec(`
+      INSERT OR IGNORE INTO lan_group_members_new (id, group_id, user_id, numeric_id, display_name, instance_id, role, joined_at, agent_id)
+      SELECT
+        CASE
+          WHEN instance_id IS NULL OR instance_id = '' THEN 'lgm-' || group_id || '-local-' || user_id
+          ELSE 'lgm-' || group_id || '-' || instance_id || '-' || user_id
+        END,
+        group_id, user_id, numeric_id, display_name, COALESCE(instance_id, ''), role, joined_at, agent_id
+      FROM lan_group_members
+    `);
+    _db.exec('DROP TABLE lan_group_members');
+    _db.exec('ALTER TABLE lan_group_members_new RENAME TO lan_group_members');
+    _db.exec('CREATE INDEX IF NOT EXISTS idx_lan_group_members_group ON lan_group_members(group_id)');
+    _db.exec('COMMIT');
+    console.log('[migration] lan_group_members 唯一键已升级为 group_id+instance_id+user_id（跨实例同名用户不再互相覆盖）');
+    return true;
+  } catch (e: any) {
+    try { _db.exec('ROLLBACK'); } catch {}
+    console.warn('[migration] lan_group_members 键迁移失败: ' + e.message);
+    return false;
+  }
 }
 
 // ===== Users =====
@@ -1742,13 +1796,35 @@ export function addLanGroupMember(
 ) {
   if (!_db) return;
   const now = Date.now();
-  const id = `lgm-${groupId}-${userId}`;
+  // FIX-20261220: 主键/#唯一键必须带 instanceId —— 两台机器各自第一个用户都是 userId=10001，
+  // 只按 group_id+user_id 去重会让 A 的成员行被 B 的覆盖（创始人从群里消失、member_count 变 1）
+  const id = `lgm-${groupId}-${instanceId || 'local'}-${userId}`;
+  // FIX-20261220-group-agentid: INSERT OR REPLACE 会把已有的 agent_id 覆盖成 NULL，
+  // 调用方没传 agentId 时（例如只同步名单）必须保留库里已有的值，否则群成员用不了智能体。
+  let keepAgentId: string | null = agentId ?? null;
+  if (!keepAgentId) {
+    try {
+      const prev: any = cachedPrepare(`SELECT agent_id FROM lan_group_members WHERE id = ?`).get(id);
+      if (prev && prev.agent_id) keepAgentId = String(prev.agent_id);
+    } catch { /* 表未就绪时忽略 */ }
+  }
   cachedPrepare(
     `INSERT OR REPLACE INTO lan_group_members (id, group_id, user_id, numeric_id, display_name, instance_id, role, joined_at, agent_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, groupId, userId, numericId, displayName, instanceId, role, now, agentId ?? null);
+  ).run(id, groupId, userId, numericId, displayName, instanceId, role, now, keepAgentId);
   // 更新成员计数
   cachedPrepare(`UPDATE lan_groups SET member_count = (SELECT COUNT(*) FROM lan_group_members WHERE group_id = ?) WHERE id = ?`).run(groupId, groupId);
   markDirty();
+}
+
+/** FIX-20261220-group-agentid: 单独补写群成员的 agent_id（成员行已存在时用，避免整行被覆盖） */
+export function setLanGroupMemberAgentId(groupId: string, userId: string, instanceId: string, agentId: string): boolean {
+  if (!_db || !agentId) return false;
+  try {
+    const id = `lgm-${groupId}-${instanceId || 'local'}-${userId}`;
+    const r: any = cachedPrepare(`UPDATE lan_group_members SET agent_id = ? WHERE id = ?`).run(agentId, id);
+    if (r && r.changes) { markDirty(); return true; }
+  } catch { /* 忽略 */ }
+  return false;
 }
 
 export function getLanGroupMembers(groupId: string) {
@@ -1756,9 +1832,14 @@ export function getLanGroupMembers(groupId: string) {
   return cachedPrepare(`SELECT * FROM lan_group_members WHERE group_id = ?`).all(groupId);
 }
 
-export function removeLanGroupMember(groupId: string, userId: string) {
+export function removeLanGroupMember(groupId: string, userId: string, instanceId?: string) {
   if (!_db) return;
-  cachedPrepare(`DELETE FROM lan_group_members WHERE group_id = ? AND user_id = ?`).run(groupId, userId);
+  // FIX-20261220: 带 instanceId 时只删该实例上的那个用户（跨实例同名 userId 不再误删）
+  if (instanceId) {
+    cachedPrepare(`DELETE FROM lan_group_members WHERE group_id = ? AND user_id = ? AND instance_id = ?`).run(groupId, userId, instanceId);
+  } else {
+    cachedPrepare(`DELETE FROM lan_group_members WHERE group_id = ? AND user_id = ?`).run(groupId, userId);
+  }
   cachedPrepare(`UPDATE lan_groups SET member_count = (SELECT COUNT(*) FROM lan_group_members WHERE group_id = ?) WHERE id = ?`).run(groupId, groupId);
   markDirty();
 }

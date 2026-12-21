@@ -1,5 +1,5 @@
 import type { WebSocket } from "ws";
-import { canUseAgent } from '../routes/agent-grants.js';
+import { canUseAgent, canUseAgentRemote } from '../routes/agent-grants.js';
 import { dispatchDebateSummary, dispatchRoundtableNext, dispatchVoteSummary, dispatchBrainstormNext } from "./chat-modes.js";
 import { Orchestrator, ORCHESTRATOR_DEFAULT_TIMEOUT_MS, type TaskNode } from "./orchestrator.js";
 import type { MessageRouter } from "./router.js";
@@ -1033,8 +1033,11 @@ async function runResponses(
   // ── AI 使用权授权拦截（默认拒绝：没有主人同意，不得调用他人 AI）──
   // AI usage grant enforcement (default deny: no owner consent, no call)
   const denied: string[] = [];
-  responses = responses.filter((resp: any) => {
-    const chk = canUseAgent(String(resp?.agentId || ''), senderId, { chatId });
+  const kept: any[] = [];
+  for (const resp of responses) {
+    const rid = String(resp?.agentId || '');
+    let chk: any = await canUseAgentRemote(rid, senderId, { chatId });
+    if (!chk) chk = canUseAgent(rid, senderId, { chatId });
     if (!chk.allowed) {
       denied.push(String(resp?.agentId || ''));
       try {
@@ -1049,10 +1052,11 @@ async function runResponses(
             : '\u8be5 AI \u5c1a\u672a\u6388\u6743\u7ed9\u4f60\u4f7f\u7528',
         });
       } catch { /* broadcast failure must not affect enforcement */ }
-      return false;
+      continue;
     }
-    return true;
-  });
+    kept.push(resp);
+  }
+  responses = kept;
   if (denied.length > 0) {
     console.warn(`[grants] blocked agent(s) in chat ${chatId}: ${denied.join(',')}`);
   }

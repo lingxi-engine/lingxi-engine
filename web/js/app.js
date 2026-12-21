@@ -5009,12 +5009,15 @@ async function lanPickerSearch() {
     var d = await api('/api/lan/search?q=' + encodeURIComponent(q), 'GET');
     var list = (d && d.results) || [];
     var myId = String(lanMyId());
-    list = list.filter(function(u){ return String(u.numericId) !== myId && !u.isSelf; });
+    // FIX-20261220-group-member-alias: 只有本服务器用户才用数字号判自己，远端用户数字号可能与本机相同
+    list = list.filter(function(u){ if (u.isSelf) return false; if (u.instanceId) return true; return String(u.numericId) !== myId; });
     if (!list.length) { c.innerHTML = '<div style="padding:6px 14px;color:#888;font-size:11px">没搜到用户（让对方把数字 ID 告诉你再搜）</div>'; return; }
     c.innerHTML = list.slice(0, 30).map(function(u){
       var nid = String(u.numericId);
+      // 远端用户用跨实例别名，本服务器用户用数字号
+      var sRef = (u.instanceId && u.userId) ? ('xlan:' + u.instanceId + ':' + u.userId) : nid;
       return '<label style="display:flex;align-items:center;gap:8px;padding:7px 16px;border-bottom:1px solid #222;cursor:pointer">' +
-        '<input type="checkbox" class="lanPickerCb2" value="' + esc(nid) + '" onchange="lanPickerSyncSearch(this)">' +
+        '<input type="checkbox" class="lanPickerCb2" value="' + esc(sRef) + '" onchange="lanPickerSyncSearch(this)">' +
         '<span style="font-size:13px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">👤 ' + esc(u.displayName || nid) + ' #' + esc(nid) + '</span></label>';
     }).join('');
   } catch (e) { c.innerHTML = '<div style="padding:6px 14px;color:#ef4444;font-size:11px">搜索失败</div>'; }
@@ -5050,8 +5053,11 @@ async function loadLanPickerList() {
       var p = peers[pi];
       for (var ui = 0; ui < (p.users || []).length; ui++) {
         var u = p.users[ui];
-        if (String(u.numericId) === myId) continue;
-        rows.push({ numericId: u.numericId, label: '🖥️ ' + esc(p.lanIp) + ':' + p.port + ' · ' + esc(u.displayName) + ' #' + u.numericId });
+        // FIX-20261220-group-member-alias: 跨实例数字号会撞号（各实例都自 10000 起自增），
+        // 邻居用户一律用跨实例别名 xlan:<instanceId>:<userId> 当勾选值，不能只传数字号。
+        var pRef = (p.instanceId && u.id) ? ('xlan:' + p.instanceId + ':' + u.id) : String(u.numericId);
+        if (pRef.indexOf('xlan:') !== 0 && String(u.numericId) === myId) continue;
+        rows.push({ value: pRef, label: '🖥️ ' + esc(p.lanIp) + ':' + p.port + ' · ' + esc(u.displayName) + ' #' + u.numericId });
       }
     }
   } catch(e) {}
@@ -5061,8 +5067,10 @@ async function loadLanPickerList() {
     var friends = (fr && fr.friends) || [];
     for (var fi = 0; fi < friends.length; fi++) {
       var f = friends[fi];
-      if (String(f.numericId) === myId) continue;
-      rows.push({ numericId: f.numericId, label: '👤 ' + esc(f.displayName) + ' #' + f.numericId + (f.online ? ' 🟢' : ' ⚪') });
+      // 好友的 friendId 已是跨实例别名（远端好友 = xlan:<instanceId>:<userId>），优先拿它当勾选值
+      var fRef = String(f.friendId || f.numericId);
+      if (fRef.indexOf('xlan:') !== 0 && fRef === myId) continue;
+      rows.push({ value: fRef, label: '👤 ' + esc(f.displayName) + ' #' + f.numericId + (f.online ? ' 🟢' : ' ⚪') });
     }
   } catch(e) {}
   if (!rows.length) {
@@ -5071,7 +5079,7 @@ async function loadLanPickerList() {
   }
   c.innerHTML = rows.map(function(r) {
     return '<label style="display:flex;align-items:center;gap:8px;padding:8px 16px;border-bottom:1px solid #222;cursor:pointer">' +
-      '<input type="checkbox" class="lanPickerCb" value="' + r.numericId + '">' +
+      '<input type="checkbox" class="lanPickerCb" value="' + esc(r.value) + '">' +
       '<span style="font-size:13px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + r.label + '</span></label>';
   }).join('');
   lanPickerRefreshCount();
@@ -5083,10 +5091,11 @@ function lanPickerRefreshCount() {
   if (el) el.textContent = '已选 ' + n + ' 人';
 }
 async function lanPickerCreate() {
-  var ids = [];
-  document.querySelectorAll('.lanPickerCb:checked').forEach(function(cb){ ids.push(Number(cb.value)); });
+  // FIX-20261220-group-member-alias: 勾选值可能是跨实例别名 xlan:...，不能再 Number() 强转
+  var refs = [];
+  document.querySelectorAll('.lanPickerCb:checked').forEach(function(cb){ refs.push(String(cb.value)); });
   try {
-    const r = await api('/api/lan/group-create', 'POST', { ownerUserId: lanMyId(), name: _lanPickerName, memberNumericIds: ids, chatMode: 'free' });
+    const r = await api('/api/lan/group-create', 'POST', { ownerUserId: lanMyId(), name: _lanPickerName, memberIds: refs, memberNumericIds: refs.filter(function(x){ return String(x).indexOf('xlan:') !== 0 && !isNaN(Number(x)); }).map(Number), chatMode: 'free' });
     hideLanPicker();
     if (r && r.ok) { toast(t('social.groupCreated')); lanSwitchTab('groups'); lanOpenGroup(r.groupId); }
     else toast('⚠' + (r.error || t('err.createFail')));
@@ -5130,14 +5139,25 @@ async function lanLoadHistory(chatId, container) {
     const nameByAgent = {}, nameByUser = {};
     for (const m of (typeof lanCurrentGroup !== 'undefined' && lanCurrentGroup && lanCurrentGroup.members) || []) {
       if (m.agentId) nameByAgent[m.agentId] = m.displayName;
-      if (m.userId) nameByUser[m.userId] = m.displayName;
+      if (m.userId) {
+        nameByUser[m.userId] = m.displayName;
+        // FIX-20261220-xlan-name: 跨实例群里别人的 senderId 是 xlan:<instance>:<uid>，这里补上别名键
+        if (m.instanceId) nameByUser['xlan:' + m.instanceId + ':' + m.userId] = m.displayName;
+        nameByUser['remote-' + m.userId] = m.displayName;
+      }
     }
     for (const m of msgs) {
       const isAgentMsg = m.sender_type === 'agent';
+      // FIX-20261220-xlan-name: 远端消息优先用 metadata 里的 senderName（两台电脑同名/同号也能显示对）
+      let _mdName = '';
+      try {
+        const _mdObj = typeof m.metadata === 'string' ? JSON.parse(m.metadata || '{}') : (m.metadata || {});
+        _mdName = (_mdObj && _mdObj.senderName) || '';
+      } catch (_e) {}
       lanAppendMessage({
         chatId, msgId: m.id,
         senderId: m.sender_id, senderType: m.sender_type,
-        senderName: isAgentMsg ? nameByAgent[m.sender_id] : nameByUser[m.sender_id],
+        senderName: _mdName || (isAgentMsg ? nameByAgent[m.sender_id] : nameByUser[m.sender_id]),
         content: m.content, timestamp: m.timestamp, metadata: m.metadata,
       }, container);
     }

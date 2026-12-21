@@ -16,7 +16,7 @@ import { friendRequestRateLimit } from '../core/mesh-security.js';
 import { getLanInstanceId } from '../net/lan-discovery.js';
 import { parseXlanAlias, isXlanAlias, makeCrossEnginePrivateChatId } from '../net/lan-identity.js';
 import { getDB, deleteFriendshipByPair, getChatMode, setChatMode, CHAT_MODES, makePrivateChatId, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, type DB } from '../storage/db.js';
-import { canUseAgent, grantDeniedMessage } from './agent-grants.js';
+import { canUseAgent, canUseAgentRemote, grantDeniedMessage } from './agent-grants.js';
 
 export interface FriendsChatsRouteDeps {
   db: DB;
@@ -227,7 +227,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
     }
   });
 
-  app.post('/api/participants', requireAuth, (req, res) => {
+  app.post('/api/participants', requireAuth, async (req, res) => {
     try {
       const { id, chatId, userId, agentId, role } = req.body;
       if (!id || !chatId) return res.status(400).json({ error: 'id 和 chatId 必填' });
@@ -296,7 +296,8 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       // AI usage grant check (friend != permission to use their AI; default deny)
       if (agentId) {
         const actorId = String(userId || jwtUser?.sub || jwtUser?.id || jwtUser?.numeric_id || '');
-        const chk = canUseAgent(String(agentId), actorId, { chatId: String(chatId) });
+        let chk = await canUseAgentRemote(String(agentId), actorId, { chatId: String(chatId) });
+        if (!chk) chk = canUseAgent(String(agentId), actorId, { chatId: String(chatId) });
         if (!chk.allowed) {
           return res.status(403).json({
             error: grantDeniedMessage(chk.reason),

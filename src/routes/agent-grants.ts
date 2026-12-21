@@ -16,6 +16,9 @@
  */
 import type { Express, RequestHandler } from 'express';
 import { getDB } from '../storage/db.js';
+import { getLanInstanceId, getLanPeer } from '../net/lan-discovery.js';
+import { sendToPeer } from '../net/lan-transport.js';
+import { xlanAlias } from '../net/lan-identity.js';
 
 export interface AgentGrantsDeps {
   requireAuth: RequestHandler;
@@ -190,8 +193,117 @@ export function grantDeniedMessage(reason: string): string {
     case 'not_friend_agent': return '只能使用好友的 AI，请先加对方为好友并申请授权';
     case 'out_of_scope': return '该 AI 的授权不覆盖当前会话，请重新申请授权';
     case 'agent_not_found': return '该 AI 不存在或已删除';
+    case 'remote_offline': return '对方电脑当前离线（局域网里没找到它），等它上线再试';
+    case 'expired': return '授权已过期，请重新申请授权';
     default: return '该 AI 尚未授权给你使用，请先申请授权';
   }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 跨实例（两台电脑）授权
+// 场景：A 想用 B 电脑上好友的 AI。A 的本机库里没有 B 的 AI 记录，
+// 所以申请要转发到 B 的引擎去建 pending，再由 B 的用户在自己引擎点同意。
+// ═══════════════════════════════════════════════════════════════════
+
+/** 我在对方引擎里的别名（对方库里的受权人 id） */
+function myAliasOn(peerInstanceId: string, myLocalUserId: string): string {
+  const inst = getLanInstanceId();
+  return inst ? xlanAlias(inst, myLocalUserId) : xlanAlias(peerInstanceId, myLocalUserId);
+}
+
+/** 某个远程 AI 的主人身份（只在跨实例好友场景有值） */
+function findRemoteAgentOwner(agentId: string): any | null {
+  try {
+    return one('SELECT * FROM lan_remote_identities WHERE agent_id = ? LIMIT 1', [String(agentId)]);
+  } catch { return null; }
+}
+
+/** 远端引擎（AI 主人那台）收到授权申请：在本机落 pending，等主人同意 */
+export function createRemoteGrantRequest(payload: any): any {
+  try {
+    const agentId = String(payload?.agentId || '');
+    const granteeId = String(payload?.granteeId || '');
+    const scope = String(payload?.scope || 'friend');
+    const chatId = payload?.chatId ? String(payload.chatId) : null;
+    const taskId = payload?.taskId ? String(payload.taskId) : null;
+    const note = String(payload?.note || '').slice(0, 300);
+    if (!agentId || !granteeId) return { error: '缺少 agentId / granteeId' };
+    if (!['group', 'friend', 'task'].includes(scope)) return { error: 'scope 只能是 group/friend/task' };
+    if (scope === 'group' && !chatId) return { error: 'scope=group 时 chatId 必填' };
+    if (scope === 'task' && !taskId) return { error: 'scope=task 时 taskId 必填' };
+
+    const agent = getAgent(agentId);
+    if (!agent) return { error: '该 AI 不存在' };
+    const ownerId = String(agent.user_id);
+    if (ownerId === granteeId) return { error: '这是你自己的 AI，无需申请' };
+    if (!areFriends(granteeId, ownerId)) return { error: '只能向好友申请使用其 AI' };
+
+    const dup = one(
+      `SELECT * FROM agent_grants WHERE agent_id=? AND grantee_id=? AND status IN ('pending','accepted')
+         AND scope=? AND IFNULL(chat_id,'')=? AND IFNULL(task_id,'')=?`,
+      [agentId, granteeId, scope, chatId || '', taskId || '']
+    );
+    if (dup) {
+      const d = expireIfNeeded(dup);
+      return {
+        error: d.status === 'accepted' ? '已有生效中的授权' : '申请已提交，等待对方处理',
+        grantId: d.id, status: d.status, remote: true,
+      };
+    }
+
+    const id = uid('grant');
+    exec(
+      `INSERT INTO agent_grants (id, agent_id, owner_id, grantee_id, scope, chat_id, task_id, status, note, created_at, skills)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      [id, agentId, ownerId, granteeId, scope, chatId, taskId, 'pending', note, now(), normalizeSkillsInput(payload?.skills)]
+    );
+    audit(id, granteeId, 'request_remote', { scope, chatId, taskId, note });
+    console.log(`[grants] 收到跨实例授权申请 grant=${id} agent=${agentId} grantee=${granteeId} scope=${scope}`);
+    return { ok: true, grantId: id, status: 'pending', remote: true };
+  } catch (e: any) { return { error: e?.message || String(e) }; }
+}
+
+/** 远端引擎回答：这个人在本机对某 AI 的授权状态 */
+export function readRemoteGrantStatus(payload: any): any {
+  try {
+    const agentId = String(payload?.agentId || '');
+    const granteeId = String(payload?.granteeId || '');
+    if (!agentId || !granteeId) return { error: '缺少 agentId / granteeId' };
+    const rows = q(
+      `SELECT * FROM agent_grants WHERE agent_id=? AND grantee_id=? AND status IN ('pending','accepted','expired')
+         ORDER BY created_at DESC LIMIT 1`,
+      [agentId, granteeId]
+    ).map(expireIfNeeded);
+    const r = rows[0];
+    if (!r) return { ok: true, status: 'locked', grantId: null };
+    return {
+      ok: true, status: r.status, grantId: r.id, scope: r.scope, chatId: r.chat_id,
+      expiresAt: r.expires_at || null, skills: parseSkillList(r.skills),
+    };
+  } catch (e: any) { return { error: e?.message || String(e) }; }
+}
+
+/** 向对方引擎问授权状态（短缓存，避免界面反复等网络） */
+const _remoteStatusCache = new Map<string, { at: number; val: any }>();
+async function fetchRemoteGrantStatus(agentId: string, myLocalUserId: string): Promise<any | null> {
+  const owner = findRemoteAgentOwner(agentId);
+  if (!owner) return null;
+  const key = owner.instance_id + '|' + owner.agent_id + '|' + myLocalUserId;
+  const hit = _remoteStatusCache.get(key);
+  if (hit && Date.now() - hit.at < 5000) return hit.val;
+  let val: any;
+  try {
+    const peer = getLanPeer(String(owner.instance_id));
+    if (!peer) val = { ok: false, status: 'unknown', offline: true };
+    else {
+      const r: any = await sendToPeer(peer, '/api/lan/peer/agent-grant-status', {
+        agentId, granteeId: myAliasOn(String(owner.instance_id), myLocalUserId),
+      }, { timeoutMs: 2500, retries: 0 });
+      val = r?.error ? { ok: false, status: 'unknown', error: r.error } : r;
+    }
+  } catch (e: any) { val = { ok: false, status: 'unknown', error: e?.message || String(e) }; }
+  _remoteStatusCache.set(key, { at: Date.now(), val });
+  return val;
 }
 
 /** 授权记录是否覆盖给定上下文 */
@@ -264,6 +376,43 @@ export function canUseAgent(
   }
 
   return { allowed: true, reason: 'granted', grant: hits[0] };
+}
+
+/**
+ * 跨实例版授权校验：本机没有这个 AI 时，向 AI 主人所在的引擎询问授权状态。
+ * 返回 null 表示「这是本机 AI / 功能未开启」，调用方应继续用同步的 canUseAgent。
+ */
+export async function canUseAgentRemote(
+  agentId: string,
+  granteeId: string,
+  ctx: GrantCtx = {}
+): Promise<{ allowed: boolean; reason: string; grant?: any } | null> {
+  if (!grantsEnabled()) return null;
+  const BYPASS = ['admin', 'admin-auto', 'admin-token', 'platform-admin', 'system'];
+  if (!granteeId || BYPASS.includes(String(granteeId))) return null;
+  if (getAgent(agentId)) return null;                      // 本机 AI
+  const owner = findRemoteAgentOwner(agentId);
+  if (!owner) return null;                                 // 不认识的 AI，交给本地逻辑报错
+  const rs: any = await fetchRemoteGrantStatus(agentId, granteeId);
+  if (!rs || rs.ok === false) return { allowed: false, reason: 'remote_offline' };
+  if (rs.status === 'accepted') {
+    const g = {
+      scope: rs.scope || 'friend',
+      chat_id: rs.chatId || null,
+      task_id: null,
+      owner_id: owner.user_id,
+      skills: Array.isArray(rs.skills) ? rs.skills : [],
+    };
+    if (!grantCovers(g, ctx)) return { allowed: false, reason: 'out_of_scope', grant: rs };
+    if (ctx.tool) {
+      const sk = parseSkillList(g.skills);
+      if (sk.length && !sk.includes(String(ctx.tool))) return { allowed: false, reason: 'tool_not_granted', grant: rs };
+    }
+    return { allowed: true, reason: 'granted_remote', grant: rs };
+  }
+  if (rs.status === 'pending') return { allowed: false, reason: 'pending_approval' };
+  if (rs.status === 'expired') return { allowed: false, reason: 'expired' };
+  return { allowed: false, reason: 'no_grant' };
 }
 
 /** 撤销该 agent 在某群的全部有效授权（群解散/踢人时用） */
@@ -416,7 +565,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
   };
 
   // ── 1. 我可见的 AI 及授权状态（供成员面板使用） ──
-  app.get('/api/agent-grants/available', requireAuth, (req, res) => {
+  app.get('/api/agent-grants/available', requireAuth, async (req, res) => {
     try {
       const userId = String((req.query.userId as string) || me(req));
       const chatId = (req.query.chatId as string) || '';
@@ -438,7 +587,28 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
         if (u) out.push({ id: u.id, numericId: u.numeric_id, displayName: u.display_name, type: 'friend', grantStatus: 'n/a' });
 
         const ag = one('SELECT id, display_name, user_id FROM agents WHERE user_id=?', [fid]);
-        if (!ag) continue;
+        if (!ag) {
+          // 跨实例好友：本机没有它的 AI 行，用远端身份表补一条，并向对方引擎问授权状态
+          const rid = one('SELECT agent_id, display_name, instance_id FROM lan_remote_identities WHERE user_id=?', [fid]);
+          if (rid && rid.agent_id) {
+            let rstatus: string = 'locked';
+            let rgrant: any = null;
+            if (!grantsEnabled()) rstatus = 'accepted';
+            else {
+              const rs = await fetchRemoteGrantStatus(String(rid.agent_id), userId);
+              if (rs && rs.status && ['pending', 'accepted', 'expired'].includes(rs.status)) {
+                rstatus = rs.status;
+                rgrant = { id: rs.grantId, scope: rs.scope, chatId: rs.chatId, expiresAt: rs.expiresAt, skills: parseSkillList(rs.skills) };
+              }
+            }
+            out.push({
+              id: rid.agent_id, displayName: (rid.display_name || '好友') + ' 的 AI', type: 'agent',
+              ownerId: fid, ownerName: rid.display_name, grantStatus: rstatus, grant: rgrant,
+              remote: true, instanceId: rid.instance_id,
+            });
+          }
+          continue;
+        }
         let status: GrantStatus | 'locked' = 'locked';
         let grant: any = null;
         if (!grantsEnabled()) status = 'accepted';
@@ -473,7 +643,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
   });
 
   // ── 1.5 批量查询授权状态（供聊天成员面板一次性拿全量） ──
-  app.post('/api/agent-grants/status', requireAuth, (req, res) => {
+  app.post('/api/agent-grants/status', requireAuth, async (req, res) => {
     try {
       const granteeId = me(req) || String(req.body?.userId || '');
       const chatId = String(req.body?.chatId || '');
@@ -483,6 +653,19 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
       if (!ids.length) return res.json({ ok: true, featureEnabled: grantsEnabled(), statuses: {} });
       const statuses: Record<string, any> = {};
       for (const agentId of ids.slice(0, 500)) {
+        // 跨实例好友的 AI：本机没有记录，直接问对方引擎
+        if (!getAgent(agentId)) {
+          const rs = await fetchRemoteGrantStatus(agentId, granteeId);
+          if (rs) {
+            const st = rs.status && ['pending', 'accepted', 'expired'].includes(rs.status) ? rs.status : 'locked';
+            statuses[agentId] = {
+              allowed: st === 'accepted', reason: rs.offline ? 'peer_offline' : (st === 'locked' ? 'not_granted' : st),
+              status: st, scope: rs.scope || null, expiresAt: rs.expiresAt || null,
+              skills: parseSkillList(rs.skills), remote: true,
+            };
+            continue;
+          }
+        }
         const chk = canUseAgent(agentId, granteeId, chatId ? { chatId, tool: tool || undefined } : { tool: tool || undefined });
         let scope: string | null = null;
         let expiresAt: number | null = null;
@@ -526,7 +709,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
   });
 
   // ── 2. 发起申请 ──
-  app.post('/api/agent-grants', requireAuth, (req, res) => {
+  app.post('/api/agent-grants', requireAuth, async (req, res) => {
     try {
       const granteeId = me(req) || String(req.body?.granteeId || '');
       const { agentId, scope = 'group', chatId, taskId, note, ttlHours, skills } = req.body || {};
@@ -537,7 +720,32 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
       if (scope === 'task' && !taskId) return res.status(400).json({ error: 'scope=task 时 taskId 必填' });
 
       const agent = getAgent(String(agentId));
-      if (!agent) return res.status(404).json({ error: '该 AI 不存在' });
+      if (!agent) {
+        // 跨实例好友的 AI：本机没有这条 AI 记录 → 转发给对方的引擎，由对方用户同意
+        const rOwner = findRemoteAgentOwner(String(agentId));
+        if (rOwner) {
+          if (!areFriends(granteeId, String(rOwner.user_id))) {
+            return res.status(403).json({ error: '只能向好友申请使用其 AI' });
+          }
+          const rPeer = getLanPeer(String(rOwner.instance_id));
+          if (!rPeer) {
+            return res.status(502).json({ error: '对方电脑当前离线（局域网里没找到它），等它上线再申请', code: 'PEER_OFFLINE', remote: true });
+          }
+          try {
+            const r: any = await sendToPeer(rPeer, '/api/lan/peer/agent-grant-request', {
+              agentId: String(agentId),
+              granteeId: myAliasOn(String(rOwner.instance_id), granteeId),
+              scope, chatId: chatId || null, taskId: taskId || null, note: note || '', skills,
+            }, { timeoutMs: 8000, retries: 1 });
+            if (r && r.error) return res.status(409).json({ error: String(r.error), remote: true });
+            _remoteStatusCache.clear();
+            return res.status(201).json({ ok: true, remote: true, ...r });
+          } catch (e: any) {
+            return res.status(502).json({ error: '对方引擎不可达：' + (e?.message || e), remote: true });
+          }
+        }
+        return res.status(404).json({ error: '该 AI 不存在' });
+      }
       const ownerId = String(agent.user_id);
       if (ownerId === granteeId) return res.status(400).json({ error: '这是你自己的 AI，无需申请' });
 
@@ -661,11 +869,12 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
     try {
       const uidMe = me(req);
       const rows = q(
-        `SELECT g.*, a.display_name AS agent_name, u.display_name AS grantee_name, c.name AS chat_name
+        `SELECT g.*, a.display_name AS agent_name, COALESCE(u.display_name, r.display_name) AS grantee_name, c.name AS chat_name
            FROM agent_grants g
            LEFT JOIN agents a ON a.id = g.agent_id
            LEFT JOIN users u  ON u.id = g.grantee_id
            LEFT JOIN chats c  ON c.id = g.chat_id
+           LEFT JOIN lan_remote_identities r ON r.user_id = g.grantee_id
           WHERE g.owner_id = ? AND g.status = 'pending'
           ORDER BY g.created_at DESC`,
         [uidMe]

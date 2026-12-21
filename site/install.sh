@@ -218,11 +218,11 @@ ensure_node_mac() {
     fi
     BREW_VER="$(brew --version 2>/dev/null | awk 'NR==1{print $2}')" || true
     ok "Homebrew ${BREW_VER:-已就绪}"
-    if ! brew list --formula node@20 &>/dev/null; then
-        say "📦 通过 Homebrew 安装 Node.js 20 ..."
-        run brew install node@20
+    if ! brew list --formula node@22 &>/dev/null; then
+        say "📦 通过 Homebrew 安装 Node.js 22 ..."
+        run brew install node@22
     fi
-    NODE_OPT_BIN="$(brew --prefix 2>/dev/null)/opt/node@20/bin"
+    NODE_OPT_BIN="$(brew --prefix 2>/dev/null)/opt/node@22/bin"
     case ":$PATH:" in
         *":$NODE_OPT_BIN:"*) ;;
         *) export PATH="$NODE_OPT_BIN:$PATH" ;;
@@ -230,7 +230,7 @@ ensure_node_mac() {
     # 写入 shell 配置，保证新终端也能用
     local rc="$HOME/.zshrc"
     [ "$(basename "${SHELL:-/bin/bash}")" = "bash" ] && rc="$HOME/.bash_profile"
-    if [ -n "${NODE_OPT_BIN:-}" ] && [ "${NODE_OPT_BIN:-}" != "/opt/node@20/bin" ] && ! grep -qs "node@20" "$rc"; then
+    if [ -n "${NODE_OPT_BIN:-}" ] && [ "${NODE_OPT_BIN:-}" != "/opt/node@22/bin" ] && ! grep -qs "node@22" "$rc"; then
         run /bin/sh -c "echo 'export PATH=\"$NODE_OPT_BIN:\$PATH\"' >> '$rc'"
         say "已将 Node 写入 $rc（新终端生效）"
     fi
@@ -238,13 +238,13 @@ ensure_node_mac() {
 
 ensure_node_linux() {
     if command -v apt-get &>/dev/null; then
-        run /bin/sh -c "curl -fsSL https://deb.nodesource.com/setup_20.x | ${SUDO:+$SUDO -E} bash - && $SUDO apt-get install -y nodejs"
+        run /bin/sh -c "curl -fsSL https://deb.nodesource.com/setup_22.x | ${SUDO:+$SUDO -E} bash - && $SUDO apt-get install -y nodejs"
     elif command -v dnf &>/dev/null; then
-        run /bin/sh -c "curl -fsSL https://rpm.nodesource.com/setup_20.x | $SUDO bash - && $SUDO dnf install -y nodejs"
+        run /bin/sh -c "curl -fsSL https://rpm.nodesource.com/setup_22.x | $SUDO bash - && $SUDO dnf install -y nodejs"
     elif command -v yum &>/dev/null; then
-        run /bin/sh -c "curl -fsSL https://rpm.nodesource.com/setup_20.x | $SUDO bash - && $SUDO yum install -y nodejs"
+        run /bin/sh -c "curl -fsSL https://rpm.nodesource.com/setup_22.x | $SUDO bash - && $SUDO yum install -y nodejs"
     elif command -v zypper &>/dev/null; then
-        run $SUDO zypper install -y nodejs20 || run $SUDO zypper install -y nodejs18 || run $SUDO zypper install -y nodejs
+        run $SUDO zypper install -y nodejs22 || run $SUDO zypper install -y nodejs20 || run $SUDO zypper install -y nodejs
     elif command -v pacman &>/dev/null; then
         run $SUDO pacman -S --noconfirm --needed nodejs npm
     else
@@ -252,16 +252,20 @@ ensure_node_linux() {
     fi
 }
 
-if command -v node &>/dev/null && [ "$(node_major)" -ge 18 ]; then
+# better-sqlite3@12.11.1 is a NATIVE module: prebuilt binaries exist ONLY for
+# Node 22/24/25/26 (ABI 127/137/141/147). On Node 18/20/23 prebuild-install 404s
+# and node-gyp takes over -> needs VS C++ Build Tools -> install FAILS.
+node_ok() { case "$(node_major)" in 22|24|25|26) return 0;; *) return 1;; esac; }
+if command -v node &>/dev/null && node_ok; then
     ok "Node.js $(node --version)"
 else
-    say "未检测到 Node.js 18+，开始安装..."
+    say "未检测到可用版本 Node.js 22/24/25/26，开始安装 Node 22..."
     case "$PLATFORM" in
         macOS) ensure_node_mac ;;
         Linux) ensure_node_linux ;;
     esac
     command -v node &>/dev/null || die "Node.js 安装失败，请手动安装: https://nodejs.org"
-    [ "$(node_major)" -ge 18 ] || die "Node.js 版本过低 ($(node --version))，需要 18+"
+    node_ok || die "Node.js 版本不兼容 ($(node --version))，需要 22/24/25/26（better-sqlite3 无此版本预编译二进制）"
     ok "Node.js $(node --version)"
 fi
 
@@ -367,7 +371,24 @@ fi
 # ---- 4. 依赖 ----
 say "📚 安装依赖（首次需要几分钟）..."
 run /bin/sh -c "cd '$INSTALL_DIR' && npm install --no-audit --no-fund --loglevel=error"
-ok "依赖安装完成"
+# Honest verification gates (before this the script printed ok even when the
+# native module failed to load -> user got a broken install with no clue why).
+if [ "$DRY_RUN" = "0" ]; then
+    BS3CHECK="$(cd "$INSTALL_DIR" && node -e "try{require('better-sqlite3');console.log('OK')}catch(e){console.log('ERR:'+e.message)}" 2>&1 || true)"
+    if ! printf '%s' "$BS3CHECK" | grep -q '^OK'; then
+        die "better-sqlite3 原生模块加载失败: $BS3CHECK
+  修复方式: 确认 Node 版本是 22/24/25/26（当前 $(node --version)），然后删除 $INSTALL_DIR/node_modules 重新运行安装脚本。
+  或安装 Xcode Command Line Tools (macOS) / build-essential python3 (Linux) 后再重试。"
+    fi
+    ESBCHECK="$(cd "$INSTALL_DIR" && node -e "try{var e=require('esbuild');e.transformSync('let x=1');console.log('OK')}catch(e){console.log('ERR:'+e.message)}" 2>&1 || true)"
+    if ! printf '%s' "$ESBCHECK" | grep -q '^OK'; then
+        die "esbuild 工具链校验失败: $ESBCHECK
+  修复方式: 删除 $INSTALL_DIR/node_modules 重新运行安装脚本。"
+    fi
+    ok "依赖安装完成（tsx + better-sqlite3 + esbuild 已验证）"
+else
+    ok "依赖安装完成（dry-run 跳过校验）"
+fi
 
 # ---- 4.5 Linux 桌面集成：CLI + 桌面入口 + 图标 ----
 if [ "$PLATFORM" = "Linux" ]; then

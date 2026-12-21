@@ -90,7 +90,7 @@ import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
 import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, type PeerMessage } from './src/core/instance-mesh.js';
-import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, type LanUser } from './src/net/lan-discovery.js';
+import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, announceLanNow, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
 import { LanSocialHub, LAN_SOCIAL_CHANNEL } from './src/net/lan-social.js';
 import { fetchPlatform } from './src/net/platform-fetch.js';
@@ -145,7 +145,7 @@ import { adminAuth } from './src/middleware/admin-auth.js';
 import { jwtAuth, isTrustedLocalSource } from './src/middleware/jwt-auth.js';
 import { metricsMiddleware, renderMetrics, setGauge } from './src/middleware/metrics.js';
 import { createEvaluationRoutes } from './src/routes/evaluation.js';
-import { registerAgentGrantsRoutes, ensureAgentGrantsSchema, migrateLegacyAgentParticipants, startGrantReminders } from './src/routes/agent-grants.js';
+import { registerAgentGrantsRoutes, ensureAgentGrantsSchema, migrateLegacyAgentParticipants, startGrantReminders, createRemoteGrantRequest, readRemoteGrantStatus } from './src/routes/agent-grants.js';
 import { createAgiRoutes } from './src/routes/agi.js';
 import { registerAppConnectRoutes } from './src/routes/app-connect.js';
 import { resolveAvailablePort, setupDemoData, ensureUserSetup } from './src/routes/bootstrap-helpers.js';
@@ -1085,6 +1085,8 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         email, password, displayName: display_name, inviteCode: invite_code,
         agentBinding: agent_binding || 'skip',
       });
+      // FIX-20261220-beacon-refresh: 注册成功立刻广播信标，邻居马上能看到这个新用户
+      try { announceLanNow(); } catch {}
       // 注册成功后自动登录并签发 token，前端无需再次登录
       let tokens: any = {};
       try { tokens = await auth.loginWithEmail(email, password); } catch {}
@@ -1812,14 +1814,38 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   app.get('/api/chats/:id/messages', requireAuth, (req, res) => {
     try {
       // P1-2 修复: 校验调用者是否为该会话参与者
+      // FIX-20261220-group-chat-alias: 群会话有 -human / -agents 两个子会话，裸 langroup-<gid> 自动展开。
       const chatId = req.params.id as string;
       const jwtUser = (req as any).user;
       const uid = String(jwtUser?.sub || jwtUser?.numeric_id || '');
-      const participants = db.getChatParticipants(chatId) || [];
-      const isParticipant = participants.some((p: any) => String(p.user_id) === uid || String(p.agent_id) === uid);
       const isAdmin = (jwtUser?.roles || []).includes('admin');
-      if (!isParticipant && !isAdmin) return res.status(403).json({ error: '无权访问此会话消息' });
-      res.json({ ok: true, messages: db.listMessages(chatId) });
+      const aliasIds: string[] = [chatId];
+      if (/^langroup-/.test(chatId) && !/-(human|agents)$/.test(chatId)) {
+        aliasIds.push(`${chatId}-human`, `${chatId}-agents`);
+      }
+      const isMine = (id: string) => (db.getChatParticipants(id) || []).some(
+        (p: any) => String(p.user_id) === uid || String(p.agent_id) === uid
+      );
+      const mineIds = aliasIds.filter(isMine);
+      if (mineIds.length === 0 && !isAdmin) return res.status(403).json({ error: '无权访问此会话消息' });
+      // 裸群 ID：合并 -human 与 -agents 的消息（按时间排序、按 id 去重），前端拿到的就是「这个群的全部消息」
+      const readIds = mineIds.length ? mineIds : aliasIds.filter((id) => (db.getChatParticipants(id) || []).length > 0);
+      if (readIds.length <= 1) {
+        const only = readIds[0] || chatId;
+        return res.json({ ok: true, chatId: only, messages: db.listMessages(only) });
+      }
+      const seen = new Set<string>();
+      const merged: any[] = [];
+      for (const id of readIds) {
+        for (const m of (db.listMessages(id) || [])) {
+          const key = String((m as any).id || '');
+          if (key && seen.has(key)) continue;
+          if (key) seen.add(key);
+          merged.push(m);
+        }
+      }
+      merged.sort((x: any, y: any) => Number(x.timestamp || 0) - Number(y.timestamp || 0));
+      res.json({ ok: true, chatId: readIds[0], chatIds: readIds, messages: merged });
     }
     catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -3868,10 +3894,14 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       case '/api/lan/peer/friend-accept': return lanSocial.handleFriendAccept(body);
       case '/api/lan/peer/group-invite': return lanSocial.handleGroupInvite(body);
       case '/api/lan/peer/group-message': return lanSocial.handleGroupMessage(body);
+      case '/api/lan/peer/private-message': return lanSocial.handlePrivateMessage(body);
       case '/api/lan/peer/group-mode': return lanSocial.handleGroupMode(body);
+      case '/api/lan/peer/user-lookup': return lanSocial.handleUserLookup(body);
       case '/api/lan/peer/group-member-added': return lanSocial.handleGroupMemberAdded(body);
       case '/api/lan/peer/group-invite-accepted': return lanSocial.handleGroupInviteAccepted(body);
       case '/api/lan/peer/agent-invoke': return await lanSocial.handleAgentInvoke(body);
+      case '/api/lan/peer/agent-grant-request': return createRemoteGrantRequest(body);
+      case '/api/lan/peer/agent-grant-status': return readRemoteGrantStatus(body);
       case '/api/lan/peer/friend-remove': {
         const { userId, friendId } = body || {};
         if (!userId || !friendId) return { error: 'userId/friendId 必填' };
@@ -4086,8 +4116,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         const resolved = target
           ? { sameInstance: String(target.id) !== String(me?.id || ''), isSelf: String(target.id) === String(me?.id || ''), target }
           : { sameInstance: false, isSelf: false, target: undefined };
-        if (resolved.isSelf) return res.status(400).json({ error: '不能添加自己为好友' });
+        // 2026-12-20 修复：跨实例时数字 ID 会撞号（两台实例首个用户都从 10001 起），
+        // 此时按 numericId 在本地查到的"自己"并不是申请目标 → isSelf 必须让位于 remote-instance 判断。
         const _targetRemoteInstance = !!bodyInstanceId && bodyInstanceId !== getLanInstanceId();
+        if (resolved.isSelf && !_targetRemoteInstance) return res.status(400).json({ error: '不能添加自己为好友' });
         if (resolved.sameInstance && resolved.target && me && !_targetRemoteInstance) {
           const r = pairAndCreateRoom({
             sendFriendRequest: (f, t, m) => db.sendFriendRequest(f, t, m),
@@ -4167,12 +4199,19 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   // ── 前端用：群组 ──
   app.post('/api/lan/group-create', requireAuth, async (req, res) => {
     try {
-      const { name, memberNumericIds, chatMode } = req.body || {};
+      const { name, memberNumericIds, memberIds, chatMode } = req.body || {};
       const ownerUserId = lanUserId(req, req.body?.ownerUserId);
       if (!ownerUserId || !name) return res.status(401).json({ error: '未登录或身份无效' });
       const owner = db.getUser(ownerUserId);
       if (!owner) return res.status(401).json({ error: '未登录或身份无效' });
+      // FIX-20261220-group-member-alias: 跨实例数字号必然撞号（各实例数字号/用户号都自 10000 起自增），
+      // 新增 memberIds 支持传跨实例别名 xlan:<instanceId>:<userId>；memberNumericIds 保留做老前端兼容。
+      const aliasRefs: string[] = Array.isArray(memberIds)
+        ? memberIds.filter((x: any) => x !== null && x !== undefined && String(x) !== '').map((x: any) => String(x))
+        : [];
       const nidList: number[] = Array.isArray(memberNumericIds) ? memberNumericIds.map(Number) : [];
+      const refs: Array<string | number> = [...aliasRefs, ...nidList];
+      const hasAlias = aliasRefs.some((r) => r.startsWith('xlan:'));
 
       // 公开部署（单实例几千~几万用户）：所有成员都是本服务器用户时，
       // 直接服务端建群，不依赖 LAN 邻居在线 —— 旧实现会抛「未找到在线邻居」。
@@ -4182,7 +4221,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         const found = nids.map((n) => (db.searchUsers(String(n), 5) as any[]).find((u: any) => Number(u.numeric_id) === n))
           .filter(Boolean)
           .map((u: any) => db.getUser(u.id) || u);
-        if (found.length === nids.length && found.length > 0) {
+        if (!hasAlias && found.length === nids.length && found.length > 0) {
           const g = createSameInstanceGroup(
             {
               createChat: (id, type, ws, nm) => db.createChat(id, type, ws, nm),
@@ -4203,7 +4242,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         console.warn('[group-create] 同实例建群失败，回退 LAN:', e?.message || e);
       }
 
-      const r = await lanSocial.createGroup(ownerUserId, name, nidList, chatMode || 'free');
+      const r = await lanSocial.createGroup(ownerUserId, name, refs.length ? refs : nidList, chatMode || 'free');
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
@@ -4211,10 +4250,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   // P1: 邀请好友加入已有群组
   app.post('/api/lan/group-invite-member', requireAuth, async (req, res) => {
     try {
-      const { groupId, memberNumericIds } = req.body || {};
+      const { groupId, memberNumericIds, memberIds } = req.body || {};
       const byUserId = lanUserId(req, req.body?.userId);
       if (!byUserId || !groupId) return res.status(401).json({ error: '未登录或身份无效' });
-      const r = await lanSocial.inviteToGroup(groupId, byUserId, Array.isArray(memberNumericIds) ? memberNumericIds.map(Number) : []);
+      const r = await lanSocial.inviteToGroup(groupId, byUserId, [...(Array.isArray(memberIds) ? memberIds.map((x: any) => String(x)) : []), ...(Array.isArray(memberNumericIds) ? memberNumericIds.map(Number) : [])]);
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
@@ -4290,9 +4329,30 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     if (verifyLanRequest(req, res) === null) return;
     sendPeerResult(res, lanSocial.handleGroupMessage(req.body));
   });
+  app.post('/api/lan/peer/private-message', (req, res) => {
+    if (verifyLanRequest(req, res) === null) return;
+    sendPeerResult(res, lanSocial.handlePrivateMessage(req.body));
+  });
   app.post('/api/lan/peer/group-mode', (req, res) => {
     if (verifyLanRequest(req, res) === null) return;
     sendPeerResult(res, lanSocial.handleGroupMode(req.body));
+  });
+  // FIX-20261220-group-agentid: 邻居查询本机用户身份（含 agentId）—— 信标为隐私不带 agentId，
+  // 跨实例建群/拉人靠这个入口把群成员 agent_id 落全，否则群里 @ 不到对方智能体。
+  app.post('/api/lan/peer/user-lookup', (req, res) => {
+    if (verifyLanRequest(req, res) === null) return;
+    sendPeerResult(res, lanSocial.handleUserLookup(req.body));
+  });
+  // 跨实例授权申请 / 状态查询（对方电脑来的，走 LAN 鉴权）
+  app.post('/api/lan/peer/agent-grant-request', (req, res) => {
+    if (verifyLanRequest(req, res) === null) return;
+    try { res.json(createRemoteGrantRequest(req.body || {})); }
+    catch (err: any) { res.json({ error: err.message }); }
+  });
+  app.post('/api/lan/peer/agent-grant-status', (req, res) => {
+    if (verifyLanRequest(req, res) === null) return;
+    try { res.json(readRemoteGrantStatus(req.body || {})); }
+    catch (err: any) { res.json({ error: err.message }); }
   });
   app.post('/api/lan/peer/agent-invoke', async (req, res) => {
     if (verifyLanRequest(req, res) === null) return;

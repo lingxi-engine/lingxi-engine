@@ -212,8 +212,17 @@ export function verifyLanRequest(req: any, res: any): string | null {
     return null;
   }
   const secret = getLanSecret();
-  // 兼容原始设计：未配置 LAN_SECRET 时仅校验协议头（开箱即用）；
-  // 若配置了 LAN_SECRET，则强制要求 HMAC 签名 + timestamp + nonce（防重放、防篡改）。
+  if (!secret) {
+    // 2026-12-20 安全加固（fail-closed）：未配置 LAN_SECRET 时默认拒绝跨引擎请求。
+    // 旧行为「仅校验协议头即放行」等于任何人在局域网内加一行 header 就能伪造好友请求 / 群消息 / 智能体调用。
+    // 仅当显式设置 LAN_ALLOW_INSECURE=1（可信内网、临时调试）时才保留不验签直通。
+    if (process.env.LAN_ALLOW_INSECURE === '1') {
+      return (req.headers[FROM_HEADER] as string) || 'unknown';
+    }
+    res.status(403).json({ error: '未配置 LAN_SECRET：已拒绝未签名的跨引擎请求（请在所有引擎设置相同的 LAN_SECRET）' });
+    return null;
+  }
+  // 已配置 LAN_SECRET：强制要求 HMAC 签名 + timestamp + nonce（防重放、防篡改）。
   if (secret) {
     // P1-4: HMAC signature verification instead of plaintext comparison
     const provided = req.headers[SECRET_HEADER];
@@ -247,6 +256,6 @@ export function verifyLanRequest(req: any, res: any): string | null {
     // 签名通过后登记 nonce
     seenNonces.set(nonce as string, Date.now());
   }
-  // 协议头校验通过（无密钥模式）或 HMAC 校验通过（有密钥模式）
+  // 仅 LAN_ALLOW_INSECURE=1 时才会走到这里（无密钥直通）；正常路径已在上面返回或抛 403。
   return (req.headers[FROM_HEADER] as string) || 'unknown';
 }
