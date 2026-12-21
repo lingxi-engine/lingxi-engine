@@ -27,6 +27,19 @@ h1{font-size:32px;margin:40px 0 20px}
 <h1>更新日志</h1>
 
 <div class="version">
+<h2>v2.0.47</h2>
+<div class="date">2026-12-20</div>
+<ul>
+<li>跨实例（多台电脑）社交全链路打通：LAN 发现后双向好友、跨实例私聊/建群/群聊、群里调用对方 AI 回话</li>
+<li>好友 AI 授权跨实例转发：好友的 AI 授权申请自动转发到对方引擎，对方同意后即可拉进群并驱动回话；对方离线给出明确提示</li>
+<li>群会话消息合并读取：裸群 ID 自动展开 -human / -agents 两个子会话（按时间排序去重），跨实例群聊不再漏消息</li>
+<li>跨实例成员别名 xlan:&lt;instanceId&gt;:&lt;userId&gt;：不同实例数字号撞号时不再误判成自己、勾选值不再被 Number() 截断</li>
+<li>注册成功立即广播 LAN 信标，邻居马上能看到新用户</li>
+<li>安装脚本兼容性修复：better-sqlite3 原生模块只支持 Node 22/24/25/26 预编译二进制（Node 18/20 会退到 node-gyp 编译失败）；ARM64 架构识别；Mac/Linux 默认装 Node 22；Windows 启动脚本不再写死路径</li>
+</ul>
+</div>
+
+<div class="version">
 <h2>v2.0.46</h2>
 <div class="date">2026-12-01</div>
 <ul>

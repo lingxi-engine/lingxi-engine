@@ -19,6 +19,23 @@
 - 前端取消按钮 onclick 转义回归（补丁曾丢失反斜杠导致 node --check 失败）
 - 技能文件解析失败不再静默跳过：`auto-skill.ts` 两处 `catch` 补上告警（含文件名与原因），技能文件损坏时可排查
 
+## [2.0.47] - 2026-12-21
+
+跨实例（多台电脑）社交全链路打通 + 安装脚本 Node/ARM64 兼容。发布包 sha256 c63dd7d0191bcedfad79ed63ad25af6a64f88dfbc8bd1bbc2db705b6110a8de7，2,290,174 字节。
+
+### 新增
+- 跨实例好友 AI 授权转发：`POST /api/agent-grants` 遇到远端好友的 AI 时转发到对方引擎建 pending；对方离线返回 `PEER_OFFLINE`
+- `GET /api/agent-grants/available` 用 `lan_remote_identities` 补跨实例好友的 AI 条目
+- `POST /api/agent-grants/status` 本机查不到时直接问对方引擎
+- 群会话消息合并读取：裸 `langroup-<gid>` 自动展开 `-human` / `-agents` 子会话（按时间排序 + 按 id 去重）
+- 注册成功立即广播 LAN 信标（`announceLanNow`）
+
+### 修复
+- 跨实例成员别名 `xlan:<instanceId>:<userId>`：各实例数字号撞号不再误判成自己，勾选值不再被 `Number()` 截断
+- 安装脚本兼容性：better-sqlite3 原生模块只支持 Node 22/24/25/26 预编译二进制（18/20 退到 node-gyp 编译失败）；新增 ARM64 识别；macOS/Linux 默认 Node 22；Windows 启动脚本不再写死路径
+- 打包脚本排除 `.e2e-dual/` `.tmp-probe/` `tmp/` `.eslint-report.json`（包体 3.84MB → 2.29MB）
+- 官网站点根 `install.sh` / `install.ps1` 与 `/public/` 两份同步（站点根那份曾落后两个多月）
+
 ## [2.0.46] - 2026-12-01
 
 P2P 直连崩溃根治 + 排队按会话隔离 + 同实例社交内核 + 跨公网 Mesh 互通。发布包构建自 8662f3b：sha256 56391b1287355e97d2d4f49695fe1e034bb84cbac3853128d1e1ac4bb906e44f，2,052,578 字节。
