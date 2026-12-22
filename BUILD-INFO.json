@@ -1,7 +1,7 @@
 {
     "version":  "2.0.50",
-    "commit":  "6ba7bbc",
-    "buildTime":  "2026-12-22T13:38:20.1522965Z",
+    "commit":  "06367dd",
+    "buildTime":  "2026-12-22T14:06:55.7989463Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
                        "群组管理功能补全：群组标题栏新增「邀请成员 / 退出群组 / 删除群组」三个按钮（lanShowGroupInvite / lanLeaveCurrentGroup / lanDeleteCurrentGroup），复用成员多选面板；i18n 7 种语言补齐 4 个新 key",
