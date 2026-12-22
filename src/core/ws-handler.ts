@@ -4,6 +4,7 @@ import { dispatchDebateSummary, dispatchRoundtableNext, dispatchVoteSummary, dis
 import { Orchestrator, ORCHESTRATOR_DEFAULT_TIMEOUT_MS, type TaskNode } from "./orchestrator.js";
 import type { MessageRouter } from "./router.js";
 import type { SubAgentManager } from "./subagent-manager.js";
+import { steerManager } from "./steer.js";
 
 // === 长任务状态追踪（支持断点续做）===
 interface TaskPlan {
@@ -153,6 +154,18 @@ export function handleWSMessage(
       if (!chatId) { broadcast({ type: "error", message: "stop 需要 chatId" }); break; }
       const stopped = stopGeneration(chatId);
       broadcast({ type: "stop.ack", chatId, stopped });
+      break;
+    }
+
+    case "steer": {
+      // 2026-12-21 追平项 5：mid-turn steering —— AI 干活中途改方向，不用先停再重说。
+      // { type: 'steer', chatId, steerType?: 'redirect'|'supplement'|'priority'|'cancel', message }
+      const { chatId, steerType, message } = event;
+      if (!chatId || !message) { broadcast({ type: "error", message: "steer 需要 chatId 和 message" }); break; }
+      const allowed = ['redirect', 'supplement', 'priority', 'cancel'];
+      const st = allowed.includes(String(steerType)) ? String(steerType) : 'supplement';
+      steerManager.send(String(chatId), st as any, String(message));
+      broadcast({ type: "steer.ack", chatId: String(chatId), steerType: st });
       break;
     }
 

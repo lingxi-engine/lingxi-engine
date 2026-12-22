@@ -467,7 +467,8 @@ export const db = {
   syncAgentToPrivateChats: (userId: string) => syncAgentToPrivateChats(userId),
 
   // Messages
-  listMessages: (chatId: string, limit?: number) => listMessages(chatId, limit),
+  listMessages: (chatId: string, limit?: number, before?: { timestamp: number; id: string }) => listMessages(chatId, limit, before),
+  countMessages: (chatId: string) => countMessages(chatId),
 };
 
 // 兼容旧代码的 DB 类
@@ -514,7 +515,8 @@ export class DB {
   
   // Messages
   addMessage(msg: any) { return addMessage(msg); }
-  listMessages(chatId: string, limit?: number) { return listMessages(chatId, limit); }
+  listMessages(chatId: string, limit?: number, before?: { timestamp: number; id: string }) { return listMessages(chatId, limit, before); }
+  countMessages(chatId: string) { return countMessages(chatId); }
   searchMessages(q: string, opts?: { chatId?: string; chatIds?: string[]; limit?: number }) { return searchMessages(q, opts); }
   getRecentMessages(agentId: string, limit?: number) { return getRecentMessages(agentId, limit); }
   messageExists(msgId: string) { return messageExists(msgId); }
@@ -1416,11 +1418,29 @@ export function addMessage(msg: DBMessage) {
   markDirty();
 }
 
-export function listMessages(chatId: string, limit = 100): Array<{ id: string; chatId: string; sender_type: string; senderId: string; content: string; type: string; replyTo?: string; timestamp: number; metadata?: string }> {
+type DBMessageRow = { id: string; chatId: string; sender_type: string; senderId: string; content: string; type: string; replyTo?: string; timestamp: number; metadata?: string };
+
+export function listMessages(chatId: string, limit = 100, before?: { timestamp: number; id: string }): Array<DBMessageRow> {
   if (!_db) return [];
+  // 2026-12-21: 游标分页（keyset）。旧实现只有一个「取最近 N 条」的入口，
+  // 调用方想要更早的历史就只能整段拉大 limit 再自己截，无法按 token 预算增量回溯。
+  // 游标用 (timestamp, id) 双键：同一毫秒内可能有多条消息，只比 timestamp 会漏/重。
+  // 语义：before 为空 = 最近一页；给了 before = 严格早于该游标的更早一页。
+  if (before) {
+    return cachedPrepare(
+      `SELECT * FROM messages WHERE chat_id = ? AND (timestamp < ? OR (timestamp = ? AND id < ?)) ORDER BY timestamp DESC, id DESC LIMIT ?`
+    ).all(chatId, before.timestamp, before.timestamp, before.id, limit).reverse() as DBMessageRow[];
+  }
   return cachedPrepare(
-    `SELECT * FROM messages WHERE chat_id = ? ORDER BY timestamp DESC LIMIT ?`
-  ).all(chatId, limit).reverse() as Array<{ id: string; chatId: string; sender_type: string; senderId: string; content: string; type: string; replyTo?: string; timestamp: number; metadata?: string }>;
+    `SELECT * FROM messages WHERE chat_id = ? ORDER BY timestamp DESC, id DESC LIMIT ?`
+  ).all(chatId, limit).reverse() as DBMessageRow[];
+}
+
+/** 该会话的消息总数（用于判断是否还有更早历史） */
+export function countMessages(chatId: string): number {
+  if (!_db) return 0;
+  const row = cachedPrepare(`SELECT COUNT(*) AS c FROM messages WHERE chat_id = ?`).get(chatId) as any;
+  return row?.c || 0;
 }
 
 /** 按关键字搜索消息（LIKE 模糊匹配，可按会话过滤），按时间正序返回 */

@@ -89,6 +89,7 @@ import { MessageRouter } from './src/core/router.js';
 import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
+import { steerManager } from './src/core/steer.js';
 import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, type PeerMessage } from './src/core/instance-mesh.js';
 import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, announceLanNow, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
@@ -112,6 +113,7 @@ import { errorHandler, notFoundHandler } from './src/http/error.js';
 import { registerV17Routes } from './src/routes-v1.7.js';
 import { SessionManager } from './src/core/session-manager.js';
 import { SubAgentManager } from './src/core/subagent-manager.js';
+import { listLedger, listLedgerDays, findLedger, ledgerStats } from './src/core/subagent-ledger.js';
 import { TelegramAdapter, type TelegramConfig } from './src/channels/telegram.js';
 import { DiscordAdapter } from './src/channels/discord.js';
 import { SlackAdapter } from './src/channels/slack.js';
@@ -137,13 +139,20 @@ import * as auth from './src/auth/index.js';
 import { registrationOpen, registrationClosedReply } from './src/auth/registration-gate.js';
 import { issueWsTicket, consumeWsTicket, WS_TICKET_TTL_MS } from './src/auth/ws-ticket.js';
 import { initGoalTrackerTable, GoalTracker, type ProjectGoal } from './src/core/goal-tracker.js';
+// 2026-12-21 追平项 4：把「目标闭环自治执行引擎 v2.0」接进生产。
+// 之前 goal-executor / context-roller / task-store / watchdog 全是 NOT-WIRED（零引用），
+// 设计文档里的「几十小时长任务 / 断点续传 / 验收裁判 / 看门狗」是纸面的。
+import { GoalExecutor } from './src/core/goal-executor.js';
+import { Watchdog } from './src/core/watchdog.js';
+import { TaskStore } from './src/core/task-store.js';
+import { ContextRoller } from './src/core/context-roller.js';
 import './src/core/mesh-security.js';
 import { OutcomeTracker } from './src/core/outcome-tracker.js';
 import { dataDir as resolveDataDir } from './src/core/paths.js';
 import { PushNotificationManager } from './src/core/push.js';
 import { adminAuth } from './src/middleware/admin-auth.js';
 import { jwtAuth, isTrustedLocalSource } from './src/middleware/jwt-auth.js';
-import { metricsMiddleware, renderMetrics, setGauge } from './src/middleware/metrics.js';
+import { metricsMiddleware, renderMetrics, setGauge, inc, observe } from './src/middleware/metrics.js';
 import { createEvaluationRoutes } from './src/routes/evaluation.js';
 import { registerAgentGrantsRoutes, ensureAgentGrantsSchema, migrateLegacyAgentParticipants, startGrantReminders, createRemoteGrantRequest, readRemoteGrantStatus } from './src/routes/agent-grants.js';
 import { createAgiRoutes } from './src/routes/agi.js';
@@ -644,6 +653,22 @@ async function main() {
       });
     } catch { /* ignore */ }
   });
+  // 2026-12-22: 可观测指标接线 —— 子代理/协作/Agent 间消息的计数与耗时进 /metrics
+  subAgentManager.setMetricsHandler((kind: string, labels?: Record<string, string>, durationMs?: number) => {
+    try {
+      if (kind === 'subagent.done') {
+        inc('lingxi_subagent_total', labels || {});
+        if (durationMs) observe('lingxi_subagent_duration_ms', durationMs, { model: labels?.model || '', status: labels?.status || '' });
+      } else if (kind === 'collab.start') {
+        inc('lingxi_collab_sessions_total', { ...(labels || {}), event: 'start' });
+      } else if (kind === 'collab.done') {
+        inc('lingxi_collab_sessions_total', { ...(labels || {}), event: 'done' });
+        if (durationMs) observe('lingxi_collab_duration_ms', durationMs, { mode: labels?.mode || '', status: labels?.status || '' });
+      } else if (kind === 'agent.msg') {
+        inc('lingxi_agent_messages_total', labels || {});
+      }
+    } catch { /* 指标失败绝不影响主流程 */ }
+  });
   // v2.0.22: 把子代理工具调用广播出去，修复多 Agent(agent.task) 场景 bench steps=0 的度量缺陷
   subAgentManager.setProgressHandler((task: any, step: string, _status: string, output?: string) => {
     // v2.8.x FIX-SUBAGENT-THINK: 子代理思考过程实时推给前端。主回复路径走 agent.streaming.think
@@ -973,6 +998,14 @@ app.use(express.static(join(process.cwd(), 'web')));
     setGauge('lingxi_agents', manager.list().length);
     setGauge('lingxi_ws_connections', clients.size);
     setGauge('lingxi_memory_rss_bytes', process.memoryUsage().rss);
+    // 2026-12-22: 子代理/协作的实时 gauge（计数由 setMetricsHandler 注入的 inc/observe 维护）
+    try {
+      const st = subAgentManager.stats();
+      setGauge('lingxi_subagents_active', st.subagents.active);
+      setGauge('lingxi_subagents_running', st.subagents.running);
+      setGauge('lingxi_collab_sessions_active', st.collabs.inMemory);
+      setGauge('lingxi_collab_sessions_running', st.collabs.running);
+    } catch { /* ignore */ }
     res.type('text/plain; version=0.0.4; charset=utf-8').send(renderMetrics());
   });
   app.get('/api/health', (_req, res) => {
@@ -2629,7 +2662,56 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     try {
       const id = String(req.params.id);
       if (!GoalTracker.get(id)) return res.status(404).json({ error: '目标不存在' });
+      // 2026-12-21 追平项 4：删除目标前先停掉执行引擎（否则后台监督循环还在跑，对着已删目标空转）
+      try { if (GoalExecutor.isRunning(id)) GoalExecutor.stop(id); } catch { /* ignore */ }
+      try { TaskStore.remove(id); } catch { /* ignore */ }
+      try { ContextRoller.clear(id); } catch { /* ignore */ }
       GoalTracker.remove(id);
+      res.json({ ok: true });
+    } catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
+  // ── 2026-12-21 追平项 4：GoalExecutor v2 闭环自治执行引擎 API ──
+  // 之前 goal-executor.ts 零引用（NOT-WIRED），设计文档里的「几十小时长任务 / 断点续传 /
+  // 验收裁判 / 看门狗」全是纸面的。这几个端点是它的正式入口。
+  app.get('/api/goals/:id/exec', requireAuth, (req, res) => {
+    try {
+      const id = String(req.params.id);
+      if (!GoalTracker.get(id)) return res.status(404).json({ error: '目标不存在' });
+      const status = GoalExecutor.getStatus(id);
+      const checkpoint = TaskStore.load(id);
+      res.json({ ok: true, status, checkpoint, watchdog: Watchdog.snapshot().filter(h => h.goalId === id) });
+    } catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
+  app.post('/api/goals/:id/exec', requireAuth, (req, res) => {
+    try {
+      const id = String(req.params.id);
+      const goal = GoalTracker.get(id);
+      if (!goal) return res.status(404).json({ error: '目标不存在' });
+      ensureGoalExecutorInited();
+      const forceComplete = req.body?.forceComplete === true || GoalExecutor.isForceCompleteMode();
+      // 绑定会话：projectId 若是 'default' 之类，交给 GoalExecutor 自己解析（回退最近会话）
+      try {
+        if (!TaskStore.load(id)) TaskStore.create(id, goal.title, [], { forceComplete });
+      } catch { /* ignore */ }
+      const started = GoalExecutor.start(goal, 0, forceComplete);
+      res.json({ ok: started, started, status: GoalExecutor.getStatus(id) });
+    } catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
+  app.post('/api/goals/:id/stop', requireAuth, (req, res) => {
+    try {
+      const id = String(req.params.id);
+      const stopped = GoalExecutor.stop(id);
+      res.json({ ok: stopped, stopped, status: GoalExecutor.getStatus(id) });
+    } catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
+  app.post('/api/goals/resume-all', requireAuth, (_req, res) => {
+    try {
+      ensureGoalExecutorInited();
+      GoalExecutor.resumeAll();
       res.json({ ok: true });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -2666,6 +2748,33 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   app.use('/api', authIfMatch(/^\/upload(\/|$)/), createUploadRoutes({ db, dataDir } as any));
 
   // ── GoalTracker.onGoalStarted: 任务监控/AI自动执行 ──
+  // 2026-12-21 追平项 4：从 v1「单次注入 prompt」升级为 v2「闭环自治执行引擎」。
+  //   v1 旧实现：拼一段 prompt 注入会话 → processUserMessage 调一次 generateReply 就结束，
+  //   无监督循环 / 无验收裁判 / 无断点续传 / 无看门狗。
+  //   v2 新实现：GoalExecutor（Supervisor + Executor + Verifier）+ ContextRoller + TaskStore + Watchdog。
+  //   默认开关：GOAL_EXECUTOR_V2=1 才走 v2（可回滚）；未设置时保留 v1 行为不破坏现有用户。
+  //   但 GoalExecutor.init 始终注入依赖 —— 这样 /api/goals/:id/exec 手动启动也能用。
+  let _goalExecutorInited = false;
+  const ensureGoalExecutorInited = (): void => {
+    if (_goalExecutorInited) return;
+    _goalExecutorInited = true;
+    GoalExecutor.init(router, broadcast);
+    // 看门狗：心跳超时（默认 5 分钟无心跳）判定卡死 → 从 checkpoint 断点续跑
+    Watchdog.init((goalId: string) => {
+      console.warn(`[GoalExecutor] Watchdog 判定目标 ${goalId} 卡死，尝试断点续跑`);
+      const cp = TaskStore.load(goalId);
+      const goal = GoalTracker.get(goalId);
+      if (!goal) { console.warn(`[GoalExecutor] 目标 ${goalId} 已不存在，跳过续跑`); return; }
+      const resumeRound = Math.max(0, (cp?.round || 1) - 1);
+      try { GoalExecutor.start(goal, resumeRound, cp?.forceComplete); } catch (e: any) {
+        console.error(`[GoalExecutor] Watchdog 续跑失败:`, e?.message || e);
+      }
+    });
+    Watchdog.start();
+    console.log('[GoalExecutor] v2 闭环自治执行引擎已注册（GoalExecutor + Watchdog + TaskStore + ContextRoller）');
+  };
+  ensureGoalExecutorInited();
+
   GoalTracker.onGoalStarted = (goal: ProjectGoal) => {
     // 从 projectId 提取 chatId（格式: project-<chatId> 或 default）
     let chatId: string | null = goal.projectId.startsWith('project-') ? goal.projectId.slice(8) : null;
@@ -2682,6 +2791,22 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     if (!chatId) {
       console.log(`[GoalTracker] 目标 "${goal.title}" 已开始，但未绑定会话 (projectId=${goal.projectId})`);
       return;
+    }
+
+    // ── v2 闭环引擎（GOAL_EXECUTOR_V2=1 开启）──
+    const goalV2On = ['1', 'true', 'yes', 'on'].includes(String(process.env.GOAL_EXECUTOR_V2 || '').trim().toLowerCase());
+    if (goalV2On) {
+      ensureGoalExecutorInited();
+      try {
+        // 绑定会话：把 projectId 改成 project-<chatId>，让 GoalExecutor.resolveChatId 能找回会话
+        goal.projectId = `project-${chatId}`;
+        TaskStore.create(goal.id, goal.title, [], { forceComplete: GoalExecutor.isForceCompleteMode() });
+        const started = GoalExecutor.start(goal);
+        console.log(`[GoalTracker] 目标 "${goal.title}" → GoalExecutor v2 ${started ? '已启动' : '启动失败'} (chat=${chatId})`);
+        return;
+      } catch (e: any) {
+        console.error('[GoalTracker] GoalExecutor v2 启动失败，回退 v1:', e?.message || e);
+      }
     }
     const msgId = `goal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     // 自主执行指令：AI 必须持续工作直到验收标准全部满足
@@ -2774,6 +2899,27 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
+  // ── 2026-12-21 追平项 5：mid-turn steering HTTP 入口（WS 的 steer 指令走同一个队列）──
+  // AI 正在干活（工具循环）时，用户可以中途改方向/补说明/叫停，不必先点停止再重说。
+  app.post('/api/chats/:id/steer', requireAuth, (req, res) => {
+    try {
+      const chatId = String(req.params.id);
+      const message = String(req.body?.message || '').trim();
+      if (!message) return res.status(400).json({ error: 'message 必填' });
+      const steerType = ['redirect', 'supplement', 'priority', 'cancel'].includes(String(req.body?.type))
+        ? String(req.body?.type) : 'supplement';
+      steerManager.send(chatId, steerType as any, message);
+      res.json({ ok: true, chatId, type: steerType, pending: steerManager.getPending(chatId).length });
+    } catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
+  app.get('/api/chats/:id/steer', requireAuth, (req, res) => {
+    try {
+      const chatId = String(req.params.id);
+      res.json({ ok: true, chatId, pending: steerManager.getPending(chatId) });
+    } catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
   app.delete('/api/subagents/:id', requireAuth, (req, res) => {
     try {
       const ok = subAgentManager.kill(String(req.params.id));
@@ -2818,6 +2964,36 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   app.post('/api/subagents/collab/:id/cancel', requireAuth, (req, res) => {
     try { res.json({ ok: subAgentManager.killCollab(String(req.params.id)) }); }
     catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
+  // ── 2026-12-22: 子代理/协作 可观测性 API（可观测 + 落盘查询）──
+  // 实时态：内存里的 running/active 计数；历史态：data/ledger/*.jsonl（跨重启可查）
+  app.get('/api/observability/subagents', requireAuth, (req, res) => {
+    try {
+      const day = String(req.query.day || '');
+      const limit = Math.min(Math.max(parseInt(String(req.query.limit || '50'), 10) || 50, 1), 500);
+      res.json({
+        ok: true,
+        live: subAgentManager.stats(),
+        ledger: {
+          subagents: listLedger('subagent', { limit, day: day || undefined }),
+          collabs: listLedger('collab', { limit, day: day || undefined }),
+          agentMessages: listLedger('msg', { limit, day: day || undefined }),
+          days: { subagent: listLedgerDays('subagent'), collab: listLedgerDays('collab'), msg: listLedgerDays('msg') },
+          storage: ledgerStats(),
+        },
+      });
+    } catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
+  app.get('/api/observability/ledger/:kind/:id', requireAuth, (req, res) => {
+    try {
+      const kind = String(req.params.kind);
+      if (!['subagent', 'collab', 'msg'].includes(kind)) return res.status(400).json({ error: 'kind 必须是 subagent/collab/msg' });
+      const rec = findLedger(kind as any, String(req.params.id));
+      if (!rec) return res.status(404).json({ error: '记录不存在（可能未落盘或已被清理）' });
+      res.json({ ok: true, record: rec });
+    } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
   // ── P1-4: Telegram 状态 API ──

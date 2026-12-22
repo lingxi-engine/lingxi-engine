@@ -10,6 +10,7 @@
  */
 
 import { runToolsLoop } from "../tools/executor.js";
+import { appendLedger } from './subagent-ledger.js';
 
 
 export interface SubAgentTask {
@@ -30,6 +31,7 @@ export interface SubAgentTask {
   agentIdForTools?: string;
   skills?: string[];        // v2.0.24: 子代理独立技能集（优先于父 Agent 技能）
   role?: string;            // v2.0.24: 子代理角色/persona 描述
+  toolCallCount?: number;   // 2026-12-22: 本任务工具调用次数（可观测）
   onProgress?: (step: string, status: string, output?: string) => void;
   // v2.0: 子代理间消息历史
   messageHistory?: AgentMessage[];
@@ -149,6 +151,25 @@ export class SubAgentManager {
   // v2.0.22: 全局进度回调（用于把子代理内部工具调用回传父级，修 G6 steps=0）
   private onGlobalProgress: ((task: SubAgentTask, step: string, status: string, output?: string) => void) | null = null;
 
+  // 2026-12-22: 可观测计数（给 /metrics 用；进程内累计，重启归零）
+  private statSpawned = 0;
+  private statRunning = 0;
+  private statCompleted = 0;
+  private statFailed = 0;
+  private statCancelled = 0;
+  private collabStatRunning = 0;
+  private collabStatCompleted = 0;
+  private collabStatFailed = 0;
+  private collabStatCancelled = 0;
+  // 2026-12-22: 终态计数去重（同 id 只记一次）+ 可选的指标回调（index.ts 注入，写 Prometheus）
+  private countedResults = new Set<string>();
+  private onMetrics: ((kind: string, labels?: Record<string, string>, durationMs?: number) => void) | null = null;
+
+  /** 2026-12-22: 注入指标回调（index.ts 用 metrics.ts 的 inc/observe 实现） */
+  setMetricsHandler(fn: ((kind: string, labels?: Record<string, string>, durationMs?: number) => void) | null): void {
+    this.onMetrics = fn;
+  }
+
   // v2.0: Agent 间消息系统
   private agentMessages = new Map<string, AgentMessage[]>();  // agentId -> 消息队列
   private messageHandlers = new Map<string, AgentMessageHandler>();  // agentId -> 处理器
@@ -230,6 +251,8 @@ export class SubAgentManager {
 
     const _userProgress = opts.onProgress;
     task.onProgress = (step: string, status: string, output?: string) => {
+      // 2026-12-22: 工具调用次数计数（可观测：每个子代理调了几次工具）
+      if (step === 'tool_call') task.toolCallCount = (task.toolCallCount || 0) + 1;
       // v2.8.x FIX-SUBAGENT-THINK: 思考过程累积到 task.reasoning —— 之前子代理的 reasoning_content
       //   被直接丢弃（runToolsLoop 没传 onThink、纯文本模式只取 content），前端完全看不到子代理在想什么
       if (step === 'think' && output) task.reasoning = (task.reasoning || '') + output;
@@ -237,6 +260,8 @@ export class SubAgentManager {
       try { if (this.onGlobalProgress) this.onGlobalProgress(task, step, status, output); } catch { /* ignore */ }
     };
     this.tasks.set(taskId, task);
+    this.statSpawned++;
+    this.statRunning++;
     this.executeTask(task).catch(err => {
       console.error(`[SubAgent] ${taskId} 执行异常:`, err.message);
     });
@@ -366,6 +391,29 @@ export class SubAgentManager {
     this.agentMessages.get(toAgentId)!.push(msg);
     msg.status = 'delivered';
 
+    // 2026-12-22 可观测：Agent 间协作消息落盘（who 问 who 什么、耗时多少、成没成）
+    const startedAt = Date.now();
+    const writeMsgRecord = (ok: boolean, error?: string) => {
+      try {
+        appendLedger('msg', {
+          id: msgId,
+          from: fromAgentId,
+          to: toAgentId,
+          type: msg.type,
+          contentPreview: (content || '').slice(0, 300),
+          taskId: opts?.taskId,
+          replyTo: opts?.replyTo,
+          ok,
+          error: error || undefined,
+          durationMs: Date.now() - startedAt,
+          timestamp: msg.timestamp,
+        });
+      } catch { /* ignore */ }
+    };
+    if (this.onMetrics) {
+      try { this.onMetrics('agent.msg', { from: fromAgentId, to: toAgentId, type: msg.type }); } catch { /* ignore */ }
+    }
+
     // 通知监听器
     const listener = this.messageListeners.get(toAgentId);
     if (listener) {
@@ -375,6 +423,7 @@ export class SubAgentManager {
     // 调用目标 Agent 的消息处理器
     const handler = this.messageHandlers.get(toAgentId);
     if (!handler) {
+      writeMsgRecord(false, `Agent ${toAgentId} 未注册消息处理器`);
       return { ok: false, error: `Agent ${toAgentId} 未注册消息处理器`, messageId: msgId };
     }
 
@@ -403,9 +452,11 @@ export class SubAgentManager {
         this.agentMessages.set(fromAgentId, []);
       }
       this.agentMessages.get(fromAgentId)!.push(replyMsg);
+      writeMsgRecord(true);
 
       return { ok: true, reply, messageId: msgId };
     } catch (err: any) {
+      writeMsgRecord(false, err.message);
       return { ok: false, error: err.message, messageId: msgId };
     }
   }
@@ -557,6 +608,41 @@ export class SubAgentManager {
   }
 
   private notifyResult(task: SubAgentTask): void {
+    // 2026-12-22 可观测：状态迁移计数 + 落盘一条终态记录（跨重启可查询）
+    const done = task.status === 'completed' || task.status === 'failed' || task.status === 'timeout';
+    if (done && !this.countedResults.has(task.id)) {
+      this.countedResults.add(task.id);
+      this.statRunning = Math.max(0, this.statRunning - 1);
+      if (task.status === 'completed') this.statCompleted++;
+      else if (task.status === 'failed') this.statFailed++;
+      else this.statFailed++; // timeout 计入失败
+      try {
+        appendLedger('subagent', {
+          id: task.id,
+          parentAgentId: task.parentAgentId,
+          parentChatId: task.parentChatId,
+          objective: (task.objective || '').slice(0, 500),
+          status: task.status,
+          model: task.model,
+          error: task.error || undefined,
+          resultPreview: (task.result || '').slice(0, 300) || undefined,
+          reasoningLen: task.reasoning ? task.reasoning.length : 0,
+          toolCalls: task.toolCallCount || 0,
+          createdAt: task.createdAt,
+          startedAt: task.startedAt,
+          completedAt: task.completedAt,
+          durationMs: task.completedAt && task.startedAt ? task.completedAt - task.startedAt : undefined,
+          timeoutSeconds: task.timeoutSeconds,
+          skillCount: task.skills?.length || 0,
+          role: task.role,
+        });
+      } catch { /* ledger 失败绝不影响主流程 */ }
+      try {
+        // 指标层：有 onResult 时由 index.ts 另行写 subagent.done 计时器；这里写终态计数与耗时
+        const dur = task.completedAt && task.startedAt ? task.completedAt - task.startedAt : 0;
+        if (this.onMetrics) this.onMetrics('subagent.done', { model: task.model || '', status: task.status }, dur);
+      } catch { /* ignore */ }
+    }
     if (this.onResult) {
       try { this.onResult(task); } catch { /* ignore */ }
     }
@@ -592,6 +678,12 @@ export class SubAgentManager {
       status: 'running', createdAt: Date.now(), updatedAt: Date.now(),
       transcript: [], chatId: opts.chatId,
     };
+    // 2026-12-22 可观测：开跑即落一条 running 快照（进程若中途被杀，磁盘上仍有这次协作的起点）
+    this.collabStatRunning++;
+    this.ledgerCollab(session, 'running');
+    if (this.onMetrics) {
+      try { this.onMetrics('collab.start', { mode, models: String(finalModels.length) }); } catch { /* ignore */ }
+    }
     // v2.8.x: onEvent 只挂到本会话。之前 `opts.onEvent || this.collabOnEvent` 会让 HTTP 路径的闭包覆盖全局回调，
     //   LLM 走 collab_task 工具触发时事件全部发到虚空
     if (opts.onEvent) this.collabListeners.set(id, opts.onEvent);
@@ -617,10 +709,69 @@ export class SubAgentManager {
     const s = this.collabSessions.get(id);
     if (!s || s.status !== 'running') return false;
     s.status = 'cancelled'; s.updatedAt = Date.now();
+    // 2026-12-22 可观测：取消也落一条终态 + 计数
+    this.collabStatRunning = Math.max(0, this.collabStatRunning - 1);
+    this.collabStatCancelled++;
+    this.ledgerCollab(s, 'cancelled');
+    if (this.onMetrics) {
+      try { this.onMetrics('collab.done', { mode: s.mode, status: 'cancelled' }, Date.now() - s.createdAt); } catch { /* ignore */ }
+    }
     // v2.8.x: 真正中断——之前只改状态不 abort，后台流程照跑到底，最后还把 cancelled 覆盖成 completed
     try { this.collabControllers.get(id)?.abort(); } catch { /* ignore */ }
     this.emitCollabEvent(s, 'done');
     return true;
+  }
+
+  /**
+   * 2026-12-22: 协作会话落盘（append-only JSONL）。
+   * 终态记录带完整 transcript 摘要 + 每轮耗时/Tokens，供跨重启审计与成本核对。
+   */
+  private ledgerCollab(session: CollabSession, status: string): void {
+    try {
+      appendLedger('collab', {
+        id: session.id,
+        kind: 'collab',
+        mode: session.mode,
+        requestedMode: session.requestedMode,
+        autoReason: session.autoReason,
+        question: (session.question || '').slice(0, 500),
+        models: session.models,
+        rounds: session.rounds,
+        status,
+        chatId: session.chatId,
+        conclusionPreview: session.conclusion ? session.conclusion.slice(0, 300) : undefined,
+        error: session.error || undefined,
+        turns: session.transcript.length,
+        failedTurns: session.transcript.filter(t => t.failed).length,
+        perModelTurns: session.transcript.reduce((acc: Record<string, number>, t) => {
+          acc[t.model] = (acc[t.model] || 0) + 1; return acc;
+        }, {}),
+        durationMs: session.createdAt ? Date.now() - session.createdAt : undefined,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+      });
+    } catch { /* ledger 失败绝不影响主流程 */ }
+  }
+
+  /** 2026-12-22: 可观测快照（给 /api/observability/subagents 用，不落盘） */
+  stats(): Record<string, any> {
+    return {
+      subagents: {
+        active: this.tasks.size,
+        running: this.statRunning,
+        spawned: this.statSpawned,
+        completed: this.statCompleted,
+        failed: this.statFailed,
+      },
+      collabs: {
+        inMemory: this.collabSessions.size,
+        running: this.collabStatRunning,
+        completed: this.collabStatCompleted,
+        failed: this.collabStatFailed,
+        cancelled: this.collabStatCancelled,
+      },
+      agentMessages: this.agentMessages.size,
+    };
   }
 
   private emitCollabEvent(session: CollabSession, type: string, extra?: any): void {
@@ -863,12 +1014,25 @@ export class SubAgentManager {
       if (!session.conclusion) session.conclusion = this.collabTranscriptText(session);
       session.status = 'completed';
       session.updatedAt = Date.now();
+      // 2026-12-22 可观测：终态落盘 + 计数（失败轮次也写进记录，便于定位是哪个模型挂了）
+      this.collabStatRunning = Math.max(0, this.collabStatRunning - 1);
+      this.collabStatCompleted++;
+      this.ledgerCollab(session, 'completed');
+      if (this.onMetrics) {
+        try { this.onMetrics('collab.done', { mode: session.mode, status: 'completed' }, Date.now() - session.createdAt); } catch { /* ignore */ }
+      }
       this.emitCollabEvent(session, 'done');
     } catch (err: any) {
       // 取消后 abort 抛错到这里：保留 cancelled 状态，不要覆盖成 failed
       if (session.status !== 'cancelled') {
         session.status = 'failed';
         session.error = overall.signal.aborted ? '协作整体超时' : (err.message || '协作失败');
+        this.collabStatRunning = Math.max(0, this.collabStatRunning - 1);
+        this.collabStatFailed++;
+        this.ledgerCollab(session, 'failed');
+        if (this.onMetrics) {
+          try { this.onMetrics('collab.done', { mode: session.mode, status: 'failed' }, Date.now() - session.createdAt); } catch { /* ignore */ }
+        }
       }
       session.updatedAt = Date.now();
       this.emitCollabEvent(session, 'done');

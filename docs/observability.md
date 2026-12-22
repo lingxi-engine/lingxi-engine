@@ -23,6 +23,33 @@ Grafana dashboard.
 | `lingxi_ai_prompt_tokens_total` | counter | `model` | Prompt tokens consumed |
 | `lingxi_ai_completion_tokens_total` | counter | `model` | Completion tokens produced |
 | `lingxi_ai_tokens_total` | counter | `model` | Total tokens |
+| `lingxi_subagents_active` | gauge | — | Sub-agents currently held in memory (running + recently finished) |
+| `lingxi_subagents_running` | gauge | — | Sub-agents currently executing |
+| `lingxi_subagent_total` | counter | `model`, `status` | Sub-agent terminal outcomes (completed / failed / timeout) |
+| `lingxi_subagent_duration_ms` | summary (`_sum`/`_count`) | `model`, `status` | Sub-agent wall-clock duration (ms) |
+| `lingxi_collab_sessions_total` | counter | `mode`, `models`, `status` | Multi-agent collab sessions (one per start and per terminal state) |
+| `lingxi_collab_sessions_active` | gauge | — | Collab sessions held in memory (30 min TTL) |
+| `lingxi_collab_sessions_running` | gauge | — | Collab sessions currently executing |
+| `lingxi_collab_duration_ms` | summary (`_sum`/`_count`) | `mode`, `status` | Collab session duration (ms) |
+| `lingxi_agent_messages_total` | counter | `from`, `to`, `type` | Inter-agent messages (`request_agent_help` path) |
+
+## Sub-agent & collab observability (ledger)
+
+Multi-agent activity is **append-only persisted** so it survives restarts and the
+in-memory TTL cleanup (24 h for finished sub-agents, 30 min for collab sessions):
+
+- `data/ledger/subagent-YYYY-MM-DD.jsonl` — one line per terminal sub-agent:
+  `id, parentAgentId, parentChatId, objective, status, model, error, durationMs, toolCalls, reasoningLen, timeoutSeconds`.
+- `data/ledger/collab-YYYY-MM-DD.jsonl` — one line on creation (`running`) and one on
+  terminal state (`completed`/`failed`/`cancelled`): `mode, requestedMode, autoReason, models, rounds,
+  turns, failedTurns, perModelTurns, conclusionPreview, durationMs`.
+- `data/ledger/msg-YYYY-MM-DD.jsonl` — inter-agent messages: `from, to, type, ok, error, durationMs`.
+
+Location is overridable with `LEDGER_DIR`. Files are capped at 8 MB per day; sealed lines
+are never rewritten (crash-safe up to the last line). Query them via:
+
+- `GET /api/observability/subagents?limit=50&day=YYYY-MM-DD` — live counters + recent ledger records for all three kinds.
+- `GET /api/observability/ledger/:kind/:id` — one record by id (`kind` = `subagent` | `collab` | `msg`).
 
 ### Cardinality guard
 
