@@ -13,12 +13,8 @@
 | `src/core/team-manager.ts` | 251 | `TeamManager` | **0** | `bench/tier1-contract.mts:159`（仅字符串清单条目） |
 | `src/auth/platform-bind.ts` | 137 | `ensurePlatformId` / `loginPlatform` / `registerPlatform` / `getPlatformConfig` | **0** | `src/routes/profile.ts:18`（仅注释提及） |
 | `src/core/onboarding.ts` | 188 | `runOnboarding` / `createOnboardingRoutes` | **0** | 无（唯一命中是文件自身） |
-| `src/core/steer.ts` | 70 | `SteerManager` | **0** | 无（全仓 0 命中） |
 | `src/payments/provider.ts` | 99 | `PaymentProvider` / `isPaymentLive` | **0** | `docs/github-archive-strategy-20260927.md`（文档提及） |
-| `src/core/goal-executor.ts` | 546 | `ExecStatus` / `GoalExecutor` | **0** | 无（`index.ts` / `orchestrator.ts` 仅注释提及） |
-| `src/core/task-store.ts` | 229 | `TaskStep` / `TaskCheckpoint` / `TaskStore` | **0** | `src/core/goal-executor.ts`（同为未接线） |
-| `src/core/watchdog.ts` | 136 | `Watchdog` / `writeWatchdogPidFile` / `touchWatchdogAlive` | **0** | `src/core/goal-executor.ts`（同为未接线） |
-| `src/core/context-roller.ts` | 92 | `ContextRoller` | **0** | `src/core/goal-executor.ts`（同为未接线） |
+
 
 ## 一、`src/core/rbac.ts` —— 权限模型双轨制（重点）
 
@@ -67,20 +63,36 @@
 | `src/core/types.ts` | 163 | `archives/deadcode-20261209/core-types.ts` | 现役为 `src/types/index.ts` |
 | `src/core/index.ts` | 12 | `archives/deadcode-20261209/core-index.ts` | 文件自述「旧版主入口 — 已废弃」 |
 
-## 五、目标闭环自治执行引擎 v2.0（4 个模块，待上线）
+## 五、目标闭环自治执行引擎 v2.0（4 个模块，✅ 已于 2026-12-21 接线）
 
-`goal-executor.ts` 及其三个依赖构成一套完整功能（合计 1003 行），文件头均带 `NOT-WIRED` 标记并互相引用，但 **`index.ts` 未 import，也没有任何地方调用 `GoalExecutor.init / start / resumeAll`**。
+`goal-executor.ts` 及其三个依赖（`TaskStore` / `Watchdog` / `ContextRoller`）已于 2026-12-21 接进生产：
 
-生产现状：`index.ts` 里的 `GoalTracker.onGoalStarted` 仍是 v1 简易实现。这是一组「待上线」而非「被遗忘」的代码——**不要按死代码归档**。接线时四个模块要一起接（缺任一则 import 断链），接完后从上表移除这四行。
+- `index.ts` import `GoalExecutor` / `Watchdog` / `TaskStore` / `ContextRoller`；
+  `ensureGoalExecutorInited()` 注入 `router` + `broadcast`，并启动看门狗（心跳超时 → 从 checkpoint 断点续跑）。
+- `GoalTracker.onGoalStarted`：`GOAL_EXECUTOR_V2=1` 时走 v2 闭环引擎（监督循环 + 验收裁判），
+  否则保留 v1 单次注入行为（可回滚）。
+- API：`POST /api/goals/:id/exec`（手动启动）、`GET /api/goals/:id/exec`（状态）、
+  `POST /api/goals/:id/stop`（停止）、`POST /api/goals/resume-all`（批量断点续跑）。
+- 顺带修复：`project_goals` 表此前缺 `exec_status/exec_round/exec_progress/exec_log` 四列
+  （`initGoalTrackerTable` 只建旧列），GoalExecutor 一读就报 `no such column`。
+  现在建表已带列，老库走 `PRAGMA table_info` + `ALTER TABLE` 自动补列。
 
-| 模块 | 角色（按导出名归纳，接线前请通读源码） |
-|---|---|
-| `src/core/goal-executor.ts` | 引擎主体：目标 → 执行步骤 → 状态机（`GoalExecutor` / `ExecStatus`） |
-| `src/core/task-store.ts` | 任务步骤与检查点的存储（`TaskStore` / `TaskStep` / `TaskCheckpoint`） |
-| `src/core/watchdog.ts` | 执行期看门狗：PID 文件写入与存活心跳 |
-| `src/core/context-roller.ts` | 长任务执行期间的上下文滚动（`ContextRoller`） |
+> 历史记录（2026-12-09 ~ 12-21）：这 4 个模块此前带 `NOT-WIRED` 标记、零引用；
+> 旧审计脚本只认 `import '../src/'` 形式的入口，且不知道 `src/platform-server.ts`、
+> `src/mobile/index.ts` 等是独立进程入口，导致「未接线」判定一度失真，
+> 2026-12-11 由 `audit-unreachable-modules.mjs` 补齐。
+> 接线后 `audit:unreachable` 已不再把它们列为未接线模块。
 
-> 登记册此前漏了这 4 个模块：旧审计脚本只认 `import '../src/'` 形式的入口，且不知道 `src/platform-server.ts`、`src/mobile/index.ts` 等是独立进程入口，导致「未接线」判定一度失真。2026-12-11 由 `audit-unreachable-modules.mjs` 补齐。
+## 五又半、mid-turn steering（`src/core/steer.ts`，✅ 已于 2026-12-21 接线）
+
+`SteerManager` 已接进生产：
+
+- 全局单例 `steerManager`（`src/core/steer.ts` 导出）；
+- 写入口：WS 指令 `{ type: 'steer', chatId, steerType, message }`、HTTP `POST /api/chats/:id/steer`；
+- 读入口：`src/tools/executor.ts` 的 `runToolsLoop` 每轮开头 `drain()` 一次
+  （redirect/supplement → 渲染成 user 消息注入上下文；cancel → 立刻收尾）；
+- 顺带新增 `drain()`（一次取走全部）和 `steerCommandsToUserMessage()` 渲染函数；
+- `GET /api/chats/:id/steer` 查看待处理指令。
 
 ## 六、维护约定
 

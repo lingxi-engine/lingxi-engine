@@ -9,6 +9,10 @@
 多智能体协作 auto 模式：按问题特征自动选协作方式，并补齐测试与接线。
 
 ### 新增
+- 子代理/多智能体协作可观测性落盘：`src/core/subagent-ledger.ts`（append-only JSONL，`data/ledger/{subagent,collab,msg}-YYYY-MM-DD.jsonl`，跨重启可查），子代理终态、协作会话终态、Agent 间消息各落一条记录（含 durationMs/turns/perModelTurns/failedTurns/toolCalls）
+- 新增 API：`GET /api/observability/subagents`（实时计数 + 最近台账）、`GET /api/observability/ledger/:kind/:id`（按 id 查一条）
+- `/metrics` 新增 `lingxi_subagent_total` / `lingxi_subagent_duration_ms` / `lingxi_collab_sessions_total` / `lingxi_collab_duration_ms` / `lingxi_agent_messages_total` 及 4 个实时 gauge；`SubAgentManager.stats()` / `setMetricsHandler()` 可测
+- src/tests/subagent-observability.test.ts：10 条测试（落盘/坏行容忍/终态/取消/消息/指标回调/stats）；docs/observability.md 补 §Sub-agent & collab observability
 - collab_task 工具 mode 新增 auto：按问题关键词 + 模型数自动选择 debate/review/orchestrator/pipeline/roundtable/voting，面板显示「(自动)」徽标与选择理由
 - 协作面板取消按钮：killCollab 真正 abort 后台流程，cancelled 状态不再被 completed 覆盖
 - src/tests/collab-auto-mode.test.ts：25 条测试（规则分类 / auto 解析与默认轮次 / 中断 / 事件分发 / 接线守卫）
