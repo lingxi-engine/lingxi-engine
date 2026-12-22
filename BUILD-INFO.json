@@ -1,7 +1,7 @@
 {
     "version":  "2.0.49",
-    "commit":  "bb6a594",
-    "buildTime":  "2026-12-22T02:57:24.3230353Z",
+    "commit":  "eaa424c",
+    "buildTime":  "2026-12-22T06:15:27.2086273Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
                        "群聊 auto 协作模式：pickChatMode() 按话题特征（关键词/长度/问号/多问句）自动选择 debate/review/orchestrator/pipeline/roundtable/voting，并给出选择理由",
