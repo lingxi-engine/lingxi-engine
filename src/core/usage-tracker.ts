@@ -86,6 +86,9 @@ class UsageTrackerClass {
     byType: Record<string, { calls: number; promptTokens: number; completionTokens: number; totalTokens: number }>;
     recent24h: { calls: number; totalTokens: number };
     recent1h: { calls: number; totalTokens: number };
+    /** 20261222: 统计口径提示 —— records 达到上限被裁剪过，累计数只覆盖最近 N 条 */
+    truncated: boolean;
+    maxRecords: number;
     daily: { date: string; calls: number; totalTokens: number }[];
     hourly: { hour: string; calls: number; totalTokens: number }[];
   } {
@@ -155,7 +158,7 @@ class UsageTrackerClass {
       const v = hourlyMap.get(key) || { calls: 0, totalTokens: 0 };
       hourly.push({ hour: key, calls: v.calls, totalTokens: v.totalTokens });
     }
-    return { total, byModel, byType, recent24h, recent1h, daily, hourly };
+    return { total, byModel, byType, recent24h, recent1h, daily, hourly, truncated: this.records.length >= this.maxRecords, maxRecords: this.maxRecords };
   }
 
   /** 获取最近 N 条记录 */

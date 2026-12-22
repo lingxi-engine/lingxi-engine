@@ -3173,6 +3173,7 @@ async function loadProviders() {
             '<div id="addModelMsg-' + esc(p.id) + '" style="font-size:10px;margin-top:4px;min-height:14px"></div>' +
           '</div>' +
           '<div style="font-size:10px;color:var(--text3);margin-top:4px;word-break:break-all">' + esc(p.baseUrl||'') + '</div>' +
+          '<div id="testMsg-' + esc(p.id) + '" style="font-size:10px;margin-top:4px;min-height:14px"></div>' +
           '<div id="editKey-' + esc(p.id) + '" style="display:none;margin-top:6px;padding-top:6px;border-top:1px solid var(--border)">' +
             '<div style="display:flex;gap:4px;align-items:center">' +
               '<input type="password" id="keyInput-' + esc(p.id) + '" placeholder="'+t('settings.newKeyPh')+'" style="flex:1;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:4px 8px;border-radius:4px;font-size:11px">' +
@@ -3184,6 +3185,25 @@ async function loadProviders() {
         '</div>';
       }).join('');
   } catch(e) {}
+}
+// ── 2026-12-22: Provider 连通性测试（调 /api/providers/:id/test）──
+async function testProvider(id) {
+  var msgEl = document.getElementById('testMsg-' + id);
+  if (msgEl) { msgEl.textContent = '测试中…'; msgEl.style.color = 'var(--text3)'; }
+  try {
+    var d = await api('/api/providers/' + encodeURIComponent(id) + '/test', 'POST', {});
+    if (msgEl) {
+      if (d && d.ok) {
+        msgEl.textContent = '✅ 通 · ' + (d.model||'') + ' · ' + (d.latency||0) + 'ms' + (d.hasChoices===false ? ' (返回体无 choices，可能代理异常)' : '');
+        msgEl.style.color = '#4ade80';
+      } else {
+        msgEl.textContent = '❌ 不通 · ' + (d.error || '未知错误');
+        msgEl.style.color = '#ef4444';
+      }
+    }
+  } catch(e) {
+    if (msgEl) { msgEl.textContent = '❌ 请求失败: ' + (e.message || e); msgEl.style.color = '#ef4444'; }
+  }
 }
 function toggleEditKey(id) {
   var el = document.getElementById('editKey-' + id);
@@ -3347,7 +3367,13 @@ async function addProvider() {
   if (!apiKey && !isLocalType) { setMsg(t('settings.errKeyRequired'), '#ef4444'); return; }
   if (!modelsStr) { setMsg(t('settings.errModelRequired'), '#ef4444'); return; }
   const name = document.getElementById('newProviderName').value.trim() || type;
-  const id = type + '-' + Date.now();
+  // 2026-12-22: id 不再拼时间戳（stepfun-1790091645508 这种无意义），改为可读 id：
+  //   type 优先，冲突时追加 -2/-3…
+  var _existing = [];
+  try { var _pd = await api('/api/providers'); _existing = (_pd.providers || []).map(function(x){ return x.id; }); } catch(e) {}
+  var _base = String(type).replace(/[^a-zA-Z0-9_-]/g, '') || 'provider';
+  var id = _base, _n = 1;
+  while (_existing.indexOf(id) >= 0) { _n++; id = _base + '-' + _n; }
   const models = modelsStr.split(',').map(s=>s.trim()).filter(Boolean);
   const urls = { openai:'https://api.openai.com/v1', anthropic:'https://api.anthropic.com/v1', google:'https://generativelanguage.googleapis.com/v1beta/openai', deepseek:'https://api.deepseek.com/v1', openrouter:'https://openrouter.ai/api/v1' };
   try {
@@ -3917,6 +3943,7 @@ async function loadProfile() {
     const userId = u.id || u.sub || '';
     // ── 组装资料数据：本机 /api/profile 优先，云账号回退云平台──
     let name = u.display_name || u.username || t('profile.defaultUser'), idShow = userId, credits = 0, rating = t('common.none'), tokens = 0, calls = 0, createdAt = '-', status = t('profile.online'), ratingsHtml = '';
+    let usageScope = 'global'; // 20261222: usage 统计口径
     let pr = null;
     if (!fromCloud) {
       try { pr = await api('/api/profile?userId=' + encodeURIComponent(userId)); } catch (e) {}
@@ -3930,6 +3957,7 @@ async function loadProfile() {
       rating = pr.ratings?.avgRating ? t('profile.starUnit', {n: Number(pr.ratings.avgRating).toFixed(1)}) : t('common.none');
       tokens = pr.usage?.totalTokens || 0;
       calls = pr.usage?.calls || 0;
+      usageScope = pr.usageScope || 'global'; // 20261222: 'global' = 全局统计，非个人用量
       createdAt = new Date(p.created_at).toLocaleString('zh-CN');
       status = p.status === 'offline' ? t('profile.offline') : t('profile.online');
       if ((pr.ratings?.count || 0) > 0) {
@@ -3969,7 +3997,7 @@ async function loadProfile() {
       '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px">' +
         '<div style="' + cell + '"><div style="' + num + '">' + Number(credits).toLocaleString() + '</div><div style="' + lab + '">' + t('profile.credits') + '</div></div>' +
         '<div style="' + cell + '"><div style="' + num + '">' + esc(rating) + '</div><div style="' + lab + '">' + t('profile.rating') + '</div></div>' +
-        '<div style="' + cell + '"><div style="' + num + '">' + Number(tokens).toLocaleString() + '</div><div style="' + lab + '">' + t('profile.tokenUsage') + '</div></div>' +
+        '<div style="' + cell + '"><div style="' + num + '">' + Number(tokens).toLocaleString() + '</div><div style="' + lab + '">' + t('profile.tokenUsage') + (usageScope === 'global' ? ' <span style="color:#f59e0b" title="该数字为引擎全局统计（所有用户合计），非你个人用量">ⓘ全局</span>' : '') + '</div></div>' +
         '<div style="' + cell + '"><div style="' + num + '">' + Number(calls).toLocaleString() + '</div><div style="' + lab + '">' + t('profile.callCount') + '</div></div>' +
       '</div>' +
       '<div style="font-size:11px;color:var(--text2);margin-bottom:12px">' + t('profile.registeredAt', {time: esc(createdAt)}) + '</div>' +
@@ -4011,15 +4039,34 @@ async function setChatMode(mode) {
 }
 
 
-// ── 找回密码 ──
+// ── 找回密码（2026-12-22: 改为 邮箱验证码 流程）──
+//   1) 输入邮箱 → POST /api/auth/forgot-password（给已注册邮箱发 6 位码，未注册也回 200 防枚举）
+//   2) 输入验证码 + 新密码 → POST /api/auth/reset-password { email, code, new_password }
 async function showForgotPassword() {
   var email = document.getElementById('authUsername').value.trim() || prompt(t('auth.enterEmail'));
-  if (!email) return;
+  if (!email || email.indexOf('@') < 0) return;
   try {
-    var r = await api('/api/auth/forgot-password', 'POST', { email: email });
-    document.getElementById('authMsg').innerHTML = '<span style="color:#4ade80">' + t('auth.resetSent', {email: esc(email)}) + '</span>';
+    await api('/api/auth/forgot-password', 'POST', { email: email });
   } catch(e) {
     document.getElementById('authMsg').innerHTML = '<span style="color:#ef4444">' + esc(e.message || t('err.sendFail')) + '</span>';
+    return;
+  }
+  var code = prompt('请输入邮箱收到的 6 位验证码');
+  if (!code || !code.trim()) return;
+  var np = prompt('请输入新密码（至少 6 位）');
+  if (!np || np.length < 6) {
+    document.getElementById('authMsg').innerHTML = '<span style="color:#ef4444">密码至少6位</span>';
+    return;
+  }
+  try {
+    var r2 = await api('/api/auth/reset-password', 'POST', { email: email, code: code.trim(), new_password: np });
+    if (r2 && r2.ok) {
+      document.getElementById('authMsg').innerHTML = '<span style="color:#4ade80">' + (t('auth.resetOk') || '密码已重置，请重新登录') + '</span>';
+    } else {
+      document.getElementById('authMsg').innerHTML = '<span style="color:#ef4444">' + esc((r2 && r2.error) || t('err.fail')) + '</span>';
+    }
+  } catch(e) {
+    document.getElementById('authMsg').innerHTML = '<span style="color:#ef4444">' + esc(e.message || t('err.fail')) + '</span>';
   }
 }
 

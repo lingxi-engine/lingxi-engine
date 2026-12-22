@@ -470,3 +470,7 @@ tmp/
 # e2e dual-instance test data (2026-12-20)
 .e2e-dual/
 official-social-route-check.json
+
+# 2026-12-22: 官网管理后台页面不进开源仓库（含流量统计/群发等运营功能）
+/web/admin.html
+/web/platform-admin.html

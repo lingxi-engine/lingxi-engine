@@ -89,7 +89,10 @@ export class InboxManager {
       try {
         this.db.run(
           `INSERT INTO inbox (id, type, title, content, file_path, agent_id, read, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
-          [id, type, title, item.content, filePath || null, agentId || null, createdAt]
+          // 20261222 修复：老库 inbox 表的 file_path / agent_id 是 NOT NULL（历史 schema），
+          //   传 null 会触发 NOT NULL constraint failed → 写入被 catch 吞掉 → 只存内存不落盘
+          //   （重启后收件箱丢失）。用空串兜住，兼容两种 schema（NOT NULL 与可空）。
+          [id, type, title, item.content, filePath || '', agentId || '', createdAt]
         );
       } catch (err: any) {
         console.error('[Inbox] DB 写入失败:', err.message);

@@ -28,10 +28,13 @@ import {
 export interface AdminConsoleContext {
   /** main() 里创建的收件箱管理器；模板重置时往用户收件箱写一条可见审计 */
   inboxManager: InboxManager;
+  /** 20261222: 全局广播（index.ts 的 broadcast）。群发消息时给在线用户推 WS。可选。 */
+  broadcast?: (event: any) => void;
 }
 
 export function registerAdminConsoleRoutes(app: Express, ctx: AdminConsoleContext): void {
   const { inboxManager } = ctx;
+  const _broadcast = ctx.broadcast;
   app.post('/api/admin/invite-codes', (req, res) => {
     try {
       const { code, max_uses, expires_at } = req.body;
@@ -290,6 +293,158 @@ export function registerAdminConsoleRoutes(app: Express, ctx: AdminConsoleContex
       res.json({ ok: true, message: '全部模板已恢复为内置默认值', templates: getAllTemplates() });
     } catch (err: any) {
       tplFail(res, 500, err.message);
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════
+  // ── 2026-12-22 新增：流量 / 下载统计（读 nginx 日志）──
+  // 背景：后台此前只有用户/用量/邀请码，没有「网站浏览量」「下载量」。
+  //   这两个数只存在于 nginx 日志（/var/log/nginx/access.log 与 dl.log），
+  //   此前只能 ssh 上去 grep。这里提供一个聚合接口给 admin.html 用。
+  // 数据源：
+  //   dl.log    → 下载（tar.gz / install.sh / install.ps1 / version.txt），nginx 专门打的 dllog
+  //   access.log→ 全站请求（用于估算首页/页面浏览量）
+  // 说明：日志不存在（如非 nginx 环境/Windows 本地）时返回空而**不是**报错，
+  //   前端据此显示「本环境无 nginx 日志」。
+  // ══════════════════════════════════════════════════════════════════
+  const NGINX_DIR = String(process.env.NGINX_LOG_DIR || '/var/log/nginx');
+  const readLogTail = async (file: string, maxBytes = 8 * 1024 * 1024): Promise<string> => {
+    try {
+      const fs = await import('fs');
+      const path = await import('path');
+      const full = path.join(NGINX_DIR, file);
+      if (!fs.existsSync(full)) return '';
+      const st = fs.statSync(full);
+      const start = Math.max(0, st.size - maxBytes);
+      const fd = fs.openSync(full, 'r');
+      try {
+        const len = st.size - start;
+        const buf = Buffer.alloc(len);
+        fs.readSync(fd, buf, 0, len, start);
+        return buf.toString('utf8');
+      } finally { fs.closeSync(fd); }
+    } catch { return ''; }
+  };
+  /** 从 dl.log 行解析：`IP - 时间 "GET /path HTTP/1.1" 200 size "ua"` */
+  const parseDlLine = (line: string): { path: string; ua: string } | null => {
+    const m = line.match(/"\w+ ([^ ]+) [^"]*" \d+ \d+ "([^"]*)"/);
+    if (!m) return null;
+    const raw = m[1].split('?')[0];
+    let p = raw;
+    try { p = decodeURIComponent(raw); } catch { /* keep raw */ }
+    return { path: p, ua: m[2] || '' };
+  };
+  app.get('/api/admin/traffic', async (_req, res) => {
+    try {
+      const dlText = await readLogTail('dl.log');
+      const accText = await readLogTail('access.log');
+      if (!dlText && !accText) {
+        return res.json({ ok: true, available: false, reason: 'no_nginx_logs', downloads: {}, downloadsByUa: {}, pageViews: 0, pages: {}, totalRequests: 0 });
+      }
+      // ── 下载：按路径计数 + 按 UA 粗分类（curl/PowerShell=脚本用户，Mobile=手机，其他=浏览器）──
+      const downloads: Record<string, number> = {};
+      const uaClass: Record<string, number> = { script: 0, mobile: 0, browser: 0, other: 0 };
+      let dlLines = 0;
+      for (const line of dlText.split('\n')) {
+        if (!line.trim()) continue;
+        const p = parseDlLine(line);
+        if (!p) continue;
+        dlLines++;
+        downloads[p.path] = (downloads[p.path] || 0) + 1;
+        const ua = p.ua.toLowerCase();
+        if (ua.includes('curl') || ua.includes('powershell') || ua.includes('wget') || ua.includes('python')) uaClass.script++;
+        else if (ua.includes('mobile') || ua.includes('iphone') || ua.includes('android')) uaClass.mobile++;
+        else if (ua.includes('mozilla')) uaClass.browser++;
+        else uaClass.other++;
+      }
+      // ── 访问量：access.log 中 GET / 为首页浏览；再按 path 聚合（过滤掉机器心跳/扫描）──
+      const pages: Record<string, number> = {};
+      let pageViews = 0, totalRequests = 0;
+      for (const line of accText.split('\n')) {
+        if (!line.trim()) continue;
+        const m = line.match(/"(\w+) ([^ ]+) [^"]*" (\d+) /);
+        if (!m) continue;
+        totalRequests++;
+        const method = m[1], path0 = m[2].split('?')[0];
+        if (method !== 'GET' && method !== 'HEAD') continue;
+        if (path0 === '/' || path0 === '/index.html' || path0 === '/chat/' || path0 === '/download.html') {
+          pageViews++;
+        }
+        // 只保留「不是心跳/中继/API」的页面路径，避免一堆 /api 把排行冲掉
+        if (!path0.startsWith('/api/') && !path0.startsWith('/mesh-platform/') && !path0.startsWith('/ws')) {
+          pages[path0] = (pages[path0] || 0) + 1;
+        }
+      }
+      const topPages = Object.entries(pages).sort((a, b) => b[1] - a[1]).slice(0, 15)
+        .map(([path, count]) => ({ path, count }));
+      const topDownloads = Object.entries(downloads).sort((a, b) => b[1] - a[1]).slice(0, 20)
+        .map(([path, count]) => ({ path, count }));
+      res.json({
+        ok: true,
+        available: true,
+        dlLines,
+        downloads: downloads,
+        topDownloads,
+        downloadsByUa: uaClass,
+        pageViews,
+        pages: pages,
+        topPages,
+        totalRequests,
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════
+  // ── 2026-12-22 新增：群发消息 + 单账号发消息（admin → 用户收件箱）──
+  // 背景：管理后台之前只能「看用户 + 封禁/删除」，没有任何主动发消息的能力。
+  //   用户问「群发消息、单个账号发消息，灵犀引擎里的信箱能不能收到」——之前答案是不能：
+  //   收件箱(Inbox)只有引擎自己的系统消息（cron/webhook/审计），没有外部写入入口。
+  // 设计：POST /api/admin/broadcast { to: 'all' | userId[] , title, content, kind? }
+  //   - 每个收件人往 Inbox 写一条 (type='system')，前端「📦 收件箱」可见、未读角标 +1
+  //   - 同时 broadcast({type:'inbox.new', ...}) 让在线用户立刻刷新角标
+  //   - kind 可用于标注来源（audit/announce/…），默认 'announce' —— 仅作提示，不参与鉴权
+  // 注意：Inbox 是全局表（无 user_id 列），所以「给某个用户发」的记录所有人可见。
+  //   ← 这是现状，不在这里改表结构（避免动到已上线数据）；返回里已标 `shared: true`。
+  // ══════════════════════════════════════════════════════════════════
+  app.post('/api/admin/broadcast', (req, res) => {
+    try {
+      const body = req.body || {};
+      const title = String(body.title || '').trim().slice(0, 200);
+      const content = String(body.content || '').trim().slice(0, 20000);
+      if (!title) return res.status(400).json({ ok: false, error: 'title 必填' });
+      if (!content) return res.status(400).json({ ok: false, error: 'content 必填' });
+      const kind = String(body.kind || 'announce').trim().slice(0, 40) || 'announce';
+
+      // 收件人：'all' / 数组 / 单字符串
+      let targets: string[] = [];
+      if (Array.isArray(body.to)) targets = body.to.map((x: any) => String(x));
+      else if (typeof body.to === 'string' && body.to) targets = [body.to];
+
+      // 是否给全体 —— 目前 Inbox 是全局共享表：一条记录所有用户都能看到。
+      //   所以「群发」= 写一条（无需按用户重复写，多写反而在列表里重复）。
+      //   「给单个账号发」= 写一条并在标题前面标注目标账号，便于后台人肉区分；
+      //   真正按用户隔离的收件箱需要给 inbox 表加 user_id —— 属于表结构变更，暂不做。
+      const toAll = targets.length === 0 || targets.includes('all');
+      const targetLabel = toAll ? '全体' : targets.join(',');
+      const item = inboxManager.add('system', `[管理员通知 → ${targetLabel}] ${title}`, content);
+      // 给在线客户端推一条事件 → 前端立刻刷新未读角标
+      try {
+        _broadcast && _broadcast({
+          type: 'inbox.new',
+          id: item.id,
+          title: item.title,
+          content: item.content,
+          kind,
+          target: toAll ? 'all' : targets,
+          timestamp: Date.now(),
+        });
+      } catch { /* broadcast 失败不影响已写入的收件箱 */ }
+      recordAudit({ action: 'admin.broadcast', actor: 'admin-token', target: targetLabel, details: { title, kind, chars: content.length }, ip: actorFromReq(req).ip });
+      res.json({ ok: true, id: item.id, target: toAll ? 'all' : targets, shared: true });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err.message });
     }
   });
 }

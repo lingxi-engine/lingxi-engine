@@ -73,7 +73,7 @@ import * as zlib from 'zlib';
 import express from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers } from './src/storage/db.js';
+import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions } from './src/storage/db.js';
 // FIX-BACKUP(2026-12-08): 备份实现位于 src/storage/backup.ts（此前从未被 import，
 // 导致 (db as any).exportBackup() 运行时必然 TypeError → /api/export/backup 100% 报 500，
 // 而 backup-roundtrip.test.ts 直接 import 该死文件，测试全绿、缺陷长期隐身）。
@@ -230,6 +230,8 @@ interface VerificationCode {
   email: string;
   code: string;
   username?: string;
+  /** 20261222: 用途 —— register(注册) / reset(找回密码)。查码时必须匹配，防止拿注册码去重置别人密码 */
+  purpose?: 'register' | 'reset';
   expiresAt: number;
   /** 发码时间戳：用于 60 秒重发冷却（与过期时间区分，过期后仍能被冷却判断） */
   sentAt?: number;
@@ -1320,24 +1322,72 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
     }
   });
 
-  // ── V7: 忘记密码（防枚举，总是 200） ──
-  app.post('/api/auth/forgot-password', codeSendRateLimit, (req, res) => {
+  // ── 20261222: 真正可用的找回密码（验证码化）──
+  // 背景：旧实现 auth.forgotPassword() 只 console.log 一个 token 链接（mock），用户根本收不到邮件 → 找回密码形同虚设。
+  // 现在改为「发 6 位验证码 + 用 验证码 重置」：
+  //   POST /api/auth/forgot-password { email }        → 生成 purpose='reset' 的验证码并发邮件
+  //   POST /api/auth/reset-password  { email, code, new_password } → 校验验证码后改密
+  // 保留旧 token 链接路径（{ token, new_password }）以兼容历史调用。
+  app.post('/api/auth/forgot-password', codeSendRateLimit, async (req, res) => {
+    // 无论结果如何都回 200（防邮箱枚举）
+    const okBody = { ok: true, message: '如果该邮箱已注册，验证码已发送' };
     try {
-      const { email } = req.body;
+      const email = String((req.body || {}).email || '').trim();
       if (!email || !email.includes('@')) return res.status(400).json({ error: '请输入有效的邮箱' });
-      auth.forgotPassword(email);
-      res.json({ ok: true, message: '如果该邮箱已注册，重置链接已发送' });
+      // 60 秒冷却
+      const prev = verificationCodes.get(email);
+      const lastSentAt = prev ? (prev.sentAt ?? (prev.expiresAt - 5 * 60 * 1000)) : 0;
+      if (lastSentAt && Date.now() - lastSentAt < 60 * 1000) {
+        return res.status(429).json({ error: '发送太频繁，请 60 秒后再试' });
+      }
+      let registered = false;
+      try { registered = !!db.getUserByEmail(email); } catch { /* 查询失败按未注册处理 */ }
+      if (!registered) return res.json(okBody);   // 防枚举：不真的发信
+      const code = String(randomInt(100000, 1000000));
+      verificationCodes.set(email, { email, code, purpose: 'reset', expiresAt: Date.now() + 5 * 60 * 1000, sentAt: Date.now() });
+      await _sendAuthCodeMail(email, code, 'reset');
+      return res.json(okBody);
     } catch {
-      res.json({ ok: true, message: '如果该邮箱已注册，重置链接已发送' });
+      return res.json(okBody);
     }
   });
 
-  // ── V7: 重置密码 ──
+  // ── 重置密码（验证码路径 + 兼容旧 token 链接路径）──
   app.post('/api/auth/reset-password', async (req, res) => {
     try {
-      const { token, new_password } = req.body;
-      await auth.resetPassword(token, new_password);
-      res.json({ ok: true, message: '密码已重置，请重新登录' });
+      const { token, new_password, email, code } = req.body || {};
+      if (token) {
+        // 旧路径：token 链接（auth.forgotPassword 生成的）
+        await auth.resetPassword(token, new_password);
+        return res.json({ ok: true, message: '密码已重置，请重新登录' });
+      }
+      // 新路径：邮箱 + 验证码
+      const em = String(email || '').trim();
+      const cc = String(code || '').trim();
+      if (!em || !cc) return res.status(400).json({ error: '缺少邮箱或验证码' });
+      if (!new_password || String(new_password).length < 6) return res.status(400).json({ error: '密码至少6位' });
+      const stored = verificationCodes.get(em);
+      if (!stored) return res.status(400).json({ error: '请先获取验证码' });
+      if (stored.purpose !== 'reset') return res.status(400).json({ error: '验证码类型不匹配，请重新获取' });
+      if (Date.now() > stored.expiresAt) { verificationCodes.delete(em); return res.status(400).json({ error: '验证码已过期，请重新获取' }); }
+      // 尝试次数（防 6 位码暴力枚举）
+      const att = verificationAttempts.get(em);
+      if (att && Date.now() - att.firstAttempt < ATTEMPT_WINDOW) {
+        if (att.count >= MAX_CODE_ATTEMPTS) return res.status(429).json({ error: '验证码尝试次数过多，请稍后再试' });
+        att.count++;
+      } else {
+        verificationAttempts.set(em, { count: 1, firstAttempt: Date.now() });
+      }
+      if (stored.code !== cc) return res.status(400).json({ error: '验证码错误' });
+      const user = db.getUserByEmail(em);
+      if (!user) return res.status(400).json({ error: '该邮箱未注册' });
+      const { default: bcrypt } = await import('bcryptjs');
+      const newHash = await bcrypt.hash(String(new_password), 10);
+      dbUpdateUserPassword(user.id, newHash);
+      try { dbRevokeUserSessions(user.id); } catch { /* 老库无该表则忽略 */ }
+      verificationCodes.delete(em);
+      verificationAttempts.delete(em);
+      return res.json({ ok: true, message: '密码已重置，请重新登录' });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
@@ -1535,32 +1585,17 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
 // ── V7: Admin 管理接口 ──
 // 2026-12-09: 实现抽到 src/routes/admin-console.ts。守卫必须留在本文件且先于注册调用（route-mount-contracts 测试锁定该顺序）。
   app.use('/api/admin/*', adminAuth);
-  registerAdminConsoleRoutes(app, { inboxManager });
+  registerAdminConsoleRoutes(app, {
+    inboxManager,
+    // 20261222: 群发消息用 —— broadcast 定义在 main() 里（function 声明，调用时已就绪）
+    broadcast: (ev: any) => { try { (broadcast as any)(ev); } catch { /* ignore */ } },
+  });
 
   // ── 旧版兼容：验证码发送（保留 demo 模式） ──
-  app.post('/api/auth/send-code', codeSendRateLimit, async (req, res) => {
-    if (!registrationOpen()) return registrationClosedReply(res);
-    const { email } = req.body;
-    if (!email || !email.includes('@')) {
-      return res.status(400).json({ error: '请输入有效的邮箱地址' });
-    }
-    // 60 秒重发冷却（防滥用）：上次发码不足 60s 则拒绝（用 sentAt，不用 expiresAt 倒推）
-    const prevCode = verificationCodes.get(email);
-    const lastSentAt = prevCode ? (prevCode.sentAt ?? (prevCode.expiresAt - 5 * 60 * 1000)) : 0;
-    if (lastSentAt && Date.now() - lastSentAt < 60 * 1000) {
-      return res.status(429).json({ error: '发送太频繁，请 60 秒后再试' });
-    }
-    // 已注册邮箱不再发码（防对老账号刷验证码邮件）
-    try {
-      if (db.getUserByEmail(email)) {
-        return res.status(400).json({ error: '该邮箱已注册，请直接登录或找回密码' });
-      }
-    } catch { /* 查询失败不阻断发码 */ }
-    const code = String(randomInt(100000, 1000000));
-    const expiresAt = Date.now() + 5 * 60 * 1000;
-    const username = req.body.username;
-    verificationCodes.set(email, { email, code, username, expiresAt, sentAt: Date.now() });
-    // ── SMTP 模式：配置 SMTP_HOST/SMTP_USER/SMTP_PASS 后真实发邮件（需 npm i nodemailer）──
+  // ── 20261222: 共用发码函数（send-code / forgot-password 都用）──
+  //   返回 { mode: 'smtp' | 'local' | 'fail', error?: string }
+  //   smtp: 已配置 SMTP 并成功发出；local: 未配 SMTP 且是 dev 模式（验证码直接回给客户端）；fail: 发不出去
+  async function _sendAuthCodeMail(email: string, code: string, purpose: 'register' | 'reset'): Promise<{ mode: 'smtp' | 'local' | 'fail'; error?: string }> {
     if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
       try {
         const nodemailer: any = await import('nodemailer');
@@ -1573,25 +1608,55 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         await transporter.sendMail({
           from: process.env.SMTP_FROM || process.env.SMTP_USER,
           to: email,
-          subject: '灵犀引擎注册验证码',
-          text: `您的注册验证码是 ${code}，5 分钟内有效。如非本人操作请忽略。`,
+          subject: purpose === 'reset' ? '灵犀引擎重置密码验证码' : '灵犀引擎注册验证码',
+          text: purpose === 'reset' ? `您的重置密码验证码是 ${code}，5 分钟内有效。如非本人操作请忽略。` : `您的注册验证码是 ${code}，5 分钟内有效。如非本人操作请忽略。`,
         });
         console.log('[Auth] 验证码邮件已发送:', email);
-        return res.json({ ok: true, mode: 'smtp', message: '验证码已发送到邮箱，5 分钟内有效', expiresIn: 300 });
+        return { mode: 'smtp' };
       } catch (mailErr: any) {
         console.warn('[Auth] SMTP 发送失败:', mailErr.message);
-        // 生产环境绝不能把验证码回给客户端（等于验证码形同虚设），直接报错让用户重试
-        if (!isDevMode()) {
-          return res.status(503).json({ error: '验证码邮件发送失败，请稍后重试或联系管理员' });
-        }
+        if (!isDevMode()) return { mode: 'fail', error: '验证码邮件发送失败，请稍后重试或联系管理员' };
       }
     }
-    // ── 本地模式：未配置 SMTP 且处于开发模式，验证码直接返回，本机注册开箱即用 ──
-    if (!isDevMode()) {
-      return res.status(503).json({ error: '服务端未配置邮件服务，暂时无法发送验证码' });
-    }
+    if (!isDevMode()) return { mode: 'fail', error: '服务端未配置邮件服务，暂时无法发送验证码' };
     console.log('[Auth] 验证码(本地开发模式):', email, code);
-    res.json({ ok: true, mode: 'local', devCode: code, message: '本地模式：未配置 SMTP，验证码已直接返回', expiresIn: 300 });
+    return { mode: 'local' };
+  }
+
+  app.post('/api/auth/send-code', codeSendRateLimit, async (req, res) => {
+    if (!registrationOpen()) return registrationClosedReply(res);
+    const { email } = req.body;
+    if (!email || !email.includes('@')) {
+      return res.status(400).json({ error: '请输入有效的邮箱地址' });
+    }
+    // 60 秒重发冷却（防滥用）：上次发码不足 60s 则拒绝（用 sentAt，不用 expiresAt 倒推）
+    const prevCode = verificationCodes.get(email);
+    const lastSentAt = prevCode ? (prevCode.sentAt ?? (prevCode.expiresAt - 5 * 60 * 1000)) : 0;
+    if (lastSentAt && Date.now() - lastSentAt < 60 * 1000) {
+      return res.status(429).json({ error: '发送太频繁，请 60 秒后再试' });
+    }
+    // 20261222: 区分用途 —— register(默认，注册) 与 reset(找回密码)
+    //   register：已注册邮箱不发码（防对老账号刷验证码邮件）
+    //   reset：只有已注册邮箱才发码（找回密码必须），未注册静默不发、但仍返回 ok 防枚举
+    const purpose: 'register' | 'reset' = String(req.body.purpose || 'register') === 'reset' ? 'reset' : 'register';
+    let emailRegistered = false;
+    try { emailRegistered = !!db.getUserByEmail(email); } catch { /* 查询失败不阻断 */ }
+    if (purpose === 'register' && emailRegistered) {
+      return res.status(400).json({ error: '该邮箱已注册，请直接登录或找回密码' });
+    }
+    if (purpose === 'reset' && !emailRegistered) {
+      // 防枚举：未注册邮箱照样走完不要钱的路径，但**不真的发信**（别浪费 SMTP 配额）
+      return res.json({ ok: true, mode: 'silent', message: '如果该邮箱已注册，验证码已发送', expiresIn: 300 });
+    }
+    const code = String(randomInt(100000, 1000000));
+    const expiresAt = Date.now() + 5 * 60 * 1000;
+    const username = req.body.username;
+    verificationCodes.set(email, { email, code, username, purpose, expiresAt, sentAt: Date.now() });
+    // ── 20261222: 复用共用发码函数 ──
+    const mailRes = await _sendAuthCodeMail(email, code, purpose);
+    if (mailRes.mode === 'smtp') return res.json({ ok: true, mode: 'smtp', message: '验证码已发送到邮箱，5 分钟内有效', expiresIn: 300 });
+    if (mailRes.mode === 'local') return res.json({ ok: true, mode: 'local', devCode: code, message: '本地模式：未配置 SMTP，验证码已直接返回', expiresIn: 300 });
+    return res.status(503).json({ error: mailRes.error || '服务端未配置邮件服务，暂时无法发送验证码' });
   });
 
   // ── 旧版兼容：验证码注册（保留 demo 模式） ──
@@ -2580,6 +2645,45 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       }
       res.json({ ok: true, id: req.body.id });
     } catch (err: any) { res.status(400).json({ error: err.message }); }
+  });
+
+  // ── 20261222 新增：Provider 连通性测试（"这个模型通不通"）──
+  //   旧代码只有 /api/custom-providers/test（只能测自定义 provider 的 /models 列表），
+  //   且前端从没调用过；用户说的"模型 api 测试功能"其实就是缺这一块。
+  //   POST /api/providers/:id/test  → 拿到该 provider 的 key，发一次最小 chat，返回 ok/延迟/错误。
+  app.post('/api/providers/:id/test', requireAuth, async (req, res) => {
+    try {
+      const id = String(req.params.id);
+      const entry: any = (providerRegistry.list() as any[]).find((p: any) => p.id === id);
+      if (!entry) return res.status(404).json({ ok: false, error: 'provider 不存在' });
+      const model = String((req.body || {}).model || (entry.models && entry.models[0]) || '');
+      if (!model) return res.status(400).json({ ok: false, error: '该 provider 没有可测的模型' });
+      const baseUrl = String(entry.baseUrl || '').replace(/\/+$/, '');
+      if (!baseUrl) return res.status(400).json({ ok: false, error: '缺少 baseUrl' });
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (entry.apiKey && entry.apiKey !== 'dummy') headers['Authorization'] = `Bearer ${entry.apiKey}`;
+      const t0 = Date.now();
+      // 最小请求：只发 1 个 token 的 "hi"，避免烧额度
+      const r = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST', headers,
+        body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1, stream: false }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const latency = Date.now() - t0;
+      const text = await r.text().catch(() => '');
+      if (r.ok) {
+        // 兼容：能拿到 choices 才算真通（有的代理对奇形模型回 200 但空体）
+        let hasChoices = false;
+        try { const j = JSON.parse(text); hasChoices = !!(j.choices && j.choices.length); } catch {}
+        return res.json({ ok: true, model, latency, status: r.status, hasChoices, sample: hasChoices ? String((JSON.parse(text).choices[0]?.message?.content) || '').slice(0, 60) : '' });
+      }
+      // 失败：把上游 error 摘要回传（脱敏：不带头里的 key）
+      let errMsg = `HTTP ${r.status}`;
+      try { const j = JSON.parse(text); errMsg += ': ' + String((j.error && (j.error.message || j.error)) || text.slice(0, 200)); } catch { errMsg += ': ' + text.slice(0, 200); }
+      return res.json({ ok: false, model, latency, status: r.status, error: errMsg });
+    } catch (err: any) {
+      return res.json({ ok: false, error: (err && err.message) || String(err) });
+    }
   });
 
   app.delete('/api/providers/:id', requireAuth, (req, res) => {
@@ -5103,6 +5207,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
               totalEarned: 0,
               totalSpent: 0,
               usage: usage.total,
+              usageScope: 'global', // 20261222: UsageTracker 记录不含 user_id → 这是全局统计，不是该用户个人用量
               ratings: { count: ratingRow.count || 0, avgRating: ratingRow.avg || 0 },
             });
           }
@@ -5134,6 +5239,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         },
 
         usage: usage.total,
+        usageScope: 'global', // 20261222: 同平台分支，全局统计非个人用量
         ratings: { count: ratingRow.count || 0, avgRating: ratingRow.avg || 0 },
       });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
