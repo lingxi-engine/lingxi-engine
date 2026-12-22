@@ -1,13 +1,13 @@
 {
-    "version":  "2.0.48",
-    "commit":  "a360866",
-    "buildTime":  "2026-12-22T00:05:19.0440390Z",
+    "version":  "2.0.49",
+    "commit":  "bb6a594",
+    "buildTime":  "2026-12-22T02:57:24.3230353Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
-                       "子代理/多智能体协作可观测性落盘：data/ledger/{subagent,collab,msg}-YYYY-MM-DD.jsonl 追加式台账，跨重启可查；新增 /api/observability/subagents 与 /api/observability/ledger/:kind/:id",
-                       "/metrics 新增子代理总数/耗时、协作会话总数/耗时、Agent 间消息计数与 4 个实时 gauge",
-                       "上下文压实/滚动窗口、steer 中断、工具执行与重试协调器加固；goal 执行器接线与追踪修复",
-                       "会话能力对齐测试 + 子代理可观测性测试（vitest 93 文件 / 1215 用例全过）"
+                       "群聊 auto 协作模式：pickChatMode() 按话题特征（关键词/长度/问号/多问句）自动选择 debate/review/orchestrator/pipeline/roundtable/voting，并给出选择理由",
+                       "/mode 接受 auto 并持久化；前端模式选择器增加 auto 选项，面板显示「(自动)」徽标与理由",
+                       "auto 落到 free 模式时保留 @提及仅被 @ 的 AI 回复的既有行为",
+                       "chat-mode-auto 单元测试 25 条 + 端到端脚本 + 逐模式诊断探针"
                    ],
-    "notes":  "v2.0.48 子代理与多智能体协作可观测性落盘（台账 + 指标 + 查询 API），并加固上下文压实、steer 中断与 goal 执行器。"
+    "notes":  "v2.0.49 群聊 auto 协作模式：按话题特征自动选择协作方式，补齐单元测试、端到端脚本与诊断探针。"
 }

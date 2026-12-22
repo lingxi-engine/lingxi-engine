@@ -2,6 +2,15 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.49] - 2026-12-22
+群聊 auto 协作模式：按话题特征自动选择协作方式，补齐单元测试、端到端脚本与诊断探针。
+### 新增
+- 群聊模式新增 `auto`：`pickChatMode()` 按话题特征（关键词 / 长度 / 问号 / 多问句）在 debate / review / orchestrator / pipeline / roundtable / voting 中自动挑选并给出选择理由；`dispatchByMode('auto')` 先解析再调度，返回 `resolvedMode` / `autoReason`
+- `config/chat-mode-templates.json` 补 auto 模式选择规则与系统提示模板；`POST /mode` 接受 auto，`GET /mode` 的 modes 列表含 auto 且持久化
+- 前端模式选择器增加 auto 选项，面板显示「(自动)」徽标与选择理由（index.html / chat/index.html / app.js / i18n.js）
+- auto 落到 free 模式时保留「@提及则仅被 @ 的 AI 回复」的既有行为
+- 测试与工具：`src/tests/chat-mode-auto.test.ts`（25 条）、端到端 `scripts/e2e-chat-mode-auto.mjs`、诊断探针 `scripts/probe-chat-modes.mjs`
+
 ## [2.0.48] - 2026-12-22
 
 多智能体协作 auto 模式：按问题特征自动选协作方式，并补齐测试与接线。

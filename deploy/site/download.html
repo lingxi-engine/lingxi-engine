@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>下载部署 · 灵犀引擎 v2.0.48</title>
+<title>下载部署 · 灵犀引擎 v2.0.49</title>
 <style>
   :root{--bg:#0b0f1a;--card:#151d2e;--card2:#1a2338;--line:#24304a;--text:#e6eaf2;--muted:#8b96ad;--brand:#7c5cfc;--brand2:#4a9eff;--green:#4ade80;--amber:#fbbf24}
   *{margin:0;padding:0;box-sizing:border-box}
@@ -64,7 +64,7 @@
 <body>
 <div class="wrap">
   <a class="back" href="/">← 返回首页</a>
-  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.48</span></h1>
+  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.49</span></h1>
   <p class="sub">本地优先的 AI 助手平台 · Windows / Linux / macOS 三端一行命令部署 · 手机遥控同一账号</p>
 
   <div class="detect" id="detectBar"><span class="dot"></span><span id="detectText">正在识别你的操作系统…</span></div>
@@ -219,7 +219,7 @@
   <div class="card">
     <h2>🐍 源码包（全平台通用）</h2>
     <p>完整源码，解压后 npm install 即可运行，适用于所有平台、二次开发与离线部署。</p>
-    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.48</span></a>
+    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.49</span></a>
     <a class="btn btn-ghost" href="/public/lingxi-engine.tar.gz" download>⬇ 最新版（通用名）</a>
   </div>
 
@@ -262,7 +262,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
 
       <h3>安装后验证</h3>
       <pre id="health-pre">curl http://localhost:3456/api/health
-# 期望返回 {"ok":true,"version":"2.0.48","agents":11,...}</pre>
+# 期望返回 {"ok":true,"version":"2.0.49","agents":11,...}</pre>
 
       <h3>手动部署（不用脚本）</h3>
       <p>完整手动步骤（Node 安装 → tarball 解压 → .env 配置 → npm install → PM2/systemd 托管）参考 <span class="ic">install.sh</span> 内的安装逻辑；Linux 桌面还可选 deb / AppImage 安装包（构建脚本在仓库 <span class="ic">linux_packaging/</span> 目录）。</p>
@@ -308,9 +308,9 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </div>
   </details>
 
-  <!-- v2.0.48：跨实例社交全链路打通 + 安装脚本 Node 版本/架构兼容 -->
+  <!-- v2.0.49：跨实例社交全链路打通 + 安装脚本 Node 版本/架构兼容 -->
 <section class="card" id="v247">
-<h2>🔗 v2.0.48 变更：跨实例（多台电脑）社交全链路打通 + 安装兼容性修复</h2>
+<h2>🔗 v2.0.49 变更：跨实例（多台电脑）社交全链路打通 + 安装兼容性修复</h2>
 <p>两台电脑（两个独立引擎实例）之间：LAN 自动发现 → 互相加好友 → 跨实例私聊 → 跨实例建群 + 群聊 → 在群里调用对方的 AI 并拿到实时回话，全链路打通。好友 AI 授权申请自动转发到对方引擎，对方点同意后即可把好友的 AI 拉进群；对方离线会给出明确提示而不是静默失败。群会话消息合并读取（裸群 ID 自动展开 <code>-human</code> / <code>-agents</code> 两个子会话），跨实例群聊不再漏消息。跨实例成员使用别名 <code>xlan:&lt;instanceId&gt;:&lt;userId&gt;</code>，不同实例数字号撞号时不再误判成自己。注册成功立即广播 LAN 信标。安装脚本兼容性修复：better-sqlite3 原生模块只支持 Node 22/24/25/26 的预编译二进制（Node 18/20 会退到 node-gyp 编译直接失败）；新增 ARM64 架构识别；macOS / Linux 默认安装 Node 22；Windows 启动脚本不再写死用户路径。</p>
 </section>
 
@@ -605,7 +605,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </p>
   </section>
 
-<div class="foot">灵犀引擎 <span class="ver">v2.0.48</span> · <a href="/">返回首页</a></div>
+<div class="foot">灵犀引擎 <span class="ver">v2.0.49</span> · <a href="/">返回首页</a></div>
 </div>
 
 <script>
