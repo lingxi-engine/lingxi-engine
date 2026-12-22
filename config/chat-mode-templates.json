@@ -12,10 +12,19 @@
       "jsonSchema": {
         "type": "object",
         "properties": {
-          "selectedAgents": { "type": "array", "items": { "type": "string" } },
-          "reason": { "type": "string" }
+          "selectedAgents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
         },
-        "required": ["selectedAgents"]
+        "required": [
+          "selectedAgents"
+        ]
       }
     },
     "fallback": {
@@ -34,11 +43,27 @@
       "jsonSchema": {
         "type": "object",
         "properties": {
-          "consensus": { "type": "array", "items": { "type": "string" } },
-          "disagreements": { "type": "array", "items": { "type": "string" } },
-          "evaluation": { "type": "string" }
+          "consensus": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "disagreements": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "evaluation": {
+            "type": "string"
+          }
         },
-        "required": ["consensus", "disagreements", "evaluation"]
+        "required": [
+          "consensus",
+          "disagreements",
+          "evaluation"
+        ]
       }
     }
   },
@@ -58,16 +83,35 @@
       "forceJson": false
     },
     "summary": {
-      "template": "圆桌讨论已结束。请作为主持人对本次讨论做一个简洁的总结，归纳各方达成的共识和主要分歧。",
+      "template": "圆桌讨论已结束。请作为主持人对本次讨论做一个简洁的总结，归纳各方达成的共识和主要分歧。\n\n以下是各位成员在讨论中各轮的发言：\n{{allReplies}}",
       "forceJson": true,
       "jsonSchema": {
         "type": "object",
         "properties": {
-          "consensus": { "type": "array", "items": { "type": "string" } },
-          "disagreements": { "type": "array", "items": { "type": "string" } },
-          "actionItems": { "type": "array", "items": { "type": "string" } }
+          "consensus": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "disagreements": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "actionItems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         },
-        "required": ["consensus", "disagreements", "actionItems"]
+        "required": [
+          "consensus",
+          "disagreements",
+          "actionItems"
+        ]
       }
     }
   },
@@ -78,10 +122,17 @@
       "jsonSchema": {
         "type": "object",
         "properties": {
-          "choice": { "type": "string" },
-          "reason": { "type": "string" }
+          "choice": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
         },
-        "required": ["choice", "reason"]
+        "required": [
+          "choice",
+          "reason"
+        ]
       }
     },
     "summary": {
@@ -90,11 +141,24 @@
       "jsonSchema": {
         "type": "object",
         "properties": {
-          "results": { "type": "object", "additionalProperties": { "type": "integer" } },
-          "winner": { "type": "string" },
-          "analysis": { "type": "string" }
+          "results": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "winner": {
+            "type": "string"
+          },
+          "analysis": {
+            "type": "string"
+          }
         },
-        "required": ["results", "winner", "analysis"]
+        "required": [
+          "results",
+          "winner",
+          "analysis"
+        ]
       }
     }
   },
@@ -114,16 +178,33 @@
             "items": {
               "type": "object",
               "properties": {
-                "idea": { "type": "string" },
-                "why": { "type": "string" },
-                "howToComplete": { "type": "string" }
+                "idea": {
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                },
+                "howToComplete": {
+                  "type": "string"
+                }
               },
-              "required": ["idea", "why", "howToComplete"]
+              "required": [
+                "idea",
+                "why",
+                "howToComplete"
+              ]
             }
           },
-          "mergedIdeas": { "type": "array", "items": { "type": "string" } }
+          "mergedIdeas": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         },
-        "required": ["selectedIdeas"]
+        "required": [
+          "selectedIdeas"
+        ]
       }
     },
     "summary": {
@@ -137,17 +218,42 @@
             "items": {
               "type": "object",
               "properties": {
-                "idea": { "type": "string" },
-                "feasibility": { "type": "number", "minimum": 1, "maximum": 10 },
-                "innovation": { "type": "number", "minimum": 1, "maximum": 10 },
-                "firstStep": { "type": "string" }
+                "idea": {
+                  "type": "string"
+                },
+                "feasibility": {
+                  "type": "number",
+                  "minimum": 1,
+                  "maximum": 10
+                },
+                "innovation": {
+                  "type": "number",
+                  "minimum": 1,
+                  "maximum": 10
+                },
+                "firstStep": {
+                  "type": "string"
+                }
               },
-              "required": ["idea", "feasibility", "innovation", "firstStep"]
+              "required": [
+                "idea",
+                "feasibility",
+                "innovation",
+                "firstStep"
+              ]
             }
           },
-          "actionItems": { "type": "array", "items": { "type": "string" } }
+          "actionItems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         },
-        "required": ["topIdeas", "actionItems"]
+        "required": [
+          "topIdeas",
+          "actionItems"
+        ]
       }
     }
   }

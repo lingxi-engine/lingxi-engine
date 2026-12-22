@@ -1084,6 +1084,14 @@ function handleMessage(msg) {
       updateCtxInfo();
       maybeFlushQueue(msg.chatId);
       break;
+    case 'chat.mode.auto':
+      // auto 模式：后端按话题自动挑了一种协作模式，告诉用户这次用的是什么
+      if (!msg.chatId || msg.chatId === currentChat) {
+        var autoNames = {free:t('mode.free'),route:t('mode.route'),debate:t('mode.debate'),chain:t('mode.chain'),roundtable:t('mode.roundtable'),vote:t('mode.vote'),brainstorm:t('mode.brainstorm')};
+        var autoName = autoNames[msg.mode] || msg.mode || '';
+        toast('🤖 ' + (t('chat.autoModeToast', {mode: autoName, reason: msg.reason || ''}) || ('自动模式：' + autoName)));
+      }
+      break;
     case 'friend.request':
       // v2.1.7: 不再本地自增（接口一旦失败红点会永久虚高），红点一律以服务端 pending 数为准
       toast(t('friends.requestReceived', { name: (msg.fromName || msg.fromUserId) }));
@@ -3918,7 +3926,7 @@ async function setChatMode(mode) {
   if (sel) sel.disabled = true;
   try {
     await api('/api/chats/' + encodeURIComponent(currentChat) + '/mode', 'POST', { mode });
-    var names = {free:t('mode.free'),route:t('mode.route'),debate:t('mode.debate'),chain:t('mode.chain'),roundtable:t('mode.roundtable'),vote:t('mode.vote'),brainstorm:t('mode.brainstorm')};
+    var names = {free:t('mode.free'),route:t('mode.route'),debate:t('mode.debate'),chain:t('mode.chain'),roundtable:t('mode.roundtable'),vote:t('mode.vote'),brainstorm:t('mode.brainstorm'),auto:t('mode.auto')};
     toast(t('chat.collabMode', {mode: names[mode] || mode}));
   } catch(e) {
     if (sel && prevMode) sel.value = prevMode;

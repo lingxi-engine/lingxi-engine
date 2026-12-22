@@ -9,12 +9,18 @@
  *   - roundtable 圆桌式：N 个 AI 轮流发言 N 轮
  *   - vote      投票式：N 个 AI 独立投票 → 统计结果
  *   - brainstorm 头脑风暴式：发散 → 收敛 → 主持人汇总行动项
+ *
+ * 另有 auto（自动模式）：不下发固定模式，每次收到话题时由 pickChatMode()
+ * 按话题特征动态挑选上面 7 种之一来真正执行（见 dispatchByModeAuto）。
  */
 
 import { getChatMode as dbGetChatMode, setChatMode as dbSetChatMode } from '../storage/db.js';
 import { renderPrompt } from './chat-mode-templates.js';
 
-export type ChatMode = 'free' | 'route' | 'debate' | 'chain' | 'roundtable' | 'vote' | 'brainstorm';
+/** 实际可执行的 7 种模式 */
+export type ConcreteChatMode = 'free' | 'route' | 'debate' | 'chain' | 'roundtable' | 'vote' | 'brainstorm';
+/** 用户可选的全部模式（含 auto） */
+export type ChatMode = ConcreteChatMode | 'auto';
 
 export interface ModeDispatchResult {
   /** 需要触发的回复列表 */
@@ -33,6 +39,10 @@ export interface ModeDispatchResult {
   needsFollowUp?: boolean;
   /** 后续轮次要用到的上下文 */
   followUpContext?: any;
+  /** 实际执行的模式（auto 解析后的结果；显式模式时等于入参） */
+  resolvedMode?: ConcreteChatMode;
+  /** auto 模式下的选择理由（前端提示用；显式模式为空） */
+  autoReason?: string;
 }
 
 /**
@@ -49,8 +59,50 @@ export function setChatMode(chatId: string, mode: ChatMode, _db?: any): boolean 
   return dbSetChatMode(chatId, mode);
 }
 
+// ─── auto 模式：按话题自动选模式 ──────────────────
+/**
+ * 按话题特征 + 可用 AI 数量挑选最合适的协作模式。
+ * 纯规则、零模型调用、可预期、无延迟（与 subagent 的 pickCollabMode 同思路）。
+ *
+ * 优先级：争议/对比 → 择优/投票 → 头脑风暴 → 链式产出 → 复杂拆解 → 普通问答。
+ * 可用 AI 数 < 2 时，多角色模式（辩论/圆桌/投票/头脑风暴/链式）都没有意义，
+ * 直接退化为 free（那一个 AI 正常回答）。
+ */
+export function pickChatMode(
+  content: string,
+  agentCount: number
+): { mode: ConcreteChatMode; reason: string } {
+  const q = String(content || '').toLowerCase();
+  const has = (words: string[]) => words.some((w) => q.includes(w));
+  if (agentCount < 2) return { mode: 'free', reason: '只有 1 个 AI，无需多角色协作 → 自由模式' };
+
+  if (has(['辩论', '争议', '哪个更好', '谁更好', '优缺点', '利弊', '该不该', '要不要', '是否应该', '对比', '比较', ' vs ', 'versus', 'debate', 'pros and cons', 'should i', 'should we']))
+    return { mode: 'debate', reason: '对比/争议类话题 → 辩论（多方立场 + 汇总）' };
+
+  if (has(['投票', '选哪个', '选一个', '选最好的', '哪个方案', '最佳方案', '最优', '表决', '赞同哪个', '支持哪个', 'vote', 'which one', 'pick one', 'best option']))
+    return { mode: 'vote', reason: '择优/抉择类话题 → 投票（独立投票 + 开票）' };
+
+  if (has(['头脑风暴', '创意', '点子', '想法', '新思路', '发散', '灵感', 'brainstorm', 'ideas', 'ideate', 'creative']))
+    return { mode: 'brainstorm', reason: '创意发散类话题 → 头脑风暴（发散 → 收敛 → 汇总）' };
+
+  if (has(['帮我写', '写一个', '写一段', '写一篇', '润色', '改写', '翻译', '总结', '提炼', '起草', '文案', '稿子', 'write', 'draft', 'rewrite', 'translate', 'summarize', 'polish']))
+    return { mode: 'chain', reason: '产出/加工类任务 → 链式（分析 → 执行 → 审查 → 优化）' };
+
+  if (has(['讨论', '怎么看', '看法', '观点', '意见', '聊聊', 'roundtable', 'discuss', 'opinion', 'thoughts']))
+    return { mode: 'roundtable', reason: '开放讨论类话题 → 圆桌（多轮轮流发言 + 总结）' };
+
+  if (has(['分步', '步骤', '计划', '方案设计', '调研', '研究', '复杂', '怎么实现', '如何搭建', 'plan', 'step by step', 'research', 'roadmap', 'architecture'])
+      || q.length > 120)
+    return { mode: 'route', reason: '复杂/需要分工的问题 → 路由（经理分派给最合适的 AI）' };
+
+  return { mode: 'free', reason: '普通问答 → 自由模式（@ 谁谁答）' };
+}
+
 /**
  * 核心调度入口：根据聊天模式决定哪些 AI 应该回复，以及怎么回复
+ *
+ * 传入 'auto' 时先用 pickChatMode() 解析成具体模式再调度；
+ * 解析结果随返回值带出（resolvedMode），调用方可广播给前端提示。
  */
 export async function dispatchByMode(
   chatId: string,
@@ -63,23 +115,34 @@ export async function dispatchByMode(
   db: any,
   aiHub?: any
 ): Promise<ModeDispatchResult> {
-  switch (mode) {
+  let resolvedMode: ConcreteChatMode;
+  let autoReason: string | undefined;
+  if (mode === 'auto') {
+    const picked = pickChatMode(content, (agentsInChat || []).length);
+    resolvedMode = picked.mode;
+    autoReason = picked.reason;
+    console.log(`[ChatModes] auto → ${resolvedMode}（${picked.reason}）`);
+  } else {
+    resolvedMode = mode as ConcreteChatMode;
+  }
+  const withMeta = (r: ModeDispatchResult): ModeDispatchResult => ({ ...r, resolvedMode, autoReason });
+  switch (resolvedMode) {
     case 'free':
-      return dispatchFree(chatId, senderId, senderType, content, agentsInChat, agentManager);
+      return withMeta(dispatchFree(chatId, senderId, senderType, content, agentsInChat, agentManager));
     case 'route':
-      return dispatchRoute(chatId, senderId, content, agentsInChat, agentManager, db, aiHub);
+      return withMeta(await dispatchRoute(chatId, senderId, content, agentsInChat, agentManager, db, aiHub));
     case 'debate':
-      return dispatchDebate(chatId, senderId, content, agentsInChat);
+      return withMeta(dispatchDebate(chatId, senderId, content, agentsInChat));
     case 'chain':
-      return dispatchChain(chatId, senderId, content, agentsInChat, db);
+      return withMeta(dispatchChain(chatId, senderId, content, agentsInChat, db));
     case 'roundtable':
-      return dispatchRoundtable(chatId, senderId, content, agentsInChat, db);
+      return withMeta(dispatchRoundtable(chatId, senderId, content, agentsInChat, db));
     case 'brainstorm':
-      return dispatchBrainstorm(chatId, senderId, content, agentsInChat);
+      return withMeta(dispatchBrainstorm(chatId, senderId, content, agentsInChat));
     case 'vote':
-      return dispatchVote(chatId, senderId, content, agentsInChat);
+      return withMeta(dispatchVote(chatId, senderId, content, agentsInChat));
     default:
-      return dispatchFree(chatId, senderId, senderType, content, agentsInChat, agentManager);
+      return withMeta(dispatchFree(chatId, senderId, senderType, content, agentsInChat, agentManager));
   }
 }
 
@@ -370,6 +433,40 @@ function dispatchRoundtable(
 }
 
 // ─── 投票式 ─────────────────────────────────────────
+/**
+ * 从话题文本里抽取投票选项。找不到时回退 ['方案A','方案B']（既有行为）。
+ * 支持：显式前缀（选项/方案/备选：a,b,c）、A or B / A 还是 B、编号列表 1. A 2. B
+ */
+export function extractVoteOptions(content: string): string[] {
+  const text = String(content || '');
+
+  // 1) 显式前缀：选项：A,B,C / 方案: A、B / 备选：...
+  const labelled = text.match(/[选项方案备选][：:]\s*(.+)/);
+  if (labelled) {
+    const parts = labelled[1]
+      .split(/[,，、\n；;]/)
+      .map((s) => s.replace(/^[-•*\d.、)\s]+/, '').trim())
+      .filter(Boolean);
+    if (parts.length >= 2) return parts.slice(0, 8);
+  }
+
+  // 2) 「A 还是 B」/「A or B」/「A vs B」
+  const alt = text.match(/([^，。？！?,\s]{1,20}?)\s*(?:还是|或者|\bor\b|\bvs\.?\b|\bversus\b)\s*([^，。？！?,\s]{1,20})/i);
+  if (alt) {
+    const a = alt[1].trim(), b = alt[2].trim();
+    if (a && b && a.length <= 20 && b.length <= 20 && a !== b) return [a, b];
+  }
+
+  // 3) 编号列表：1. A 2. B 3. C
+  const numbered = text.match(/(?:^|\n)\s*[1-9][.、)）]\s*([^\n]+)/g);
+  if (numbered && numbered.length >= 2) {
+    const parts = numbered.map((s) => s.replace(/^\s*[1-9][.、)）]\s*/, '').trim()).filter(Boolean);
+    if (parts.length >= 2) return parts.slice(0, 8);
+  }
+
+  return ['方案A', '方案B'];
+}
+
 function dispatchVote(
   chatId: string, senderId: string, content: string,
   agents: any[]
@@ -379,11 +476,8 @@ function dispatchVote(
     return dispatchFree(chatId, senderId, 'user', content, agents, null as any);
   }
 
-  // 尝试从消息中提取选项（逗号分隔或数字编号）
-  const optionMatch = content.match(/[选项方案][：:]\s*(.+)/);
-  const options = optionMatch
-    ? optionMatch[1].split(/[,，、\n]/).filter(Boolean).map((s: any) => s.trim())
-    : ['方案A', '方案B'];
+  // 尝试从消息中提取选项：支持「选项：A,B,C」「方案：…」「A or B」「A 还是 B」「1. A 2. B」
+  const options = extractVoteOptions(content);
 
   const responses: ModeDispatchResult['responses'] = [];
     for (const agent of activeAgents) {
@@ -439,20 +533,28 @@ export function dispatchDebateSummary(
 
 /**
  * 处理圆桌的后续轮次
+ *
+ * @param prevRound 上一轮各位成员的发言（由 ws-handler 传进来，拼进 prompt 让本轮有上下文）
  */
 export function dispatchRoundtableNext(
-  chatId: string, agents: any[], round: number, maxRounds: number
+  chatId: string, agents: any[], round: number, maxRounds: number, prevRound?: any[]
 ): ModeDispatchResult | null {
   if (round >= maxRounds) {
     // 最后一轮结束 → 总结
     const firstAgent = agents[0];
     if (!firstAgent) return null;
 
+    // 把各方发言汇总给主持人，避免"总结 = 复述第一条"
+    const allReplies = (prevRound || [])
+      .map((r: any) => `【${r.agentName || '某AI'}】\n${r.content || ''}`)
+      .join('\n\n');
+
     // 使用模板系统渲染圆桌总结 prompt
     const { prompt: summaryPrompt } = renderPrompt('roundtable', 'summary', {
       chatId,
-      content: `圆桌讨论第 ${round} 轮结束`,
+      content: `圆桌讨论第 ${round} 轮结束` + (allReplies ? `\n\n以下是各位成员各轮发言：\n${allReplies}` : ''),
       senderId: 'system',
+      allReplies,
     });
 
     return {
@@ -466,12 +568,17 @@ export function dispatchRoundtableNext(
     };
   }
 
+  // 上一轮发言摘要（给本轮成员看他们上一轮说过什么、别人说了什么）
+  const prevSummary = (prevRound || [])
+    .map((r: any) => `【${r.agentName || '某AI'}】\n${(r.content || '').slice(0, 1200)}`)
+    .join('\n\n');
+
   const responses: ModeDispatchResult['responses'] = [];
   for (let i = 0; i < agents.length; i++) {
     // 使用模板系统渲染圆桌轮次 prompt
     const { prompt: roundPrompt } = renderPrompt('roundtable', 'round', {
       chatId,
-      content: '',
+      content: prevSummary ? `（上一轮发言见下）\n${prevSummary}` : '',
       senderId: 'system',
       round: round + 1,
       maxRounds,

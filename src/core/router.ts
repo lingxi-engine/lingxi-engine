@@ -10,7 +10,7 @@ import { runToolsLoop, prepareMessagesForRequest, type ChatMessage } from "../to
 import type { ToolRegistry } from "../tools/registry.js";
 import type { Agent, Database, AgentManager } from "../types/index.js";
 import { decideAutoResume } from "./autonomy.js";
-import { dispatchByMode, type ModeDispatchResult } from "./chat-modes.js";
+import { dispatchByMode, type ModeDispatchResult, type ConcreteChatMode } from "./chat-modes.js";
 import { Clarifier } from "./clarifier.js";
 import { compactMessages, selectHistoryByBudget } from "./compaction.js";
 import { Critic } from "./critic.js";
@@ -241,7 +241,7 @@ export class MessageRouter {
     this.debateEngine = new DebateEngine(client as any, model);
   }
 
-  async handleIncoming(event: { chatId: string; senderType: 'user' | 'agent'; senderId: string; content: string; replyTo?: string; meta?: any }): Promise<ModeDispatchResult & { shouldRespond: boolean; agentsInChat: Agent[] }> {
+  async handleIncoming(event: { chatId: string; senderType: 'user' | 'agent'; senderId: string; content: string; replyTo?: string; meta?: any }): Promise<ModeDispatchResult & { shouldRespond: boolean; agentsInChat: Agent[]; resolvedMode?: ConcreteChatMode; autoReason?: string }> {
     const { chatId, senderType, senderId, content } = event;
     const bench = event.meta;
     const msgId = `msg-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
@@ -254,15 +254,25 @@ export class MessageRouter {
     const chatMode = getChatMode(chatId);
 
     if (senderType === 'user') {
-      // 统一交给 chat-modes 调度器（free/route/debate/chain/roundtable/vote 六模式）
+      // 统一交给 chat-modes 调度器（free/route/debate/chain/roundtable/vote/brainstorm，外加 auto）
       const dispatch = await dispatchByMode(chatId, chatMode, senderId, senderType, content, agentsInChat, this.agentManager, this.db, this.aiHub);
       // 把调度结果里的触发消息 id 回填为真实落库的 msgId（保证 RAG 检索与 replyTo 正确）
       let responses = dispatch.responses.map(r => ({ ...r, bench, triggerMessage: { ...r.triggerMessage, id: msgId } }));
-      // free 模式保留"@提及则仅被 @ 的 AI 回复"的既有行为
-      if (chatMode === 'free' && mentionedAgents.length > 0) {
+      // 实际执行模式（auto 已解析成具体模式）
+      const effectiveMode = dispatch.resolvedMode || (chatMode as ConcreteChatMode);
+      // free 模式保留"@提及则仅被 @ 的 AI 回复"的既有行为（auto 落到 free 时同样适用）
+      if (effectiveMode === 'free' && mentionedAgents.length > 0) {
         responses = responses.filter(r => mentionedAgents.some(a => a.id === r.agentId));
       }
-      return { shouldRespond: responses.length > 0, responses, needsFollowUp: dispatch.needsFollowUp, followUpContext: dispatch.followUpContext, agentsInChat };
+      return {
+        shouldRespond: responses.length > 0,
+        responses,
+        needsFollowUp: dispatch.needsFollowUp,
+        followUpContext: dispatch.followUpContext,
+        agentsInChat,
+        resolvedMode: dispatch.resolvedMode,
+        autoReason: dispatch.autoReason,
+      };
     } else {
       // Agent 发的消息：其他 Agent 按 autonomy 决定是否回复
       const responses: (ModeDispatchResult['responses'][number] & { bench?: any })[] = [];

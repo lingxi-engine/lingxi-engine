@@ -782,8 +782,20 @@ export function processUserMessage(
     // 链式模式：严格串行（上一步输出落库后下一步才开始）
     const isChain = result.followUpContext?.type === 'chain';
 
+    // auto 模式：把自动挑选出的模式广播给前端（toast 提示"本次按 X 模式协作"）
+    if (result.autoReason) {
+      try {
+        broadcast({
+          type: 'chat.mode.auto',
+          chatId,
+          mode: result.resolvedMode,
+          reason: result.autoReason,
+        });
+      } catch { /* 广播失败不影响流程 */ }
+    }
+
     // 首轮回复：收集每个 AI 的输出，供后续汇总/开票使用
-    const collected = await runResponses(
+    let collected = await runResponses(
       chatId, senderId, result.responses, broadcast, router, nameOf, isChain
     );
 
@@ -803,7 +815,7 @@ export function processUserMessage(
             // B8: 子轮次上限跟随用户配置的 maxRounds（绝对安全上限 12 防失控），不再一刀切截断为 3
             const configuredSub = Number(followUp.maxRounds);
             const roundtableCap = Number.isFinite(configuredSub) && configuredSub >= 1 ? Math.min(Math.floor(configuredSub), 12) : MAX_FOLLOWUP_SUBROUNDS;
-            next = dispatchRoundtableNext(chatId, agents, followUp.round, roundtableCap);
+            next = dispatchRoundtableNext(chatId, agents, followUp.round, roundtableCap, collected);
             followUp = next?.needsFollowUp ? next.followUpContext : undefined;
             // 圆桌每轮计入 subRoundGuard
             subRoundGuard++;
@@ -826,7 +838,9 @@ export function processUserMessage(
             followUp = undefined;
           }
           if (!next || !next.responses?.length) break;
-          await runResponses(chatId, senderId, next.responses, broadcast, router, nameOf, false);
+          // 关键：后续轮次的产出也要收回来，供下一阶段（收敛/总结）使用。
+          // 修复前这里丢弃了返回值，collected 永远是第一轮的 → 圆桌第2/3轮看不到上一轮、头脑风暴收敛看不到发散结果。
+          collected = await runResponses(chatId, senderId, next.responses, broadcast, router, nameOf, false);
         }
         if (followUp && guard >= MAX_FOLLOWUP_ROUNDS) { // B8: 仅在仍有后续轮次时告警，自然收尾不误报
           console.warn(`[WS] followUp 轮次达到上限 (${MAX_FOLLOWUP_ROUNDS})，可能存在异常循环，强制结束`);

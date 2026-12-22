@@ -196,7 +196,10 @@ const DEFAULT_TEMPLATES: ChatModeTemplates = {
 稍后其他成员会回复你。保持开放态度。`,
     },
     summary: {
-      template: `圆桌讨论已结束。请作为主持人对本次讨论做一个简洁的总结，归纳各方达成的共识和主要分歧。`,
+      template: `圆桌讨论已结束。请作为主持人对本次讨论做一个简洁的总结，归纳各方达成的共识和主要分歧。
+
+以下是各位成员在讨论中各轮的发言：
+{{allReplies}}`,
       forceJson: true,
       jsonSchema: {
         type: 'object',

@@ -1349,7 +1349,7 @@ export function updateChatName(id: string, name: string | null) {
   markDirty();
 }
 
-export const CHAT_MODES = ['free', 'route', 'debate', 'chain', 'roundtable', 'vote', 'brainstorm'] as const;
+export const CHAT_MODES = ['free', 'route', 'debate', 'chain', 'roundtable', 'vote', 'brainstorm', 'auto'] as const;
 export type ChatModeType = typeof CHAT_MODES[number];
 
 export function getChatMode(chatId: string): ChatModeType {
