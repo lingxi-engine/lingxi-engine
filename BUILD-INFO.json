@@ -1,14 +1,13 @@
 {
-    "version": "2.0.47",
-    "commit": "0fbd3bb",
-    "buildTime": "2026-12-21T12:49:36.3655981Z",
-    "builder": "pack-release.ps1",
-    "highlights": [
-        "跨实例（多台电脑）社交全链路：LAN 发现 → 互相加好友 → 跨实例私聊/建群/群聊 → 群里调用对方 AI 实时回话",
-        "好友 AI 授权跨实例转发：授权申请自动转发到对方引擎建 pending，对方同意后即可拉进群；对方离线返回 PEER_OFFLINE 明确提示",
-        "群会话消息合并读取：裸群 ID 自动展开 -human / -agents 子会话（时间排序+按 id 去重），跨实例群聊不再漏消息",
-        "跨实例成员别名 xlan:<instanceId>:<userId>：各实例数字号撞号时不再误判成自己，勾选值不再被 Number() 截断",
-        "安装脚本兼容性：better-sqlite3 原生模块仅 Node 22/24/25/26 有预编译二进制（18/20 会退到 node-gyp 编译失败）；ARM64 识别；macOS/Linux 默认 Node 22；Windows 启动脚本不再写死路径"
-    ],
-    "notes": "v2.0.47 打通跨实例社交全链路（好友/私聊/建群/群里用对方 AI）并修复安装脚本在 Node 18/20 与 ARM64 上的兼容问题。"
+    "version":  "2.0.48",
+    "commit":  "046724e",
+    "buildTime":  "2026-12-22T00:03:28.3912824Z",
+    "builder":  "pack-release.ps1",
+    "highlights":  [
+                       "子代理/多智能体协作可观测性落盘：data/ledger/{subagent,collab,msg}-YYYY-MM-DD.jsonl 追加式台账，跨重启可查；新增 /api/observability/subagents 与 /api/observability/ledger/:kind/:id",
+                       "/metrics 新增子代理总数/耗时、协作会话总数/耗时、Agent 间消息计数与 4 个实时 gauge",
+                       "上下文压实/滚动窗口、steer 中断、工具执行与重试协调器加固；goal 执行器接线与追踪修复",
+                       "会话能力对齐测试 + 子代理可观测性测试（vitest 93 文件 / 1215 用例全过）"
+                   ],
+    "notes":  "v2.0.48 子代理与多智能体协作可观测性落盘（台账 + 指标 + 查询 API），并加固上下文压实、steer 中断与 goal 执行器。"
 }

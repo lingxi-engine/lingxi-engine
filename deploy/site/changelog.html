@@ -27,6 +27,17 @@ h1{font-size:32px;margin:40px 0 20px}
 <h1>更新日志</h1>
 
 <div class="version">
+<h2>v2.0.48</h2>
+<div class="date">2026-12-22</div>
+<ul>
+<li>子代理/多智能体协作可观测性落盘：新增 <code>data/ledger/*.jsonl</code> 追加式台账（子代理终态、协作会话终态、Agent 间消息），跨重启可查，接口 <code>/api/observability/subagents</code>、<code>/api/observability/ledger/:kind/:id</code></li>
+<li>/metrics 新增子代理总数/耗时、协作会话总数/耗时、Agent 消息计数与 4 个实时 gauge</li>
+<li>上下文压实、滚动窗口、steer 中断、工具执行与重试协调器加固</li>
+<li>goal 执行器接线与追踪修复，补齐会话能力对齐测试</li>
+</ul>
+</div>
+
+<div class="version">
 <h2>v2.0.47</h2>
 <div class="date">2026-12-20</div>
 <ul>
