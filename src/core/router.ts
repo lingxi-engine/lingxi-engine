@@ -1352,7 +1352,7 @@ export class MessageRouter {
       // 每轮无条件注入（不过滤、不占 maxFacts 配额），AI 不能改（自动写入路径不碰这个字段）。
       // 用户说「记住 X」，X 就会一直在 prompt 里，不再被 5 条配额或词面匹配漏掉。
       try {
-        const pinnedRaw = (agent as any).pinnedFacts ?? (agent as any).pinned_facts;
+        const pinnedRaw = agent.pinnedFacts ?? agent.pinned_facts;
         let pinned: Record<string, any> = {};
         if (typeof pinnedRaw === 'string' && pinnedRaw.trim()) {
           try { pinned = JSON.parse(pinnedRaw); } catch { pinned = {}; }
@@ -1363,8 +1363,15 @@ export class MessageRouter {
           .filter(([k, v]) => k && v !== undefined && v !== null && String(v).trim() !== '' && String(v) !== '[object Object]');
         if (pinnedEntries.length) {
           lines.push('## 用户钉死的长期记忆（必须遵守，AI 不可修改）');
+          // 20261222: 总长度闸门 —— 50 条 × 500 字 = 25KB 足以把上下文挤爆（后面 COMPACT_MAX_TOKENS 默认 80K）。
+          // 超过 6000 字就截停在条边界，宁可少注几条也不能把整段 prompt 撑坏。
+          const PINNED_TOTAL_MAX = 6000;
+          let pinnedChars = 0;
           for (const [k, v] of pinnedEntries.slice(0, 50)) {
-            lines.push(`- ${k}：${String(v).slice(0, 500)}`);
+            const line = `- ${k}：${String(v).slice(0, 500)}`;
+            if (pinnedChars + line.length > PINNED_TOTAL_MAX) break;
+            pinnedChars += line.length + 1;
+            lines.push(line);
           }
           lines.push('');
         }

@@ -1194,8 +1194,8 @@ export function createAgent(id: string, userId: string, displayName: string, per
   if (!_db) throw new Error('DB not initialized');
   const now = Date.now();
   cachedPrepare(
-    `INSERT INTO agents (id, user_id, display_name, model, personality, autonomy, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, userId, displayName, model || '', personality, autonomy, now);
+    `INSERT INTO agents (id, user_id, display_name, model, personality, autonomy, pinned_facts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, userId, displayName, model || '', personality, autonomy, '{}', now);
   return getAgent(id);
 }
 

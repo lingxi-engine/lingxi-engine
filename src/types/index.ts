@@ -16,6 +16,9 @@ export interface Agent {
   memory_summary?: string;
   memoryFacts?: Record<string, string>;
   memory_facts?: string | Record<string, string>;
+  /** 20261222: 手动钉死的永久记忆（每轮必注、AI 不可改），DTO 与 DB 原始行两种形态都可能出现 */
+  pinnedFacts?: Record<string, string>;
+  pinned_facts?: string | Record<string, string>;
   personalityDims?: Record<string, number>;
 }
 

@@ -74,7 +74,7 @@ describe('router：pinnedFacts 每轮无条件注入', () => {
     const s = read('src/core/router.ts');
     expect(s).toContain('pinned_facts 注入失败');
     expect(s).toMatch(/用户钉死的长期记忆/);
-    expect(s).toMatch(/pinnedFacts \?\? \(agent as any\)\.pinned_facts/);
+    expect(s).toMatch(/agent\.pinnedFacts \?\? agent\.pinned_facts/);
   });
 
   it('注入不经过 scheduleMemoryForReply 的 maxFacts=5 配额（独立 lines.push）', () => {
@@ -135,6 +135,19 @@ describe('前端：两份 HTML + app.js + i18n', () => {
     expect(js).toContain('async function deletePinnedMemory(');
     // loadMemoryContent 里接入
     expect(js).toMatch(/loadMemoryContent[\s\S]{0,800}_pinnedFacts = \(mem\.pinnedFacts/);
+  });
+
+  it('删除按钮用 data-key + 事件委托，不拼内联 onclick 字符串（引号注入/截断修复）', () => {
+    const js = read('web/js/app.js');
+    const block = js.slice(js.indexOf('function renderPinnedMemory()'), js.indexOf('async function addPinnedMemory()'));
+    // 旧实现是 onclick="deletePinnedMemory(' + esc(k) + ')" —— esc 把 ' 转成 &#39;，HTML 解码后引号复活
+    // 只看真正的 button 行（注释里说明历史问题不算）
+    const buttonLines = block.split(/\r?\n/).filter(l => l.includes('<button'));
+    expect(buttonLines.length).toBeGreaterThan(0);
+    for (const l of buttonLines) expect(l).not.toContain('onclick');
+    expect(block).toContain('data-key=');
+    expect(block).toContain('pinned-del-btn');
+    expect(block).toContain('addEventListener');
   });
 
   it('i18n 7 种语言都有固定记忆 key', () => {

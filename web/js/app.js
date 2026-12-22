@@ -2872,12 +2872,25 @@ function renderPinnedMemory() {
   if (!box) return;
   const keys = Object.keys(_pinnedFacts || {});
   if (!keys.length) { box.innerHTML = '<div style="color:var(--text3)">' + t('memory.pinnedEmpty') + '</div>'; return; }
+  // 20261222 修复：原来用 onclick="deletePinnedMemory('...esc(k)...')" 拼内联 JS——
+  //   esc() 会把 ' 变成 &#39;，HTML 解码后引号重新出现 → JS 字符串被提前截断（含引号的 key 直接语法错/可注入）。
+  //   改用 data-key + 事件委托，key 永远只走属性值，不进 JS 代码。
   box.innerHTML = keys.map(function(k){
     return '<div style="display:flex;justify-content:space-between;align-items:center;padding:3px 0;border-bottom:1px solid var(--border)">'
       + '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(String(_pinnedFacts[k])) + '">' + esc(k) + '：' + esc(String(_pinnedFacts[k]).slice(0, 80)) + '</span>'
-      + '<button class="btn-sm" style="color:var(--red);border-color:var(--red);font-size:10px;padding:1px 6px;flex-shrink:0;margin-left:6px" onclick="deletePinnedMemory(\'' + esc(k).replace(/'/g, '\\\'') + '\')">×</button>'
+      + '<button class="btn-sm pinned-del-btn" data-key="' + esc(k) + '" style="color:var(--red);border-color:var(--red);font-size:10px;padding:1px 6px;flex-shrink:0;margin-left:6px">×</button>'
       + '</div>';
   }).join('');
+  // 事件委托：只绑一次（换 innerHTML 不会丢）
+  if (!box._pinnedDelBound) {
+    box._pinnedDelBound = true;
+    box.addEventListener('click', function(ev){
+      const btn = ev.target && ev.target.closest ? ev.target.closest('.pinned-del-btn') : null;
+      if (!btn) return;
+      const key = btn.getAttribute('data-key') || '';
+      if (key) deletePinnedMemory(key);
+    });
+  }
 }
 async function addPinnedMemory() {
   const k = (document.getElementById('pinnedKeyInput').value || '').trim();

@@ -1940,8 +1940,8 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     try {
       const { personality, memory, pinnedFacts } = req.body || {};
       const updates: Record<string, any> = {};
-      if (personality !== undefined) updates.personality = personality || '';
-      if (memory !== undefined) updates.memory_summary = memory || '';
+      if (personality) updates.personality = personality;
+      if (memory) updates.memory_summary = memory;
       // 20261222: pinnedFacts = 手动钉死的永久记忆（每轮必注、AI 不可改）
       if (pinnedFacts !== undefined) {
         const clean: Record<string, string> = {};
