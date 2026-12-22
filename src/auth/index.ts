@@ -324,6 +324,17 @@ export function logout(sessionId: string): void {
   db.revokeSession(sessionId);
 }
 
+/**
+ * v2.0.50 官网账号中心：为「已由官网验证过密码」的本地镜像用户直接签发本机会话。
+ * 镜像行 password_hash 为空（密码只在官网校验），所以不能走 loginWithEmail 的 bcrypt 比对。
+ * 只给内部调用：调用方必须先用官网接口确认过身份，绝不暴露成 HTTP 入口。
+ */
+export async function issueSessionForUser(userId: string): Promise<LoginResult> {
+  const user = db.getUser(userId);
+  if (!user) throw new Error('用户不存在');
+  return _createSession(user);
+}
+
 // ── 内部：创建会话 + 签 JWT ──
 
 async function _createSession(user: any): Promise<LoginResult> {

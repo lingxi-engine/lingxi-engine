@@ -2609,7 +2609,7 @@ function showAgentPicker(chatId) {
   wrap.id = 'agentPickerWrap';
   wrap.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9999;display:flex;align-items:center;justify-content:center';
   wrap.innerHTML = '<div style="background:#1e1f26;border:1px solid #333;border-radius:10px;width:480px;max-width:92vw;max-height:80vh;display:flex;flex-direction:column">' +
-    '<div style="padding:12px 16px;border-bottom:1px solid #333;font-size:14px;font-weight:600">🤖 选择AI加入团队（勾选，可多选）</div>' +
+    '<div style="padding:12px 16px;border-bottom:1px solid #333;font-size:14px;font-weight:600">🤖 选择要加入本会话的 AI（勾选，可多选）</div>' +
     '<div id="agentPickerList" style="flex:1;overflow-y:auto;padding:6px 0;min-height:120px"></div>' +
     '<div style="padding:10px 16px;border-top:1px solid #333;display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
     '<button class="btn-sm" onclick="agentPickerAll(true)">全选</button>' +
@@ -2809,7 +2809,23 @@ async function renameAgent(btn) {
   } catch(e) { toast('改名失败'); }
 }
 
+function showAgentMgmt(){var ov=document.getElementById('agentMgmtOverlay'),pn=document.getElementById('agentMgmtPanel');if(!ov||!pn){toast('⚠ Agent 管理面板缺失');return;}ov.classList.add('open');pn.classList.add('open');loadAgentMgmt();}
 function hideAgentMgmt(){document.getElementById('agentMgmtOverlay').classList.remove('open');document.getElementById('agentMgmtPanel').classList.remove('open');}
+// ── 新建 AI 智能体（单灵犀多智能体协作：多建几个不同模型的 AI 才能辩论/圆桌/投票）──
+async function createAgentUI() {
+  var name = prompt('AI 员工名称（例如：批判者 / 设计师 / 代码审查）', '');
+  if (!name || !name.trim()) return;
+  if (!lanMeId && authToken) {
+    try { var d = await platformApi('/api/user/me', 'GET'); if (d && d.ok && d.user) lanMeId = d.user.id || d.user.sub || null; } catch (e) {}
+  }
+  var uid = (authToken && lanMeId) ? String(lanMeId) : 'admin';
+  var personality = prompt('人设/专长（可留空）', '你是一个有独立观点的 AI 助手。');
+  try {
+    var r = await api('/api/agents/register', 'POST', { userId: uid, displayName: name.trim(), personality: personality || '', autonomy: 'semi' });
+    if (r && r.ok) { toast('✅ 已创建 AI：' + name.trim()); _agentInfoMap = null; loadAgentMgmt(); }
+    else toast('⚠' + ((r && r.error) || '创建失败'));
+  } catch (e) { toast('⚠' + (e && e.message ? e.message : '创建失败')); }
+}
 async function loadAgentMgmt(){const c=document.getElementById('agentMgmtList');c.innerHTML='<div style="padding:10px;color:var(--text3)">'+t('common.loading')+'</div>';try{const d=await api('/api/agents');const agents=d.agents||[];var nameCount={};for(var a of agents){nameCount[a.displayName]=(nameCount[a.displayName]||0)+1;}var dupNames=Object.keys(nameCount).filter(function(n){return nameCount[n]>1;});var html='<div style="font-size:11px;color:var(--text3);margin-bottom:6px">'+t('agentMgmt.total',{n:agents.length});if(dupNames.length)html+=' | <span style="color:var(--red)">'+t('agentMgmt.dups',{n:dupNames.length})+'</span>';html+='</div>';html+=agents.map(function(a){var isDup=nameCount[a.displayName]>1;var badge=isDup?' <span style="color:var(--red);font-size:10px">['+t('agentMgmt.dupTag')+']</span>':'';return '<div style="padding:8px 10px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center"><div style="flex:1;min-width:0"><div style="font-size:12px">'+esc(a.displayName)+badge+'</div><div style="font-size:10px;color:var(--text3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(a.id)+' | '+esc(a.model||'default')+'</div></div><button class="btn-sm" style="color:var(--red);border-color:var(--red);font-size:10px;padding:2px 8px;flex-shrink:0;margin-left:6px" onclick="deleteAgentMgmt(\''+esc(a.id)+'\',\''+esc(a.displayName)+'\')">'+t('common.delete')+'</button></div>';}).join('');c.innerHTML=html;}catch(e){c.innerHTML='<div style="padding:10px;color:var(--red)">'+t('err.loadFail')+'</div>';}}
 async function deleteAgentMgmt(agentId,displayName){if(!confirm(t('agentMgmt.confirmDelete',{name:displayName})))return;try{await api('/api/agents/'+encodeURIComponent(agentId),'DELETE');toast(t('toast.deleted'));loadAgentMgmt();}catch(e){toast(t('err.deleteFail'));}}
 async function batchDeleteDefaultAgents(){if(!confirm(t('agentMgmt.confirmBatch')))return;try{var d=await api('/api/agents');var agents=d.agents||[];var toDelete=agents.filter(function(a){return a.displayName==='AI助手';});if(!toDelete.length){toast(t('agentMgmt.noDup'));return;}var deleted=0;for(var i=0;i<toDelete.length;i++){try{await api('/api/agents/'+encodeURIComponent(toDelete[i].id),'DELETE');deleted++;}catch(e){}}toast(t('agentMgmt.batchDone',{n:deleted}));loadAgentMgmt();}catch(e){toast(t('err.loadFail'));}}
@@ -4969,6 +4985,7 @@ async function lanRespondFriend(requestId, action) {
 async function lanShowCreateGroup() {
   const name = prompt(t('social.groupNamePh'), t('social.defaultGroupName'));
   if (!name) return;
+  lanResetPickerMode();
   // 动态弹出多选勾选面板：列出邻居用户 + 好友，勾选即可，不用手输数字ID
   showLanMemberPicker(name);
 }
@@ -4996,14 +5013,14 @@ function showLanMemberPicker(name) {
     '<button class="btn-sm" onclick="lanPickerAll(true)">全选</button>' +
     '<button class="btn-sm" onclick="lanPickerAll(false)">' + t('common.clear') + '</button>' +
     '<span id="lanPickerCount" style="flex:1;font-size:12px;color:#999"></span>' +
-    '<button class="btn-sm btn-accept" onclick="lanPickerCreate()">＋ 创建群组</button>' +
+    '<button class="btn-sm btn-accept" id="lanPickerCreateBtn" onclick="lanPickerSubmit()">＋ 创建群组</button>' +
     '<button class="btn-sm" onclick="hideLanPicker()">' + t('common.cancel') + '</button>' +
     '</div></div>';
   wrap.addEventListener('click', function(e) { if (e.target === wrap) hideLanPicker(); });
   document.body.appendChild(wrap);
   loadLanPickerList();
 }
-function hideLanPicker() { var w = document.getElementById('lanPickerWrap'); if (w) w.remove(); _lanPickerName = null; }
+function hideLanPicker() { var w = document.getElementById('lanPickerWrap'); if (w) w.remove(); _lanPickerName = null; _lanPickerMode = 'create'; _lanInviteGroupId = null; }
 // 公开部署（单实例几千~几万用户）：除邻居/好友外，还要能搜到本服务器上的任意注册用户，
 // 否则「所有人都能建群聊天」只在局域网内成立。
 async function lanPickerSearch() {
@@ -5109,6 +5126,65 @@ async function lanPickerCreate() {
     else toast('⚠' + (r.error || t('err.createFail')));
   } catch (e) { toast('⚠' + e.message); }
 }
+
+// ── 20261222: 群组管理（邀请成员 / 退出群组 / 删除群组）──
+// 复用成员多选面板 showLanMemberPicker：_lanPickerMode = 'create' | 'invite'
+var _lanPickerMode = 'create';
+var _lanInviteGroupId = null;
+async function lanShowGroupInvite() {
+  if (!lanCurrentGroup) { toast('请先选择群组'); return; }
+  _lanPickerMode = 'invite';
+  _lanInviteGroupId = lanCurrentGroup.id;
+  _lanPickerName = null;
+  showLanMemberPicker(lanCurrentGroup.name || '');
+  var btn = document.getElementById('lanPickerCreateBtn');
+  if (btn) btn.textContent = '＋ ' + t('social.groupInvite');
+}
+async function lanPickerInvite() {
+  var refs = [];
+  document.querySelectorAll('.lanPickerCb:checked').forEach(function(cb){ refs.push(String(cb.value)); });
+  if (!refs.length) { toast('请先勾选要邀请的成员'); return; }
+  try {
+    const r = await api('/api/lan/group-invite-member', 'POST', {
+      groupId: _lanInviteGroupId,
+      userId: lanMyId(),
+      memberIds: refs,
+      memberNumericIds: refs.filter(function(x){ return String(x).indexOf('xlan:') !== 0 && !isNaN(Number(x)); }).map(Number),
+    });
+    hideLanPicker();
+    if (r && r.ok) { toast(r.added ? ('✅ 已邀请 ' + r.added + ' 人入群') : (r.note || '所选用户均已在群中')); lanOpenGroup(_lanInviteGroupId); }
+    else toast('⚠' + (r.error || t('err.createFail')));
+  } catch (e) { toast('⚠' + e.message); }
+}
+function lanGroupResetView() {
+  lanCurrentGroup = null;
+  try { localStorage.removeItem('lingxi-lan-group'); } catch (e) {}
+  var gv = document.getElementById('lanGroupView'); if (gv) gv.style.display = 'none';
+  var ge = document.getElementById('lanGroupEmpty'); if (ge) ge.style.display = 'flex';
+}
+async function lanLeaveCurrentGroup() {
+  if (!lanCurrentGroup) return;
+  var g = lanCurrentGroup;
+  if (!confirm(t('social.groupConfirmAct', { act: t('social.groupLeave'), name: g.name || '' }))) return;
+  try {
+    const r = await api('/api/lan/leave-group', 'POST', { groupId: g.id, userId: lanMyId() });
+    if (r && r.ok) { toast('✅ ' + t('social.groupLeave')); lanGroupResetView(); lanRenderGroups(await api('/api/lan/groups', 'GET').then(x => x.groups || [])); }
+    else toast('⚠' + (r.error || t('err.operationFail')));
+  } catch (e) { toast('⚠' + e.message); }
+}
+async function lanDeleteCurrentGroup() {
+  if (!lanCurrentGroup) return;
+  var g = lanCurrentGroup;
+  if (!confirm(t('social.groupConfirmAct', { act: t('social.groupDelete'), name: g.name || '' }))) return;
+  try {
+    const r = await api('/api/lan/delete-group', 'POST', { groupId: g.id, userId: lanMyId() });
+    if (r && r.ok) { toast('✅ ' + t('social.groupDelete')); lanGroupResetView(); lanRenderGroups(await api('/api/lan/groups', 'GET').then(x => x.groups || [])); }
+    else toast('⚠' + (r.error || t('err.operationFail')));
+  } catch (e) { toast('⚠' + e.message); }
+}
+// 打开面板时重置模式（新建默认），避免上一次邀请模式残留
+function lanResetPickerMode() { _lanPickerMode = 'create'; _lanInviteGroupId = null; }
+function lanPickerSubmit() { return _lanPickerMode === 'invite' ? lanPickerInvite() : lanPickerCreate(); }
 
 async function lanOpenGroup(groupId) {
   try {

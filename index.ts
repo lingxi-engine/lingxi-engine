@@ -73,7 +73,7 @@ import * as zlib from 'zlib';
 import express from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest } from './src/storage/db.js';
+import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers } from './src/storage/db.js';
 // FIX-BACKUP(2026-12-08): 备份实现位于 src/storage/backup.ts（此前从未被 import，
 // 导致 (db as any).exportBackup() 运行时必然 TypeError → /api/export/backup 100% 报 500，
 // 而 backup-roundtrip.test.ts 直接 import 该死文件，测试全绿、缺陷长期隐身）。
@@ -86,6 +86,7 @@ import { AppDirectoryStore } from './src/storage/app-directory.js';
 import { apiRateLimit, authRateLimit, loginIpRateLimit, loginAccountRateLimit, codeSendRateLimit } from './src/middleware/rate-limit.js';
 import { pairAndCreateRoom, createSameInstanceGroup } from './src/social/same-instance-social.js';
 import { MessageRouter } from './src/core/router.js';
+import { pickChatMode } from './src/core/chat-modes.js';
 import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
@@ -93,7 +94,7 @@ import { steerManager } from './src/core/steer.js';
 import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, type PeerMessage } from './src/core/instance-mesh.js';
 import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, announceLanNow, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
-import { LanSocialHub, LAN_SOCIAL_CHANNEL } from './src/net/lan-social.js';
+import { LanSocialHub, LAN_SOCIAL_CHANNEL, humanChatId as lanHumanChatId, agentChatId as lanAgentChatId } from './src/net/lan-social.js';
 import { fetchPlatform } from './src/net/platform-fetch.js';
 import { ToolRegistry } from './src/tools/registry.js';
 import { ExecutorTool } from './src/tools/executor-tool.js';
@@ -137,6 +138,8 @@ import { DebugPanel } from './src/dev/debug-panel.js';
 import { VisionManager } from './src/ai/vision.js';
 import * as auth from './src/auth/index.js';
 import { registrationOpen, registrationClosedReply } from './src/auth/registration-gate.js';
+// v2.0.50 官网账号中心：唯一账号由灵犀官网统一分配（LINGXI_ACCOUNT_HUB 配置后生效）
+import { accountHubEnabled, hubRegister, hubLogin, hubLoginByNumericId, mirrorHubUser, persistHubBinding, findLocalMirror, hubUserToken, hubSearchUsers, hubUserByNumericId, hubUserByEmail, hubFriendRequest, hubFriendList, hubFriendRequests, hubFriendRespond, hubFriendDelete } from './src/auth/account-hub.js';
 import { issueWsTicket, consumeWsTicket, WS_TICKET_TTL_MS } from './src/auth/ws-ticket.js';
 import { initGoalTrackerTable, GoalTracker, type ProjectGoal } from './src/core/goal-tracker.js';
 // 2026-12-21 追平项 4：把「目标闭环自治执行引擎 v2.0」接进生产。
@@ -228,6 +231,8 @@ interface VerificationCode {
   code: string;
   username?: string;
   expiresAt: number;
+  /** 发码时间戳：用于 60 秒重发冷却（与过期时间区分，过期后仍能被冷却判断） */
+  sentAt?: number;
 }
 
 const verificationCodes = new Map<string, VerificationCode>();
@@ -1095,8 +1100,8 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
     try {
       const { email, password, display_name, invite_code, agent_binding, email_code } = req.body;
       // ── 注册邮箱验证码（2026-11-30 修复）──
-      // REGISTRATION_REQUIRE_EMAIL_CODE=true 时强制必填；否则选填（填了就必须正确）
-      const requireEmailCode = /^(1|true|on|yes)$/i.test(String(process.env.REGISTRATION_REQUIRE_EMAIL_CODE || ''));
+      // 2026-12-22 强制校验：默认必填；只有显式设 REGISTRATION_REQUIRE_EMAIL_CODE=false/0/off/no 才关闭
+      const requireEmailCode = !/^(0|false|off|no)$/i.test(String(process.env.REGISTRATION_REQUIRE_EMAIL_CODE ?? '').trim());
       if (requireEmailCode || email_code) {
         if (!email_code) return res.status(400).json({ error: '请先获取邮箱验证码', code: 'email_code_required' });
         const storedCode = verificationCodes.get(email);
@@ -1113,6 +1118,54 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         if (storedCode.code !== String(email_code)) return res.status(400).json({ error: '验证码错误' });
         verificationAttempts.delete(email);
         verificationCodes.delete(email);
+      }
+      // ── v2.0.50 官网账号中心：全网唯一账号由灵犀官网分配 ──
+      // 配置了 LINGXI_ACCOUNT_HUB 时：先在官网注册（号段全网唯一），再把账号镜像到本地 users 表，
+      // 本地签发 JWT（当前会话用本机 token）。
+      // 2026-12-22 统一 ID：配置了官网账号中心时，注册/登录必须走官网，官网不可达或关闭注册时
+      // 直接报错，绝不再回退本地自增号段 —— 否则会出现「同一邮箱一台机器一个 ID」的多套号。
+      if (accountHubEnabled()) {
+        try {
+          const hub = await hubRegister(email, password, display_name, invite_code);
+          if (hub.ok && hub.user) {
+            const localId = mirrorHubUser(db, hub.user);
+            const mirror = db.getUser(localId) || db.getUserByNumericId(Number(hub.user.numeric_id));
+            let tokens: any = {};
+            try {
+              // 镜像行密码为空 → 直接建本地会话（官网已校验过密码）
+              tokens = await auth.issueSessionForUser(localId);
+            } catch (te: any) {
+              console.warn('[AccountHub] 本地会话签发失败:', te?.message || te);
+            }
+            let agent: any = undefined;
+            if (agent_binding === 'auto_default' && mirror) {
+              try {
+                agent = manager.register(mirror.id, `${display_name || mirror.display_name}的灵犀引擎`, `${display_name || mirror.display_name} 的 AI 助手`, 'semi');
+                if (defaultModel) { try { await manager.update(agent.id, { model: defaultModel, modelSource: 'local' }); } catch {} }
+              } catch (ae: any) { console.warn('[AccountHub] 建 AI 失败:', ae?.message || ae); }
+            }
+            try { persistHubBinding(mirror?.id || localId, Number(hub.user.numeric_id), hub.accessToken || ''); } catch {}
+            try { announceLanNow(); } catch {}
+            console.log(`[AccountHub] 官网注册成功 · numeric_id=${hub.user.numeric_id} · 本地镜像=${localId}`);
+            return res.json({
+              ok: true, user: mirror || hub.user, agent,
+              ...tokens,
+              accountSource: 'hub',
+              hubUser: hub.user,
+              hubToken: hub.accessToken,
+            });
+          }
+          if (hub.code === 'registration_closed') {
+            return res.status(403).json({ error: '官网已关闭公开注册，请联系管理员', code: 'registration_closed' });
+          }
+          if (hub.error && /已被注册|已存在|exists/i.test(hub.error)) {
+            return res.status(400).json({ error: hub.error });
+          }
+          return res.status(503).json({ error: `官网注册失败：${hub.error || '账号服务不可用'}`, code: hub.code || 'account_hub_failed' });
+        } catch (he: any) {
+          console.warn('[AccountHub] 官网注册异常:', he?.message || he);
+          return res.status(503).json({ error: '官网账号服务不可达，请稍后再试', code: 'account_hub_unreachable' });
+        }
       }
       const result = await auth.register({
         email, password, displayName: display_name, inviteCode: invite_code,
@@ -1168,6 +1221,46 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
     try {
       const { email, password } = req.body;
       if (!email || !password) return res.status(400).json({ error: '邮箱和密码必填' });
+      // ── v2.0.50 官网账号中心：先用官网校验（全网唯一账号），成功则镜像+签发本机会话 ──
+      // 2026-12-22 统一 ID：账号中心启用时登录失败必须有明确结论，不能落回本地自增号账号。
+      let hubLoginDone = false;
+      if (accountHubEnabled()) {
+        let hubResult: any = null;
+        try {
+          hubResult = await hubLogin(email, password);
+        } catch (he: any) { console.warn('[AccountHub] 官网登录异常:', he?.message || he); }
+        if (hubResult && hubResult.ok && hubResult.user) {
+          const localId = mirrorHubUser(db, hubResult.user);
+          let mirror = db.getUser(localId) || db.getUserByNumericId(Number(hubResult.user.numeric_id));
+          if (!mirror) {
+            // 镜像行可能因为唯一键冲突没建起来（例如本地老库同号段被占用）→ 重试一次并显式报错
+            try { mirror = (db as any).getUserByNumericId?.(Number(hubResult.user.numeric_id)) || null; } catch { mirror = null; }
+          }
+          if (!mirror) {
+            console.warn('[AccountHub] 官网登录成功但本地镜像缺失，无法签发本机会话:', hubResult.user.numeric_id);
+            return res.status(503).json({ error: '官网账号同步失败，请稍后再试', code: 'account_mirror_failed' });
+          }
+          const result = await auth.issueSessionForUser(localId);
+          if (isUserBanned((result as any)?.user?.id ?? (result as any)?.userId)) {
+            try { auth.logout((result as any)?.sessionId ?? (result as any)?.sid); } catch {}
+            return res.status(403).json({ error: '该账号已被封禁，请联系管理员' });
+          }
+          try { persistHubBinding(localId, Number(hubResult.user.numeric_id), hubResult.accessToken || ''); } catch {}
+          hubLoginDone = true;
+          try {
+            const ac: any = (globalThis as any).__appConnect;
+            if (ac && email && password) void ac.linkAccount(String(email), String(password), ac.hubUrl || undefined);
+          } catch { /* ignore */ }
+          // 镜像行无本地密码；返回官网 token 供前端/调用方继续访问官网 API
+          return res.json({ ok: true, ...result, accountSource: 'hub', hubToken: hubResult.accessToken, hubUser: hubResult.user });
+        }
+        if (hubResult && hubResult.code === 'account_hub_unreachable') {
+          return res.status(503).json({ error: '官网账号服务不可达，请稍后再试', code: 'account_hub_unreachable' });
+        }
+        // 官网校验失败（密码错/账号不存在等）→ 仍然允许本地旧账号（2026-12-22 之前注册的）用本地密码登录，
+        // 但不再新建任何本地单独账号（注册路径统一走官网）。
+      }
+      if (!hubLoginDone) {
       const result = await auth.loginWithEmail(email, password);
       // 2026-12-04：封禁拦截（密码校验通过后再查，避免泄露账号是否存在）
       if (isUserBanned((result as any)?.user?.id ?? (result as any)?.userId)) {
@@ -1180,6 +1273,7 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         if (ac && email && password) void ac.linkAccount(String(email), String(password), ac.hubUrl || undefined);
       } catch { /* ignore */ }
       res.json({ ok: true, ...result });
+      }
     } catch (err: any) {
       res.status(401).json({ error: err.message });
     }
@@ -1190,6 +1284,30 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
     try {
       const { numeric_id, password } = req.body;
       if (!numeric_id || !password) return res.status(400).json({ error: '数字ID和密码必填' });
+      // v2.0.50 官网账号中心：数字 ID 是全网唯一的（官网分配），先向官网登录
+      if (accountHubEnabled()) {
+        let hubResult: any = null;
+        try {
+          hubResult = await hubLoginByNumericId(Number(numeric_id), password);
+        } catch (he: any) { console.warn('[AccountHub] 官网数字ID登录异常:', he?.message || he); }
+        if (hubResult && hubResult.ok && hubResult.user) {
+          const localId = mirrorHubUser(db, hubResult.user);
+          const mirror = db.getUser(localId) || db.getUserByNumericId(Number(hubResult.user.numeric_id));
+          if (!mirror) {
+            return res.status(503).json({ error: '官网账号同步失败，请稍后再试', code: 'account_mirror_failed' });
+          }
+          const result = await auth.issueSessionForUser(localId);
+          if (isUserBanned((result as any)?.user?.id ?? (result as any)?.userId)) {
+            try { auth.logout((result as any)?.sessionId ?? (result as any)?.sid); } catch {}
+            return res.status(403).json({ error: '该账号已被封禁，请联系管理员' });
+          }
+          try { persistHubBinding(localId, Number(hubResult.user.numeric_id), hubResult.accessToken || ''); } catch {}
+          return res.json({ ok: true, ...result, accountSource: 'hub', hubToken: hubResult.accessToken, hubUser: hubResult.user });
+        }
+        if (hubResult && hubResult.code === 'account_hub_unreachable') {
+          return res.status(503).json({ error: '官网账号服务不可达，请稍后再试', code: 'account_hub_unreachable' });
+        }
+      }
       const result = await auth.loginWithNumericId(Number(numeric_id), password);
       // 2026-12-04：封禁拦截（密码校验通过后再查，避免泄露账号是否存在）
       if (isUserBanned((result as any)?.user?.id ?? (result as any)?.userId)) {
@@ -1426,15 +1544,22 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
     if (!email || !email.includes('@')) {
       return res.status(400).json({ error: '请输入有效的邮箱地址' });
     }
-    // 60 秒重发冷却（防滥用）：上次生成不足 60s 则拒绝
+    // 60 秒重发冷却（防滥用）：上次发码不足 60s 则拒绝（用 sentAt，不用 expiresAt 倒推）
     const prevCode = verificationCodes.get(email);
-    if (prevCode && prevCode.expiresAt - Date.now() > 4 * 60 * 1000) {
+    const lastSentAt = prevCode ? (prevCode.sentAt ?? (prevCode.expiresAt - 5 * 60 * 1000)) : 0;
+    if (lastSentAt && Date.now() - lastSentAt < 60 * 1000) {
       return res.status(429).json({ error: '发送太频繁，请 60 秒后再试' });
     }
+    // 已注册邮箱不再发码（防对老账号刷验证码邮件）
+    try {
+      if (db.getUserByEmail(email)) {
+        return res.status(400).json({ error: '该邮箱已注册，请直接登录或找回密码' });
+      }
+    } catch { /* 查询失败不阻断发码 */ }
     const code = String(randomInt(100000, 1000000));
     const expiresAt = Date.now() + 5 * 60 * 1000;
     const username = req.body.username;
-    verificationCodes.set(email, { email, code, username, expiresAt });
+    verificationCodes.set(email, { email, code, username, expiresAt, sentAt: Date.now() });
     // ── SMTP 模式：配置 SMTP_HOST/SMTP_USER/SMTP_PASS 后真实发邮件（需 npm i nodemailer）──
     if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
       try {
@@ -1472,6 +1597,8 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
   // ── 旧版兼容：验证码注册（保留 demo 模式） ──
   app.post('/api/auth/register-with-email', (req, res) => {
     if (!registrationOpen()) return registrationClosedReply(res);
+    // 2026-12-22 统一 ID：账号中心启用后，本地自增号段的旁路注册一律关闭，所有新号只能由官网发。
+    if (accountHubEnabled()) return res.status(403).json({ error: '账号统一由官网注册分配，请使用 /api/auth/register', code: 'unified_account_required' });
     try {
       const { email, code, username } = req.body;
       if (!email || !code) return res.status(400).json({ error: '邮箱和验证码必填' });
@@ -1512,6 +1639,8 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
   // ── 旧版用户名注册（兼容） ──
   // P0-3 修复: 添加 requireAuth，防止无鉴权无限创建用户
   app.post('/api/users/register', requireAuth, (req, res) => {
+    // 2026-12-22 统一 ID：账号中心启用后禁止本机自增号段的用户名注册
+    if (accountHubEnabled()) return res.status(403).json({ error: '账号统一由官网注册分配', code: 'unified_account_required' });
     const { displayName, username } = req.body;
     const name = username || displayName;
     if (!name) return res.status(400).json({ error: '用户名不能为空' });
@@ -2076,6 +2205,26 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   });
 
   // ── Agent 绑定技能 API ──
+  // 删除智能体（前端「Agent 管理」面板 deleteAgentMgmt / batchDeleteDefaultAgents 调用）
+  app.delete('/api/agents/:id', requireAuth, (req, res) => {
+    try {
+      const id = String(req.params.id || '');
+      if (!id) return res.status(400).json({ error: '缺少 agent id' });
+      const existing = (manager as any).get?.(id);
+      if (!existing) return res.status(404).json({ error: '智能体不存在' });
+      // 越权防护：非管理员只能删自己的 Agent
+      const jwtUser = (req as any).user;
+      const jwtSid = String(jwtUser?.sid || '');
+      const isLocalAuto = jwtSid === 'admin-auto' || jwtSid === 'admin-token' || jwtSid === 'platform-admin' || jwtUser?.sub === 'admin';
+      if (!isLocalAuto && String(existing.userId || '') !== String(jwtUser?.sub || '') && String(existing.userId || '') !== String(jwtUser?.numeric_id || '')) {
+        return res.status(403).json({ error: '只能删除自己的智能体' });
+      }
+      const okDel = deleteAgentRow(id);
+      if (!okDel) return res.status(404).json({ error: '智能体不存在' });
+      res.json({ ok: true });
+    } catch (err: any) { res.status(500).json({ error: err.message }); }
+  });
+
   app.post('/api/agents/:id/skills', requireAuth, (req, res) => {
     try {
       const { skillIds } = req.body;
@@ -2276,7 +2425,14 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         send('done', { model: modelId, full });
         return full;
       };
-      const mt = mode || 'free';
+      const requestedMode = mode || 'free';
+      let mt = requestedMode;
+      // auto 模式：按话题特征 + 模型数量挑一个具体模式（与群聊 pickChatMode 同一套规则）
+      if (requestedMode === 'auto') {
+        const picked = pickChatMode(String(message || ''), models.length);
+        mt = picked.mode;
+        send('start', { mode: mt, requestedMode: 'auto', reason: picked.reason });
+      }
       if (mt === 'free' || mt === 'brainstorm') {
         const p = mt === 'brainstorm' ? '你是一个创意顾问。请针对用户的问题提出你的独特想法和建议，要具体、有创意。' : '你是一个有用的AI助手。请回答用户的问题。';
         await Promise.all(models.map(m => callModel(m, p).catch(e => { send('error', { model: m, error: e.message }); return ''; })));
@@ -3961,19 +4117,9 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       });
       startInstanceMesh(meshPlatformUrl, meshToken, port, agentIds, pkgVersion);
       console.log(`[Mesh] 已启用，平台: ${meshPlatformUrl}`);
-      // WebRTC P2P 直连层：信令走平台 relay，DataChannel 打通后 peer 消息自动直走 P2P（MESH_P2P=0 关闭，缺 node-datachannel 自动降级 relay）
-      void (async () => {
-        try {
-          const stun = (process.env.P2P_STUN || '').split(',').map((s: string) => s.trim()).filter(Boolean);
-          const ok = await initP2P({
-            getPublicKey: () => { try { return getIdentityPublicKeyB64(getDB()); } catch { return ''; } },
-            enabled: (process.env.MESH_P2P || '1') !== '0',
-            stunServers: stun.length ? stun : undefined,
-          });
-          if (ok) { bootstrapP2P(); console.log('[Mesh] P2P 直连层已启用'); }
-          else console.log('[Mesh] P2P 不可用（MESH_P2P=0 或 node-datachannel 缺失），保持 relay 模式');
-        } catch (e: any) { console.warn('[Mesh] P2P 初始化失败，保持 relay 模式:', e?.message || e); }
-      })();
+      // v2.0.50 #3 去掉 P2P：跨机通讯一律走官网/中继（不再尝试 WebRTC DataChannel 直连）。
+      // 保留 initP2P 调用点以外的东西不动，只把开关钉死为关闭：即便 .env 写了 MESH_P2P=1 也不启用。
+      console.log('[Mesh] P2P 直连已停用（v2.0.50 统一走官网/中继），保持 relay 模式');
       // 自动把本机所有带 numeric_id 的用户注册到平台，供其他实例搜索加好友/聊天。
       // 尽力而为、不阻塞启动，但日志要说真话：按实际响应统计成功/失败，而不是请求刚派出去就宣布"已注册"。
       try {
@@ -3999,12 +4145,9 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     }
 
 
-    // P2P 直连：主动向某实例打通 WebRTC DataChannel（打通后 peer 消息自动改走 P2P，平台仅作信令+兜底）
-    app.post('/api/mesh/p2p-connect', requireAuth, async (req, res) => {
-      const { toInstance } = req.body || {};
-      if (!toInstance) return res.status(400).json({ ok: false, error: '需要 toInstance' });
-      const ok = await p2pConnect(String(toInstance));
-      res.json({ ok, connected: isP2PConnected(String(toInstance)), p2p: getP2PStats() });
+    // P2P 直连：v2.0.50 已停用（统一走官网/中继）。保留路由形状返回 410，让老客户端明白原因而不是 404。
+    app.post('/api/mesh/p2p-connect', requireAuth, async (_req, res) => {
+      res.status(410).json({ ok: false, error: 'P2P 直连已停用（v2.0.50 统一走官网/中继）', p2p: { ready: false, peers: {} } });
     });
 
 
@@ -4122,6 +4265,15 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     return String(u.sub || u.numeric_id || '');
   };
 
+  // v2.0.50 #2 官网社交中心：从请求里取官网 token（body 里的 hubToken 优先，其次 Authorization 头）缺省回落 .env 绑定值
+  const hubUserTokenFromReq = (req: any): string => {
+    const bt = req?.body?.hubToken || req?.query?.hubToken || '';
+    if (bt) return String(bt);
+    const auth = String(req?.headers?.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    if (auth && auth.length > 20) return auth;
+    return hubUserToken();
+  };
+
   // ── 前端用：状态 / 邻居 / 搜索 ──
   app.get('/api/lan/status', requireAuth, (_req, res) => {
     res.json({ ok: true, ...getLanSelfInfo(), socialChannel: LAN_SOCIAL_CHANNEL });
@@ -4135,11 +4287,52 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     res.json({ ok: true, peers, count: peers.length });
   });
 
+  // ── 2026-12-22 统一 ID：按数字 ID / 邮箱精确定位唯一账号 ──
+  // 设计：ID 必须只有一个 —— 每个账号全站只有一个 numeric_id，这两个端点只返回「唯一」的那一条。
+  // 供加好友/搜索：用户可输入 ID、邮箱、用户名，但最终都解析成 numeric_id 再建立关系。
+  app.get('/api/lan/user-by-id', requireAuth, (req, res) => {
+    try {
+      const nid = Number(req.query.numericId || req.query.numeric_id || 0);
+      if (!Number.isFinite(nid) || nid <= 0) return res.status(400).json({ ok: false, error: '无效的数字 ID' });
+      const row: any = getDB().prepare('SELECT id, numeric_id, display_name FROM users WHERE numeric_id = ?').get(nid);
+      if (!row) return res.status(404).json({ ok: false, error: '用户不存在' });
+      const me: any = (req as any).user || {};
+      res.json({
+        ok: true,
+        user: {
+          numericId: Number(row.numeric_id),
+          displayName: row.display_name || `用户${row.numeric_id}`,
+          userId: String(row.id),
+          isSelf: String(row.id) === String(me.sub || me.id || '') || String(row.numeric_id) === String(me.numeric_id ?? ''),
+        },
+      });
+    } catch (err: any) { res.status(500).json({ ok: false, error: err.message }); }
+  });
+
+  app.get('/api/lan/user-by-email', requireAuth, (req, res) => {
+    try {
+      const em = String((req.query.email as string) || '').trim().toLowerCase();
+      if (!em || !em.includes('@')) return res.status(400).json({ ok: false, error: '无效的邮箱' });
+      const row: any = getDB().prepare('SELECT id, numeric_id, display_name FROM users WHERE lower(email) = ?').get(em);
+      if (!row) return res.status(404).json({ ok: false, error: '用户不存在' });
+      const me: any = (req as any).user || {};
+      res.json({
+        ok: true,
+        user: {
+          numericId: Number(row.numeric_id),
+          displayName: row.display_name || `用户${row.numeric_id}`,
+          userId: String(row.id),
+          isSelf: String(row.id) === String(me.sub || me.id || '') || String(row.numeric_id) === String(me.numeric_id ?? ''),
+        },
+      });
+    } catch (err: any) { res.status(500).json({ ok: false, error: err.message }); }
+  });
+
   // 全站用户搜索：公开部署下（单实例几千~几万用户）所有注册用户都必须能互相搜到。
   // 旧实现只搜「本机 LAN 用户 + 在线邻居」，同一台服务器上的其他注册用户根本搜不到
   // → 表现为「加不了好友」。现在以本实例用户表为主，LAN/Mesh 邻居作为补充。
   // 隐私：只返回 numericId/displayName/userId/isSelf，不返回 email/status。
-  app.get('/api/lan/search', requireAuth, (req, res) => {
+  app.get('/api/lan/search', requireAuth, async (req, res) => {
     try {
       const q = String((req.query.q as string) || '').trim().slice(0, 64);
       const me: any = (req as any).user || {};
@@ -4147,19 +4340,66 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const myNid = String(me.numeric_id || '');
       if (!q) return res.json({ ok: true, results: [] });
 
+      // ── v2.0.50 #2 官网社交中心：搜人先问官网（全网唯一账号，不会出现「同号三条」）──
+      // 2026-12-22 统一 ID：官网模式下发号唯一（numeric_id），搜人先按「数字 ID 精确」或「邮箱精确」定位唯一账号；
+      // 只有按数字 ID/邮箱 定不到时才按昵称模糊搜（结果仍按 numeric_id 去重）。
+      if (accountHubEnabled()) {
+        try {
+          const tok = hubUserTokenFromReq(req);
+          const toResult = (u: any) => ({
+            numericId: Number(u.numericId ?? u.numeric_id ?? 0),
+            displayName: u.displayName || u.display_name || u.username || '',
+            userId: String(u.userId || u.id || ''),
+            instanceId: '',
+            local: false,
+            source: 'hub',
+            isSelf: String(u.userId || '') === myId || String(u.numericId ?? u.numeric_id ?? '') === myNid,
+          });
+          // (1) 纯数字 → 按唯一 numeric_id 精确查
+          if (/^\d+$/.test(q)) {
+            const exact = await hubUserByNumericId(Number(q), { token: tok });
+            if (exact.ok && exact.user) return res.json({ ok: true, results: [toResult(exact.user)], total: 1, source: 'hub' });
+            return res.json({ ok: true, results: [], total: 0, source: 'hub' });
+          }
+          // (2) 邮箱形态 → 按邮箱精确查唯一账号
+          if (q.includes('@')) {
+            const exact = await hubUserByEmail(q, { token: tok });
+            if (exact.ok && exact.user) return res.json({ ok: true, results: [toResult(exact.user)], total: 1, source: 'hub' });
+            return res.json({ ok: true, results: [], total: 0, source: 'hub' });
+          }
+          // (3) 昵称模糊搜：按 numeric_id 去重，一个号只返回一条
+          const hub = await hubSearchUsers(q, { token: tok });
+          if (hub.ok && Array.isArray(hub.results)) {
+            const seenNid = new Set<string>();
+            const results = hub.results.map(toResult).filter((r: any) => {
+              const k = String(r.numericId || r.userId);
+              if (!k || seenNid.has(k)) return false;
+              seenNid.add(k);
+              return true;
+            });
+            return res.json({ ok: true, results, total: results.length, source: 'hub' });
+          }
+        } catch (he: any) { console.warn('[AccountHub] 官网搜索失败，回退本机搜索:', he?.message || he); }
+      }
+
       const results: any[] = [];
       const seen = new Set<string>();
       const push = (r: any) => {
-        const k = `${String(r.instanceId || '')}:${String(r.userId || r.numericId)}`;
+        // 2026-12-22 统一 ID：同一 numeric_id 只保留第一条（一个账号只能出现一次）
+        const k = `${String(r.instanceId || '')}:${String(r.numericId ?? r.userId)}`;
         if (seen.has(k)) return;
         seen.add(k);
         results.push(r);
       };
 
-      // 1) 本实例用户（主力）：按数字 ID / 昵称搜，最多 50 条
-      const rows = (() => {
-        try { return db.searchUsers(q, 50) as any[]; } catch { return [] as any[]; }
-      })();
+      // 1) 本实例用户（主力）：按数字 ID / 邮箱 / 昵称搜，最多 50 条
+      // 2026-12-22：邮箱输入改走 getUserByEmail 精确定位（searchUsers 只匹配昵称/ID）
+      let rows: any[] = [];
+      if (q.includes('@')) {
+        try { const u = (db as any).getUserByEmail?.(q); if (u) rows = [u]; } catch { rows = []; }
+      } else {
+        try { rows = db.searchUsers(q, 50) as any[]; } catch { rows = []; }
+      }
       for (const u of rows) {
         if (!u || u.numeric_id == null) continue;
         const isSelf = String(u.id) === myId || String(u.numeric_id) === myNid;
@@ -4223,8 +4463,8 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         if (s1.step()) { localResults.push(s1.getAsObject()); }
         s1.free();
       }
-      const s2 = raw.prepare('SELECT id, numeric_id, display_name, email, status, created_at FROM users WHERE display_name LIKE ? OR id LIKE ? LIMIT 20');
-      s2.bind([`%${q}%`, `%${q}%`]);
+      const s2 = raw.prepare('SELECT id, numeric_id, display_name, email, status, created_at FROM users WHERE display_name LIKE ? OR id LIKE ? OR email LIKE ? LIMIT 20');
+      s2.bind([`%${q}%`, `%${q}%`, `%${q}%`]);
       while (s2.step()) {
         const row = s2.getAsObject();
         if (!localResults.find(r => r.id === row.id)) localResults.push(row);
@@ -4277,6 +4517,57 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const fromUserId = selfId;
       if (!fromUserId || !toNumericId) return res.status(400).json({ error: 'fromUserId 和 toNumericId 必填' });
 
+      // ── 2026-12-22 统一 ID：加好友入口支持「数字 ID / 邮箱 / 用户名」三种输入，
+      //    但无论是哪种，最终都解析成唯一的 numeric_id 再走好友申请（ID 必须只有一个）。
+      let resolvedToNumericId = Number(toNumericId);
+      const _rawTo = String(toNumericId).trim();
+      if (!/^\d+$/.test(_rawTo)) {
+        // 非纯数字：当作邮箱或用户名，先在官网/本机查唯一账号
+        let resolvedUser: any = null;
+        if (accountHubEnabled()) {
+          try {
+            const tok = hubUserTokenFromReq(req);
+            if (_rawTo.includes('@')) {
+              const r = await hubUserByEmail(_rawTo, { token: tok });
+              if (r.ok && r.user) resolvedUser = r.user;
+            } else {
+              const r = await hubSearchUsers(_rawTo, { token: tok });
+              if (r.ok && Array.isArray(r.results)) {
+                // 先精确匹配昵称，再取第一条（结果按 numeric_id 唯一）
+                const exact = r.results.find((u: any) => String(u.displayName || u.display_name || '') === _rawTo);
+                resolvedUser = exact || r.results[0] || null;
+              }
+            }
+          } catch (he: any) { console.warn('[AccountHub] 加好友解析目标账号失败:', he?.message || he); }
+        }
+        if (!resolvedUser) {
+          try {
+            const byEmail = _rawTo.includes('@') ? (db as any).getUserByEmail?.(_rawTo) : null;
+            const localUser = byEmail || ((db as any).getUserByDisplayName?.(_rawTo)) || null;
+            if (localUser) resolvedUser = { numericId: localUser.numeric_id, numeric_id: localUser.numeric_id, displayName: localUser.display_name, userId: localUser.id };
+          } catch { /* ignore */ }
+        }
+        if (!resolvedUser || !Number(resolvedUser.numericId ?? resolvedUser.numeric_id)) {
+          return res.status(404).json({ error: '未找到该用户（请用数字 ID、邮箱或用户名）', code: 'user_not_found' });
+        }
+        resolvedToNumericId = Number(resolvedUser.numericId ?? resolvedUser.numeric_id);
+        if (!Number.isFinite(resolvedToNumericId) || resolvedToNumericId <= 0) {
+          return res.status(404).json({ error: '未找到该用户（请用数字 ID、邮箱或用户名）', code: 'user_not_found' });
+        }
+      }
+      const _toNid = resolvedToNumericId;
+
+      // ── v2.0.50 #2 官网社交中心：好友关系以官网为权威源（全网唯一账号，不会同号误判）──
+      if (accountHubEnabled()) {
+        try {
+          const hub = await hubFriendRequest(fromUserId, _toNid, message || '', { token: hubUserTokenFromReq(req) });
+          if (hub && hub.ok) {
+            return res.json({ ...hub, toNumericId: _toNid, source: 'hub' });
+          }
+          console.warn('[AccountHub] 官网好友申请失败，回退本机/LAN:', hub?.error || hub);
+        } catch (he: any) { console.warn('[AccountHub] 官网好友申请异常，回退本机:', he?.message || he); }
+      }
+
       // ── 同实例优先（公开部署最常见）：对方就是本服务器的注册用户 ──
       // 旧实现直接走 lanSocial.sendFriendRequest()，它只认「LAN 邻居在线」，
       // 同一台服务器上的其他注册用户永远找不到 → 几万用户的公开站根本加不了好友。
@@ -4285,7 +4576,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         // 公开部署几万用户：不能 listUsers() 全表拉取，按数字 ID 定点查（走 idx_users_numeric_id）
         const target = (() => {
           try {
-            const hit = (db.searchUsers(String(toNumericId), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(toNumericId));
+            const hit = (db.searchUsers(String(_toNid), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(_toNid));
             return hit ? db.getUser(hit.id) : undefined;
           } catch { return undefined; }
         })();
@@ -4323,7 +4614,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
       let r: any;
       try {
-        r = await lanSocial.sendFriendRequest(fromUserId, Number(toNumericId), message || '', bodyInstanceId || undefined);
+        r = await lanSocial.sendFriendRequest(fromUserId, _toNid, message || '', bodyInstanceId || undefined);
       } catch (e: any) {
         console.warn('[friends] 跨实例好友申请失败:', e?.message || e);
         return res.status(400).json({ ok: false, error: e?.message || '好友申请发送失败' });
@@ -4331,20 +4622,28 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       // 2026-12-18 修复：跨实例申请成功时，除对端引擎落库外，本机也记一条 outgoing pending，
       // 否则前端只看到「已发送」但本机 friend-requests 的 outgoing 为空 → 状态显示「等待验证」却查不到记录。
       try {
-        const _t = (db.searchUsers(String(toNumericId), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(toNumericId));
+        const _t = (db.searchUsers(String(_toNid), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(_toNid));
         if (_t && db.getUser(fromUserId)) {
           const _lr = db.sendFriendRequest(fromUserId, _t.id, message || '') as any;
           if (_lr && _lr.error && !/已发送|已经是好友/.test(String(_lr.error))) console.warn('[friends] 本机 outgoing 记录失败:', _lr.error);
         }
       } catch (e: any) { console.warn('[friends] 本机 outgoing 记录异常:', e?.message || e); }
       // 2026-12-18 诊断：把跨实例申请的结果打出来，便于定位「显示等待验证但对方收不到」。
-      console.log('[friends] cross-instance friend-request result:', JSON.stringify({ toNumericId, instanceId: bodyInstanceId || null, ok: r && r.ok, error: r && r.error, requestId: r && r.requestId }));
+      console.log('[friends] cross-instance friend-request result:', JSON.stringify({ toNumericId: _toNid, instanceId: bodyInstanceId || null, ok: r && r.ok, error: r && r.error, requestId: r && r.requestId }));
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
 
-  app.get('/api/lan/friend-requests', requireAuth, (req, res) => {
+  app.get('/api/lan/friend-requests', requireAuth, async (req, res) => {
     const userId = (req.query.userId as string) || lanUserId(req) || '';
+    // v2.0.50 #2 官网社交中心：好友请求以官网为准
+    if (accountHubEnabled()) {
+      try {
+        const hub = await hubFriendRequests(userId, { token: hubUserTokenFromReq(req) });
+        if (hub.ok) return res.json({ ...hub, source: 'hub' });
+        console.warn('[AccountHub] 官网好友请求拉取失败，回退本机:', hub.error);
+      } catch (he: any) { console.warn('[AccountHub] 官网好友请求异常，回退本机:', he?.message || he); }
+    }
     res.json({ ok: true, ...lanSocial.friendRequests(userId) });
   });
 
@@ -4353,6 +4652,14 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const { requestId, action } = req.body || {};
       if (!requestId || !action) return res.status(400).json({ error: 'requestId 和 action 必填' });
       const _selfId = lanUserId(req, (req.body || {}).userId) || '';
+      // v2.0.50 #2 官网社交中心：同意/拒绝以官网为准
+      if (accountHubEnabled()) {
+        try {
+          const hub = await hubFriendRespond(String(requestId), action === 'accept' ? 'accept' : 'reject', _selfId, { token: hubUserTokenFromReq(req) });
+          if (hub.ok) return res.json({ ...hub, source: 'hub' });
+          console.warn('[AccountHub] 官网处理好友申请失败，回退本机:', hub.error);
+        } catch (he: any) { console.warn('[AccountHub] 官网处理好友申请异常，回退本机:', he?.message || he); }
+      }
       const _u: any = (req as any).user || {};
       const _sid = String(_u.sid || '');
       const _bs2 = _sid === 'admin-auto' || _sid === 'platform-admin' || _sid === 'admin-token' || _u.sub === 'admin';
@@ -4367,8 +4674,16 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
 
-  app.get('/api/lan/friends', requireAuth, (req, res) => {
+  app.get('/api/lan/friends', requireAuth, async (req, res) => {
     const userId = lanUserId(req, req.query.userId as string) || '';
+    // v2.0.50 #2 官网社交中心：好友列表以官网为准
+    if (accountHubEnabled()) {
+      try {
+        const hub = await hubFriendList(userId, { token: hubUserTokenFromReq(req) });
+        if (hub.ok) return res.json({ ...hub, source: 'hub' });
+        console.warn('[AccountHub] 官网好友列表拉取失败，回退本机:', hub.error);
+      } catch (he: any) { console.warn('[AccountHub] 官网好友列表异常，回退本机:', he?.message || he); }
+    }
     res.json({ ok: true, friends: lanSocial.friends(userId) });
   });
 
@@ -4410,6 +4725,24 @@ app.use('/uploads', (req: any, res: any, next: any) => {
             found as any[],
           );
           if (g) {
+            // 2026-12-22 FIX：同实例建群只写了 chats/participants，没写 lan_groups/lan_group_members →
+            // 前端「群组」页（/api/lan/groups）看不到刚建的群、/api/lan/group?groupId=team-xxx 404、
+            // 邀请/退出/删除（lanSocial.deleteGroup/leaveGroup/inviteToGroup）全部报「群组不存在」。
+            // 这里把群落回 lan_groups 表，并补上本实例成员行。该群不是 LAN 群，不会触发跨实例同步。
+            try {
+              createLanGroup(String(g.chatId), String(g.name), getLanInstanceId(), chatMode || 'free');
+              for (const m of found as any[]) {
+                addLanGroupMember(
+                  String(g.chatId),
+                  String(m.id),
+                  Number(m.numeric_id) || 0,
+                  String(m.display_name || m.id),
+                  getLanInstanceId(),
+                  Number(m.numeric_id) === Number(owner.numeric_id) ? 'owner' : 'member',
+                  m.agent_id || undefined,
+                );
+              }
+            } catch (le: any) { console.warn('[group-create] 同实例群写入 lan_groups 失败:', le?.message || le); }
             try { broadcast({ type: 'lan.group.created', chatId: LAN_SOCIAL_CHANNEL, groupId: g.chatId, name: g.name, timestamp: Date.now() }); } catch { /* ignore */ }
             return res.json({ ...g, chatMode: chatMode || 'free' });
           }
@@ -4545,6 +4878,14 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const userId = lanUserId(req, ((req.body || {}).userId || (req.query.userId as string))) || '';
       const friendId = String(req.params.friendId || '');
       if (!userId || !friendId) return res.status(401).json({ error: '\u672a\u767b\u5f55\u6216\u8eab\u4efd\u65e0\u6548' });
+      // v2.0.50 #2 官网社交中心：删好友以官网为准
+      if (accountHubEnabled()) {
+        try {
+          const hub = await hubFriendDelete(friendId, userId, { token: hubUserTokenFromReq(req) });
+          if (hub.ok) return res.json({ ...hub, source: 'hub' });
+          console.warn('[AccountHub] 官网删好友失败，回退本机:', hub.error);
+        } catch (he: any) { console.warn('[AccountHub] 官网删好友异常，回退本机:', he?.message || he); }
+      }
       const r = await lanSocial.removeFriend!(userId, friendId);
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
@@ -4555,6 +4896,14 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const { friendId } = req.body || {};
       const userId = lanUserId(req, req.body?.userId);
       if (!userId || !friendId) return res.status(401).json({ error: '未登录或身份无效' });
+      // v2.0.50 #2 官网社交中心：删好友以官网为准
+      if (accountHubEnabled()) {
+        try {
+          const hub = await hubFriendDelete(String(friendId), userId, { token: hubUserTokenFromReq(req) });
+          if (hub.ok) return res.json({ ...hub, source: 'hub' });
+          console.warn('[AccountHub] 官网删好友失败，回退本机:', hub.error);
+        } catch (he: any) { console.warn('[AccountHub] 官网删好友异常，回退本机:', he?.message || he); }
+      }
       const r = await lanSocial.removeFriend!(userId, friendId);
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }

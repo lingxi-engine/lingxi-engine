@@ -155,35 +155,12 @@ export async function initP2P(opts: {
   enabled?: boolean;
   stunServers?: string[];
 }): Promise<boolean> {
-  p2pKeyProvider = opts.getPublicKey || null;
-  const enabled = opts.enabled !== false;
-  p2p = new P2PManager({
-    selfId: instanceId || 'pending',
-    sendSignal: (to, signal) => sendPeerMessage({ type: 'peer.signal', fromInstance: instanceId, toInstance: to, signal, timestamp: Date.now() }),
-    onMessage: (from, payload) => {
-      // DataChannel 收到的 peer 消息，与 relay 收到的走同一入口
-      if (payload && payload.type === 'peer.task' && onPeerTask) onPeerTask(payload as PeerMessage);
-      else if (onPeerMessage) onPeerMessage(payload as PeerMessage);
-    },
-    stunServers: opts.stunServers,
-    enabled,
-  });
-  // selfId 在 startInstanceMesh 里生成，这里可能已存在；保险再设一次
-  if (instanceId) (p2p as any).selfId = instanceId;
-  
-  // 注入签名提供器（用于 P2P 消息签名）
-  if (opts.getPrivateKey) {
-    p2p.getSignData = (payload: any) => {
-      const privateKey = opts.getPrivateKey!();
-      if (!privateKey) return null;
-      const signature = signMeshMessage(payload, privateKey);
-      return { signature, publicKey: p2pKeyProvider ? p2pKeyProvider() : '' };
-    };
-  }
-  
-  const ok = await p2p.init();
-  if (ok && instanceId) console.log('[Mesh] P2P 层已就绪（WebRTC DataChannel 直连）');
-  return ok;
+  // v2.0.50 #3：P2P 直连整体停用。跨机通讯一律走官网/中继（不建 DataChannel）。
+  // 这里硬关，确保老 .env 里写的 MESH_P2P=1 也开不了 P2P。
+  p2p = null;
+  p2pBootstrapped = false;
+  console.log('[Mesh] P2P 直连已停用（v2.0.50 统一走官网/中继），保持 relay 模式');
+  return false;
 }
 
 /** 向所有在线实例广播自己的 E2EE 公钥，并对每个在线 peer 发起 DataChannel 连接 */

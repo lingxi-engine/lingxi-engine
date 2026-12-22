@@ -443,8 +443,33 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       }
 
       // 跨实例好友：走 Mesh 中继
+      // v2.0.50 #2 官网社交中心：先试官网 /api/chats/:id/send-friend（全网唯一账号 ↔ 官网 chatId），
+      // 失败再回退 Mesh/P2P（P2P 已停用，Mesh 仅作 relay 兜底）。
       const _meshUrl = process.env.MESH_PLATFORM_URL || process.env.PLATFORM_URL || '';
       const _meshTok = process.env.MESH_TOKEN || process.env.PLATFORM_TOKEN || '';
+      const _acctHub = String(process.env.LINGXI_ACCOUNT_HUB || '').trim();
+      if (_acctHub && /^(https?:|off$)/i.test(_acctHub) && !/^(off|none|disabled|false|0)$/i.test(_acctHub)) {
+        try {
+          const _hubBase = _acctHub.replace(/\/+$/, '');
+          const _hubTok = String((req as any).headers?.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(process.env.LINGXI_TOKEN || '');
+          const _r = await fetch(`${_hubBase}/api/chats/${encodeURIComponent(chatId)}/send-friend`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...(_hubTok ? { Authorization: `Bearer ${_hubTok}` } : {}) },
+            body: JSON.stringify({ content, fromUserId: String(fromUserId) }),
+            signal: AbortSignal.timeout(8000),
+          });
+          if (_r.ok) {
+            const _d = await _r.json().catch(() => ({}));
+            if (_d && (_d.ok || _d.local || _d.lan)) {
+              // 本地也落库 + 广播给本端（对方由官网/对端引擎转发）
+              const _mid = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+              db.addMessage({ id: _mid, chatId, senderType: 'user', senderId: String(fromUserId), content, type: 'text', timestamp: Date.now() });
+              broadcast({ type: 'message.new', chatId, from: String(fromUserId), senderId: String(fromUserId), senderType: 'user', content, timestamp: Date.now() });
+              return res.json({ ok: true, hub: true, ..._d });
+            }
+          }
+        } catch (he: any) { console.warn('[AccountHub] 官网好友私聊失败，回退 Mesh:', he?.message || he); }
+      }
       if (!_meshUrl || !_meshTok) return res.status(500).json({ error: 'Mesh 未配置' });
 
       if (!Number.isFinite(friendNumericId)) return res.status(400).json({ error: '无法解析好友的数字 ID，跨实例消息无法路由' });

@@ -487,6 +487,7 @@ export class DB {
   searchUsers(keyword: string, limit?: number) { return searchUsers(keyword, limit); }
   getUserByEmail(email: string) { return getUserByEmail(email); }
   getUserByDisplayName(displayName: string) { return getUserByDisplayName(displayName); }
+  getUserByNumericId(numericId: number) { return getUserByNumericId(numericId); }
   
   // Agents
   getAgent(id: string) { return getAgent(id); }
@@ -1227,6 +1228,18 @@ export function updateAgent(agentId: string, updates: Record<string, any>) {
   vals.push(agentId);
   markDirty();
   cachedPrepare(`UPDATE agents SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+}
+
+export function deleteAgent(agentId: string): boolean {
+  if (!_db) return false;
+  const existing = cachedPrepare(`SELECT id FROM agents WHERE id = ?`).get(agentId) as any;
+  if (!existing) return false;
+  // 级联清理：群成员关系 + 该 Agent 的聊天消息
+  try { cachedPrepare(`DELETE FROM participants WHERE agent_id = ?`).run(agentId); } catch {}
+  try { cachedPrepare(`DELETE FROM messages WHERE sender_id = ? AND sender_type = 'agent'`).run(agentId); } catch {}
+  cachedPrepare(`DELETE FROM agents WHERE id = ?`).run(agentId);
+  markDirty();
+  return true;
 }
 
 export function updateAgentMemory(agentId: string, summary: string, facts: Record<string, string>) {

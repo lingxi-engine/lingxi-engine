@@ -23,6 +23,7 @@ import {
 } from './lan-discovery.js';
 import { xlanAlias, parseXlanAlias, isXlanAlias, makeCrossEnginePrivateChatId } from './lan-identity.js';
 import { sendToPeer } from './lan-transport.js';
+import { pickChatMode } from '../core/chat-modes.js';
 
 /** 社交面板订阅的专用频道（WS chatId） */
 export const LAN_SOCIAL_CHANNEL = '__lan_social__';
@@ -1360,7 +1361,15 @@ export class LanSocialHub {
       return;
     }
 
-    if (mode === 'chain') {
+    // auto 模式：按话题特征 + 可用 Agent 数挑一个具体模式（与群聊 pickChatMode 同一套规则）
+    let effMode = mode;
+    if (mode === 'auto') {
+      const picked = pickChatMode(String(topic || ''), agents.length);
+      effMode = picked.mode;
+      this.broadcast({ type: 'lan.agent.note', chatId, message: `🤖 自动模式：本次按「${effMode}」协作（${picked.reason}）` });
+    }
+
+    if (effMode === 'chain') {
       // 链式：串行，后者读前者输出
       let context = topic;
       for (let i = 0; i < agents.length; i++) {
@@ -1369,10 +1378,10 @@ export class LanSocialHub {
         const content = await this.invokeAgent(a, chatId, triggerMsgId, topic, prompt);
         if (content) context += `\n\n【${a.displayName}】${content}`;
       }
-    } else if (mode === 'route') {
+    } else if (effMode === 'route') {
       // 路由：只挑一个（轮询简化为第一个在线）
       const a = agents.find((x) => x.isLocal) || agents[0];
-      await this.invokeAgent(a, chatId, triggerMsgId, topic);    } else if (mode === 'debate') {
+      await this.invokeAgent(a, chatId, triggerMsgId, topic);    } else if (effMode === 'debate') {
       // 辩论：① 各方立场并行开火 → ② 主持人总结（跨引擎多阶段）
       const stances = ['支持方', '反对方', '中立分析方', '批判性思维方'];
       const replies: string[] = [];
@@ -1386,7 +1395,7 @@ export class LanSocialHub {
         await this.invokeAgent(agents[0], chatId, triggerMsgId, topic,
           `【辩论总结】\n\n以下是各方观点：\n${replies.join('\n\n').slice(0, 8000)}\n\n请作为中立的总结者，归纳各方主要观点，指出共识和分歧，给出综合评价。`);
       }
-    } else if (mode === 'roundtable') {
+    } else if (effMode === 'roundtable') {
       // 圆桌：① 第1轮并行 → ② 第2轮（回应他人）→ ③ 主持人总结
       const maxRounds = 3;
       const round1: string[] = [];
@@ -1403,7 +1412,7 @@ export class LanSocialHub {
       }));
       await this.invokeAgent(agents[0], chatId, triggerMsgId, topic,
         `【圆桌总结】\n\n以下是两轮讨论内容：\n${[...round1, ...round2].join('\n\n').slice(0, 12000)}\n\n圆桌讨论已结束。请作为主持人对本次讨论做一个简洁的总结，归纳各方达成的共识和主要分歧。`);
-    } else if (mode === 'vote') {
+    } else if (effMode === 'vote') {
       // 投票：① 独立投票 → ② 开票统计（跨引擎多阶段）
       const votes: string[] = [];
       await Promise.all(agents.map(async (a) => {
@@ -1415,7 +1424,7 @@ export class LanSocialHub {
         await this.invokeAgent(agents[0], chatId, triggerMsgId, topic,
           `【投票开票】\n\n以下是各位 AI 的投票结果：\n${votes.join('\n\n').slice(0, 8000)}\n\n请作为计票员：1. 统计每个选项的得票数；2. 用清单列出开票结果；3. 宣布得票最高的方案，并简述各方理由。`);
       }
-    } else if (mode === 'brainstorm') {
+    } else if (effMode === 'brainstorm') {
       // 头脑风暴：① 发散 → ② 收敛 → ③ 主持人汇总行动项（跨引擎三阶段）
       const ideas: string[] = [];
       await Promise.all(agents.map(async (a) => {
