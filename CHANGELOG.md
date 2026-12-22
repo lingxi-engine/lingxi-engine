@@ -2,6 +2,19 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.51] - 2026-12-22
+手动永久记忆层（固定记忆 pinned_facts）+ 审查修复。
+### 新增
+- 固定记忆 `pinned_facts`：会话「🧠 记忆」弹窗新增「📌 固定记忆」区（名称 + 内容手动添加/删除）；每轮无条件注入 system prompt，不进 `scheduleMemoryForReply` 的 maxFacts=5 配额、不做词面重叠过滤；AI 自动写入路径不碰该列（AI 不可改）
+- `GET/PUT /api/agents/:id/memory` 分别返回/接受 `pinnedFacts`（PUT 清洗空 key/value、截断 60/500 字）
+- 注入带 6000 字符总长度闸门，超限在条边界截停
+- 新增测试 `src/tests/pinned-facts-20261222.test.ts`（19 条）、`src/tests/pinned-facts-runtime-20261222.test.ts`（4 条）
+### 修复
+- 「📋 Agent」卡片只显示前 600 字符导致多个 Agent 被截断 → 改为可滚动列表（点条目看完整 JSON）
+- 固定记忆删除按钮改 data-key + 事件委托（原 `onclick="deletePinnedMemory('...')"` 拼字符串，esc 把引号转成 `&#39;` 后 HTML 解码引号复活 → 语法错/可注入）
+- `PUT /api/agents/:id/memory` 还原 `personality`/`memory` 空串不写入语义（原 `!== undefined` 改法会把空串写进去）
+- `src/types/index.ts` 的 `Agent` 补 `pinnedFacts`/`pinned_facts`，router 去掉 `(agent as any)` 强转
+
 ## [2.0.50] - 2026-12-22
 群组管理功能补全（邀请 / 退出 / 删除）+ 多AI auto + Agent 管理入口 + 官网账号中心。
 ### 新增

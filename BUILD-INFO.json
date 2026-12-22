@@ -1,15 +1,14 @@
 {
-    "version":  "2.0.50",
-    "commit":  "06367dd",
-    "buildTime":  "2026-12-22T14:06:55.7989463Z",
+    "version":  "2.0.51",
+    "commit":  "8652a61",
+    "buildTime":  "2026-12-22T15:00:11.9167418Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
-                       "群组管理功能补全：群组标题栏新增「邀请成员 / 退出群组 / 删除群组」三个按钮（lanShowGroupInvite / lanLeaveCurrentGroup / lanDeleteCurrentGroup），复用成员多选面板；i18n 7 种语言补齐 4 个新 key",
-                       "同实例建群（/api/lan/group-create）写入 lan_groups 表（createLanGroup + addLanGroupMember，owner/member 角色），修复 /api/lan/groups 列表为空、/api/lan/group 404 的问题",
-                       "多AI交互面板补上 auto（自动）模式，与群聊统一按话题特征自动选择协作方式；修复 multi-ai 传 mode=auto 时 400 且双写 header 的报错",
-                       "Agent 管理：新增 DELETE /api/agents/:id（含越权校验 + deleteAgent 级联清理），前端新增 showAgentMgmt / createAgentUI 入口，成员面板新增「添加成员」按钮",
-                       "官网账号中心 src/auth/account-hub.ts（LINGXI_ACCOUNT_HUB 启用，官网为全网唯一账号权威；不配置保持本地注册），停用 P2P 直连统一走官网/中继",
-                       "新增 17 条测试（chat-mode-auto-parity-20261222 + group-ui-actions-20261222），vitest 97 文件 / 1260 用例全过"
+                       "手动永久记忆层 pinned_facts：会话「🧠 记忆」弹窗新增「📌 固定记忆」区，手动添加/删除（名称+内容）；每轮无条件注入 system prompt（不占 maxFacts=5 配额、不做词面过滤），AI 自动写入路径不碰该列（AI 不可改）",
+                       "GET/PUT /api/agents/:id/memory 返回/接受 pinnedFacts；PUT 清洗空 key/value、截断 60/500 字；注入带 6000 字符总长度闸门",
+                       "修复「📋 Agent」卡片只显示前 600 字符导致多 Agent 被截断 → 改为可滚动列表，点条目看完整 JSON",
+                       "审查修复：固定记忆删除按钮改 data-key + 事件委托（原 onclick 拼字符串，esc 把引号转 \u0026#39; 后 HTML 解码引号复活 → 语法错/可注入）；PUT /memory 空串语义还原；Agent 类型补 pinnedFacts",
+                       "新增测试 pinned-facts-20261222（19 条）+ pinned-facts-runtime-20261222（4 条），vitest 99 文件 / 1283 用例全过"
                    ],
-    "notes":  "v2.0.50 群组管理功能补全（邀请/退出/删除）+ 多AI auto 模式 + Agent 管理入口 + 官网账号中心与 P2P 停用。"
+    "notes":  "v2.0.51 手动永久记忆层（固定记忆 pinned_facts）+ 审查修复。"
 }
