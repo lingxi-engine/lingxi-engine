@@ -12,7 +12,7 @@ import type { Agent, Database, AgentManager } from "../types/index.js";
 import { decideAutoResume } from "./autonomy.js";
 import { dispatchByMode, type ModeDispatchResult } from "./chat-modes.js";
 import { Clarifier } from "./clarifier.js";
-import { compactMessages } from "./compaction.js";
+import { compactMessages, selectHistoryByBudget } from "./compaction.js";
 import { Critic } from "./critic.js";
 import { DebateEngine } from "./debate.js";
 import { Evaluator, type EvaluationSummary, type EvaluationRecord } from "./evaluator.js";
@@ -327,7 +327,29 @@ export class MessageRouter {
     // 说话时不算空闲：空闲整理让路，避免边回复边改写记忆。
     try { (globalThis as any).__dreamer?.touch?.(); } catch { /* dreamer 未启动 */ }
 
-    const recentMessages = this.db.listMessages(chatId, 100);
+    // ── 历史消息窗口：按 token 预算回溯选取（2026-12-21 追平项 1）──
+    // 旧实现是 `listMessages(chatId, 100)`：到 100 条就静默丢弃更早的消息，
+    // 用户体感是「它忘了我刚才说过的」，且截断发生在压缩之前、没有任何提示。
+    // 现在：先取最近一页（按时间倒序给 picker），按 token 预算从新往旧累加，
+    // 不够预算就用 (timestamp,id) 游标继续向更早翻页（最多 HISTORY_MAX_PAGES 页），
+    // 最后还原成时间正序。预算可用 HISTORY_TOKEN_BUDGET 覆盖。
+    const HISTORY_TOKEN_BUDGET = Math.max(2000, parseInt(process.env.HISTORY_TOKEN_BUDGET || '40000', 10));
+    const HISTORY_MAX_PAGES = Math.max(1, parseInt(process.env.HISTORY_MAX_PAGES || '5', 10));
+    const HISTORY_PAGE_SIZE = Math.max(10, parseInt(process.env.HISTORY_PAGE_SIZE || '100', 10));
+    const newestPageDesc = [...this.db.listMessages(chatId, HISTORY_PAGE_SIZE)].reverse();
+    const historyPick = await selectHistoryByBudget(
+      newestPageDesc as any[],
+      (before) => {
+        const page = this.db.listMessages ? this.db.listMessages(chatId, HISTORY_PAGE_SIZE, before as any) : [];
+        return [...(page as any[])].reverse();
+      },
+      HISTORY_TOKEN_BUDGET,
+      HISTORY_MAX_PAGES,
+    );
+    const recentMessages = historyPick.messages as typeof newestPageDesc;
+    if (historyPick.truncated) {
+      console.log(`[Router] 历史窗口按预算截断: 取 ${recentMessages.length} 条 / 约 ${historyPick.usedTokens} tokens (budget=${HISTORY_TOKEN_BUDGET})`);
+    }
     // 用户原话（用于判断是否任务类 + 检索知识库）
     const _triggerMsg = recentMessages.find(m => m.id === triggerMsgId);
     const triggerContent = _triggerMsg?.content || recentMessages[recentMessages.length - 1]?.content || '';

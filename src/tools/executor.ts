@@ -15,8 +15,9 @@
 import type { OpenAI } from "openai";
 import "../core/autonomy.js";
 import { estimateMessagesTokens } from "../core/compaction.js";
-import { runWithRetry, retryBudgetFromEnv, describeRetryEvents } from "../core/retry-coordinator.js";
+import { runWithRetry, retryBudgetFromEnv, describeRetryEvents, classifyErrorReason } from "../core/retry-coordinator.js";
 import { UsageTracker } from "../core/usage-tracker.js";
+import { steerManager, steerCommandsToUserMessage } from "../core/steer.js";
 import { setDelegateContext } from "./builtin.js";
 import type { ToolRegistry } from "./registry.js";
 import { isToolCallInMessage, safeJsonParse, type ToolDefinition, type ToolCallRequest, type ToolCallResult } from "./types.js";
@@ -506,6 +507,33 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
       break;
     }
 
+    // ── 2026-12-21 追平项 5：mid-turn steering ──
+    // 用户在 AI 干活中途发的指令（redirect 改方向 / supplement 补充说明 / cancel 停）：
+    // 每轮开头 drain 一次，渲染成一条 user 消息追加进上下文（Hermes mid-turn steer 同思路）。
+    // cancel → 立刻收尾，不再多跑一轮。
+    if (chatId) {
+      try {
+        const steerCmds = steerManager.drain(chatId);
+        if (steerCmds.length > 0) {
+          const cancelCmd = steerCmds.find(c => c.type === 'cancel');
+          if (cancelCmd) {
+            result.finalContent = `已按你的要求中止当前任务方向。${cancelCmd.message ? `（${cancelCmd.message}）` : ''}`;
+            result.stopReason = 'aborted';
+            console.log(`[Executor] mid-turn steer: 用户要求停止（chat=${chatId}）`);
+            break;
+          }
+          const steerText = steerCommandsToUserMessage(steerCmds);
+          if (steerText) {
+            // 用 user 角色：DeepSeek thinking 模式下 assistant 角色插话会缺 reasoning_content → 400
+            messages.push({ role: 'user', content: steerText });
+            console.log(`[Executor] mid-turn steer: 注入 ${steerCmds.length} 条用户指令（chat=${chatId}, types=${steerCmds.map(c => c.type).join(',')}）`);
+          }
+        }
+      } catch (steerErr: any) {
+        console.warn('[Executor] mid-turn steer 读取失败（不阻塞）:', steerErr?.message || steerErr);
+      }
+    }
+
     // ── v2.9.0 上下文预算守卫（2026-11-30 修复）──
     // 工具循环每轮都把 assistant(tool_calls) + tool 结果 push 进 messages，
     // 30 轮任务可累积到 90 万+ 字符，直接撞爆模型输入上限
@@ -690,13 +718,33 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
       } else if (retryOut.suggestedMode === 'stop') {
         const errMsg = lastErr instanceof Error ? lastErr.message : String(lastErr);
         const status = typeof (lastErr as any)?.status === 'number' ? (lastErr as any)?.status : undefined;
-        console.error(`[Executor] AI 调用致命失败 (${status ?? 'no-status'}):`, errMsg);
+        // 2026-12-21 追平项 3：用显式 reason 枚举替代原来的大正则（只有 协议/非协议 两种答案）。
+        // 现在每类错误有各自的中文说明 + 建议处置，用户拿到的提示可操作，而不是 raw 报错。
+        const reasonInfo = classifyErrorReason(lastErr);
+        console.error(`[Executor] AI 调用致命失败 (${status ?? 'no-status'}, reason=${reasonInfo.reason}):`, errMsg);
         result.consecutiveErrors = (result.consecutiveErrors || 0) + 1;
         {
-          const isProtocolErr = /tool_call_id|tool_calls|reasoning_content|Invalid request|invalid temperature|Range of input/i.test(errMsg);
-          result.finalContent = isProtocolErr
-            ? `AI 调用失败（请求格式/上下文配对问题，不是 API Key 或模型名的问题）：${errMsg}。引擎已记录可用于定位的日志，请查看 data/logs 下当天的日志。`
-            : `AI 调用失败：${errMsg}。这通常是配置问题（API Key / 模型名 / 权限），重试无用，请检查引擎配置。`;
+          switch (reasonInfo.reason) {
+            case 'context_overflow':
+              result.finalContent = `AI 调用失败：上下文超长（${reasonInfo.summary}）。引擎已尝试压缩但当前上下文仍超出模型上限，建议开启新对话或让任务拆小后重试。原始错误：${errMsg}`;
+              break;
+            case 'tool_pair_broken':
+            case 'reasoning_missing':
+            case 'invalid_param':
+              result.finalContent = `AI 调用失败（请求格式/上下文配对问题，不是 API Key 或模型名的问题）：${reasonInfo.summary}。原始错误：${errMsg}。引擎已记录可用于定位的日志，请查看 data/logs 下当天的日志。`;
+              break;
+            case 'auth':
+              result.finalContent = `AI 调用失败：${reasonInfo.summary}。请检查引擎配置里的 API Key 是否正确/有效（模型名一般没问题）。原始错误：${errMsg}`;
+              break;
+            case 'billing':
+              result.finalContent = `AI 调用失败：${reasonInfo.summary}。请充值或更换其他可用的 provider。原始错误：${errMsg}`;
+              break;
+            case 'model_not_found':
+              result.finalContent = `AI 调用失败：${reasonInfo.summary}。当前配置的模型名不可用，请检查模型配置。原始错误：${errMsg}`;
+              break;
+            default:
+              result.finalContent = `AI 调用失败（${reasonInfo.reason}）：${reasonInfo.summary}。重试无用，请检查引擎配置。原始错误：${errMsg}`;
+          }
         }
         result.stopReason = 'ai_errors';
       } else {

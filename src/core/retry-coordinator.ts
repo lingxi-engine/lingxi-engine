@@ -197,6 +197,112 @@ export function shouldWaitAndRetry(err: unknown): boolean {
 }
 
 // ═══════════════════════════════════════════════════════════════════
+// 一又半、失败原因枚举（2026-12-21 追平项 3）
+//
+// 旧实现：executor 里用一个大正则 `tool_call_id|tool_calls|reasoning_content|Invalid request|
+// invalid temperature|Range of input` 判断「是不是协议/上下文问题」，只有 true/false 两种答案，
+// 所有错误共用「失败」一种处置。
+// 新实现：显式 reason 枚举 + 每类一个处置；调用方按 reason 给用户可操作的提示，
+// 而不是把 provider 的原始报错整段甩给用户。
+// ═══════════════════════════════════════════════════════════════════
+
+export type ErrorReason =
+  /** 上下文超限（Range of input / context_length_exceeded）——应压缩后重试 */
+  | 'context_overflow'
+  /** tool_call_id / tool 消息配对断了 —— payload 需修复 */
+  | 'tool_pair_broken'
+  /** reasoning_content 缺失（DeepSeek thinking 模式）——需补空串 */
+  | 'reasoning_missing'
+  /** 请求参数非法（Invalid request / invalid temperature） */
+  | 'invalid_param'
+  /** 认证失败（401/403 / invalid api key） */
+  | 'auth'
+  /** 额度/余额耗尽 */
+  | 'billing'
+  /** 限流（429） */
+  | 'rate_limit'
+  /** 服务端不可用（5xx / overloaded） */
+  | 'server_error'
+  /** 模型不存在 */
+  | 'model_not_found'
+  /** 网络/超时 */
+  | 'network'
+  /** 输出被 max_tokens 截断 */
+  | 'output_truncated'
+  /** 未知 */
+  | 'unknown';
+
+export interface ErrorReasonInfo {
+  reason: ErrorReason;
+  /** 给用户看的中文说明（不是 provider 原文） */
+  summary: string;
+  /** 建议处置：重试 / 压缩 / 修复 payload / 换 provider / 停 */
+  action: 'retry' | 'compress' | 'repair-payload' | 'switch-provider' | 'stop';
+}
+
+const REASON_TABLE: Array<{ reason: ErrorReason; re: RegExp; summary: string; action: ErrorReasonInfo['action'] }> = [
+  { reason: 'reasoning_missing', re: /reasoning_content/i, summary: '思考模型的 reasoning_content 回传缺失（DeepSeek thinking 模式要求）', action: 'repair-payload' },
+  { reason: 'tool_pair_broken', re: /tool_call_id|tool_calls|is not found/i, summary: '工具调用消息配对异常（assistant.tool_calls 与 tool 结果对不上）', action: 'repair-payload' },
+  { reason: 'context_overflow', re: /context_length_exceeded|context length|maximum context|too many tokens|range of input|上下文超限|上下文过长/i, summary: '上下文超长，需要在压缩后重试', action: 'compress' },
+  { reason: 'invalid_param', re: /invalid request|invalid temperature|unrecognized request argument|unsupported parameter|invalid parameter/i, summary: '请求参数不合法', action: 'repair-payload' },
+  { reason: 'auth', re: /authentication fails|invalid api key|incorrect api key|unauthorized|\b401\b|\b403\b/i, summary: 'API Key 无效或无权限', action: 'stop' },
+  { reason: 'billing', re: /insufficient|quota|billing|credit balance|余额|额度|欠费/i, summary: '账户余额/额度不足', action: 'switch-provider' },
+  { reason: 'rate_limit', re: /rate limit|too many requests|\b429\b/i, summary: '触发限流（429）', action: 'retry' },
+  { reason: 'model_not_found', re: /model_not_found|model.*not found|model.*does not exist|模型不存在/i, summary: '模型不存在或不可用', action: 'stop' },
+  { reason: 'output_truncated', re: /finish_reason.*length|max_tokens|output truncated/i, summary: '输出被 max_tokens 截断', action: 'retry' },
+  { reason: 'server_error', re: /overloaded|service unavailable|\b50[0-9]\b|internal server error/i, summary: '服务端暂时不可用', action: 'retry' },
+  { reason: 'network', re: /timeout|timed out|ECONNRESET|ECONNREFUSED|ENOTFOUND|socket hang up|aborted/i, summary: '网络超时或连接中断', action: 'retry' },
+];
+
+/**
+ * 把一次失败归类成显式 reason（替代「一个大正则」）。
+ * 先看结构化字段（status / code），再看文本，顺序从上到下（越具体越优先）。
+ */
+export function classifyErrorReason(err: unknown): ErrorReasonInfo {
+  const e = err as any;
+  const status = typeof e?.status === 'number' ? e.status : undefined;
+  const code = String(e?.code || e?.error?.code || '');
+  const text = [
+    String(e?.message || (typeof err === 'string' ? err : '')),
+    String(e?.body || ''),
+    String(e?.error?.message || ''),
+    code,
+  ].join(' ');
+
+  // 结构化字段优先
+  if (status === 401 || status === 403) {
+    return { reason: 'auth', summary: 'API Key 无效或无权限', action: 'stop' };
+  }
+  if (status === 402) {
+    return { reason: 'billing', summary: '账户余额/额度不足', action: 'switch-provider' };
+  }
+  if (status === 429) {
+    return { reason: 'rate_limit', summary: '触发限流（429）', action: 'retry' };
+  }
+  if (status === 404 && /model/i.test(text)) {
+    return { reason: 'model_not_found', summary: '模型不存在或不可用', action: 'stop' };
+  }
+  if (status !== undefined && status >= 500 && status <= 599) {
+    return { reason: 'server_error', summary: '服务端暂时不可用', action: 'retry' };
+  }
+
+  // 文本匹配（顺序有讲究：协议类优先于泛化的 4xx/5xx 文本）
+  for (const row of REASON_TABLE) {
+    if (row.re.test(text)) {
+      return { reason: row.reason, summary: row.summary, action: row.action };
+    }
+  }
+  return { reason: 'unknown', summary: '未知错误', action: 'stop' };
+}
+
+/** 兼容旧的大正则判断：是否「协议/上下文类」错误（不是 API Key / 模型名的问题） */
+export function isProtocolOrContextError(err: unknown): boolean {
+  const r = classifyErrorReason(err).reason;
+  return r === 'tool_pair_broken' || r === 'reasoning_missing' || r === 'invalid_param'
+    || r === 'context_overflow' || r === 'output_truncated';
+}
+
+// ═══════════════════════════════════════════════════════════════════
 // 二、一次性 guard + 第二轮自救（对标 Hermes TurnRetryState）
 // ═══════════════════════════════════════════════════════════════════
 
