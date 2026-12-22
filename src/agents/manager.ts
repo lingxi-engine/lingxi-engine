@@ -106,10 +106,14 @@ export class AgentManager {
     const agent = this.db.createAgent(agentId, userId, displayName, personality, autonomy, defaultModel);
     console.log('[AgentManager] register:', agentId, `model=${defaultModel}`);
     const dto = rowToDTO(agent);
-    // 同步技能到 ToolRegistry
-    if (this.toolRegistry && dto.skills?.length) {
-      this.toolRegistry.bindSkills(agentId, dto.skills);
-      console.log('[AgentManager] 技能已绑定:', agentId, dto.skills);
+    // 2026-12-22 FIX：createAgent 的 INSERT 不写 skills 列（默认 '[]'），新注册的 agent
+    // 在 register() 里跳过绑定 → 启动后新建的 AI 员工 tools=0（联网搜索等工具全不可用）。
+    // 与 setupDemoData() 的兜底保持一致：空技能默认绑定 general-assistant。
+    if (this.toolRegistry) {
+      const skillIds = (dto.skills as string[])?.length ? dto.skills : ['general-assistant'];
+      dto.skills = skillIds;
+      this.toolRegistry.bindSkills(agentId, skillIds);
+      console.log('[AgentManager] 技能已绑定:', agentId, skillIds);
     }
     return dto;
   }

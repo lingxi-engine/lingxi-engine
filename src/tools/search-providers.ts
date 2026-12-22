@@ -171,13 +171,19 @@ class BingCNProvider implements SearchProvider {
       let m;
       while ((m = blockRegex.exec(html)) !== null && results.length < maxResults) {
         const block = m[1];
-        const urlMatch = block.match(/<a[^>]*href="(https?:\/\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/i);
+        // 2026-12-22 FIX：Bing 的 b_algo 块最前面先出现的是 <a class="tilk"> 图标/站点链接，
+        // 直接用 /<a ...>/ 取第一次匹配会抓到图标 <a>，title 变成 "sohu.comhttps://..." 垃圾串。
+        // 真正的标题在 <h2><a href> 里，优先取它；取不到再回退到普通的 <a href=https?。
+        const clean = (s: string) => s.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
+        const noLinkTags = block.replace(/<link[^>]*>/gi, '');
+        const h2Match = noLinkTags.match(/<h2[^>]*>[\s\S]*?<a[^>]*href="(https?:\/\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/i);
+        const urlMatch = h2Match || noLinkTags.match(/<a[^>]*href="(https?:\/\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/i);
         const snippetMatch = block.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
         if (urlMatch) {
           results.push({
-            title: urlMatch[2].replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim(),
+            title: clean(urlMatch[2]),
             url: urlMatch[1],
-            snippet: snippetMatch ? snippetMatch[1].replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim() : '',
+            snippet: snippetMatch ? clean(snippetMatch[1]) : '',
           });
         }
       }
