@@ -2,6 +2,20 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.50] - 2026-12-22
+群组管理功能补全（邀请 / 退出 / 删除）+ 多AI auto + Agent 管理入口 + 官网账号中心。
+### 新增
+- 群组标题栏新增「邀请成员 / 退出群组 / 删除群组」三个按钮（`lanShowGroupInvite` / `lanLeaveCurrentGroup` / `lanDeleteCurrentGroup`，复用成员多选面板）；i18n 七种语言补齐 `social.groupInvite` / `groupLeave` / `groupDelete` / `groupConfirmAct`
+- 多AI交互面板补上 `auto`（自动）模式，与群聊统一按话题特征自动选协作方式
+- Agent 管理入口补齐：`showAgentMgmt()` / `createAgentUI()`（新建 AI），成员面板新增「添加成员」按钮；新增 `DELETE /api/agents/:id`（越权校验 + `deleteAgent()` 级联清理 participants 与该 Agent 消息）
+- 官网账号中心 `src/auth/account-hub.ts`（`LINGXI_ACCOUNT_HUB` 启用，官网为全网唯一账号权威；不配置保持本地注册）；`issueSessionForUser()` 为官网已验证身份签发本机会话
+- 测试：`src/tests/chat-mode-auto-parity-20261222.test.ts`（10 条）、`src/tests/group-ui-actions-20261222.test.ts`（7 条）
+### 修复
+- 同实例建群（`/api/lan/group-create`）未写入 `lan_groups` 表，导致 `/api/lan/groups` 为空、`/api/lan/group` 404、邀请/退出/删除全部报「群组不存在」
+- multi-ai 传 `mode=auto` 返回 400 且双写 header 崩溃，改为先 `pickChatMode()` 解析再调度（返回 `requestedMode:'auto'` 与 reason）
+- LAN 群组 auto 模式无分支落进 free，改为 `effMode` 解析并广播「自动模式：本次按 X 协作（理由）」
+- P2P 直连整体停用（`initP2P()` 硬关，老 `.env` 的 `MESH_P2P=1` 也开不了），跨机通讯统一走官网/中继；好友私聊优先走官网 `/api/chats/:id/send-friend`，失败回退 Mesh
+
 ## [2.0.49] - 2026-12-22
 群聊 auto 协作模式：按话题特征自动选择协作方式，补齐单元测试、端到端脚本与诊断探针。
 ### 新增
