@@ -1164,6 +1164,16 @@ function switchTheme(name,btn){
     <button onclick="reflectMemory()" class="btn" data-i18n="memory.reflect">✨ 反思</button>
     <input id="memorySearchInput" data-i18n-ph="memory.searchPh" placeholder="搜索记忆..." oninput="searchMemory()" style="width:100%;margin-top:8px;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:6px;border-radius:5px;font-size:12px">
     <div id="memorySearchResults" style="margin-top:6px"></div>
+    <!-- 20261222: 手动钉死的永久记忆层（每轮必注、AI 不可改） -->
+    <div id="pinnedMemoryBox" style="margin-top:10px;padding:8px;border:1px solid var(--border);border-radius:6px">
+      <div style="font-size:11px;color:var(--text3);margin-bottom:6px" data-i18n="memory.pinnedTitle">📌 固定记忆（手动添加，每轮必用）</div>
+      <div id="pinnedMemoryList" style="font-size:11px;margin-bottom:6px"></div>
+      <div style="display:flex;gap:4px">
+        <input id="pinnedKeyInput" data-i18n-ph="memory.pinnedKeyPh" placeholder="名称（如：我的项目）" style="width:38%;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:4px;border-radius:4px;font-size:11px">
+        <input id="pinnedValInput" data-i18n-ph="memory.pinnedValPh" placeholder="内容（如：灵犀引擎）" style="flex:1;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:4px;border-radius:4px;font-size:11px">
+        <button class="btn-sm" onclick="addPinnedMemory()" data-i18n="memory.pinnedAdd">＋ 添加</button>
+      </div>
+    </div>
     <pre id="memoryContent" data-i18n="common.none" style="background:var(--bg);padding:10px;border-radius:6px;font-size:12px;max-height:400px;overflow:auto;margin-top:8px;white-space:pre-wrap">暂无</pre>
   </div>
 </div>
@@ -1240,10 +1250,10 @@ if (ov) ov.classList.remove('show');
 }
 });
 </script>
-<script src="js/i18n.js?v=20261222d"></script>
+<script src="js/i18n.js?v=20261222e"></script>
 <script src="platform-config.js"></script>
 <script src="js/auth-refresh.js?v=20261119a"></script>
-<script src="js/app.js?v=20261222d"></script>
+<script src="js/app.js?v=20261222e"></script>
   <script src="js/friends-ui.js?v=20261118a"></script>
 <script>
 // ── 包装 switchPanel 同步更新底部工具栏 ──

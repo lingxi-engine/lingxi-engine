@@ -1348,6 +1348,30 @@ export class MessageRouter {
       });
       lines.push(...formatScheduledMemory(scheduled, memoryUntrustedNote));
 
+      // 20261222: pinned_facts —— 手动钉死的永久记忆。
+      // 每轮无条件注入（不过滤、不占 maxFacts 配额），AI 不能改（自动写入路径不碰这个字段）。
+      // 用户说「记住 X」，X 就会一直在 prompt 里，不再被 5 条配额或词面匹配漏掉。
+      try {
+        const pinnedRaw = (agent as any).pinnedFacts ?? (agent as any).pinned_facts;
+        let pinned: Record<string, any> = {};
+        if (typeof pinnedRaw === 'string' && pinnedRaw.trim()) {
+          try { pinned = JSON.parse(pinnedRaw); } catch { pinned = {}; }
+        } else if (pinnedRaw && typeof pinnedRaw === 'object' && !Array.isArray(pinnedRaw)) {
+          pinned = pinnedRaw as Record<string, any>;
+        }
+        const pinnedEntries = Object.entries(pinned)
+          .filter(([k, v]) => k && v !== undefined && v !== null && String(v).trim() !== '' && String(v) !== '[object Object]');
+        if (pinnedEntries.length) {
+          lines.push('## 用户钉死的长期记忆（必须遵守，AI 不可修改）');
+          for (const [k, v] of pinnedEntries.slice(0, 50)) {
+            lines.push(`- ${k}：${String(v).slice(0, 500)}`);
+          }
+          lines.push('');
+        }
+      } catch (e: unknown) {
+        console.warn('[Router] pinned_facts 注入失败(非致命):', (e as Error)?.message || e);
+      }
+
       // 实体只在和当前线索重叠时注入，最多 3 条
       if (chatId) {
         try {

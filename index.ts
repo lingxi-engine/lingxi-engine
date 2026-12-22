@@ -1920,14 +1920,41 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     try {
       const agent = db.getAgent(String(req.params.id));
       if (!agent) return res.status(404).json({ error: 'Agent not found' });
-      res.json({ ok: true, memory: agent.memory_summary || '', personality: agent.personality || '' });
+      // 20261222: 一并返回手动钉死的永久记忆（pinned_facts）
+      let pinned: Record<string, string> = {};
+      try {
+        const parsed = JSON.parse((agent as any).pinned_facts || '{}') || {};
+        // 兼容：老库里可能是 DEFAULT '[]' 留下的空数组或别的非对象值 → 一律当 {}
+        pinned = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+      } catch { pinned = {}; }
+      res.json({
+        ok: true,
+        memory: agent.memory_summary || '',
+        personality: agent.personality || '',
+        pinnedFacts: pinned,
+      });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
   app.put('/api/agents/:id/memory', requireAuth, (req, res) => {
     try {
-      const { personality, memory } = req.body || {};
-      db.updateAgent(String(req.params.id), { personality: personality || undefined, memory_summary: memory || undefined });
+      const { personality, memory, pinnedFacts } = req.body || {};
+      const updates: Record<string, any> = {};
+      if (personality !== undefined) updates.personality = personality || '';
+      if (memory !== undefined) updates.memory_summary = memory || '';
+      // 20261222: pinnedFacts = 手动钉死的永久记忆（每轮必注、AI 不可改）
+      if (pinnedFacts !== undefined) {
+        const clean: Record<string, string> = {};
+        if (pinnedFacts && typeof pinnedFacts === 'object' && !Array.isArray(pinnedFacts)) {
+          for (const [k, v] of Object.entries(pinnedFacts as Record<string, unknown>)) {
+            const key = String(k || '').trim().slice(0, 60);
+            const val = String(v ?? '').trim().slice(0, 500);
+            if (key && val) clean[key] = val;
+          }
+        }
+        updates.pinned_facts = JSON.stringify(clean);
+      }
+      db.updateAgent(String(req.params.id), updates);
       res.json({ ok: true });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });

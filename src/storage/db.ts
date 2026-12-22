@@ -602,6 +602,7 @@ function _dbInit(db: Database.Database) {
       memory_summary TEXT DEFAULT '',
       memory_facts TEXT DEFAULT '{}',
       personality_dims TEXT DEFAULT '{}',
+      pinned_facts TEXT DEFAULT '{}',
       status TEXT NOT NULL DEFAULT 'offline',
       created_at INTEGER NOT NULL
     );
@@ -972,7 +973,7 @@ export function runMigrations(opts: { autoAddMissingColumns: boolean; failFast: 
   //   导致「新装正常、升级必炸」，且漂移检查漏了 owner_id/settings 还谎报「漂移 0 处」）。
   const checks: Array<{ table: string; columns: Array<string | [string, string, string?]> }> = [
     { table: 'users', columns: ['numeric_id', 'email_verified', 'password_hash', 'status', 'legacy_user_id', 'invite_code', 'updated_at', 'last_active_at', 'avatar_url', 'bio'] },
-    { table: 'agents', columns: ['personality_dims'] },
+    { table: 'agents', columns: ['personality_dims', ['pinned_facts', 'TEXT', "'{}'"]] },
     { table: 'chats', columns: ['shared_workspace', 'chat_mode', 'name', ['owner_id', 'TEXT'], ['settings', 'TEXT', "'{}'"]] },
     { table: 'lan_groups', columns: ['member_count'] },
     { table: 'lan_group_members', columns: ['agent_id'] },
@@ -1215,7 +1216,7 @@ export function listAgents(): Agent[] {
 
 export function updateAgent(agentId: string, updates: Record<string, any>) {
   if (!_db) return;
-  const allowed = ['personality', 'memory_summary', 'memory_facts', 'personality_dims', 'status', 'model', 'display_name'];
+  const allowed = ['personality', 'memory_summary', 'memory_facts', 'personality_dims', 'pinned_facts', 'status', 'model', 'display_name'];
   const sets: string[] = [];
   const vals: any[] = [];
   for (const [k, v] of Object.entries(updates)) {

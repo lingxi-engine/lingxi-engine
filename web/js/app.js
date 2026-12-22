@@ -2861,7 +2861,51 @@ async function loadMemoryContent() {
     const mem = await api('/api/agents/'+encodeURIComponent(agents[0].agent_id)+'/memory');
     document.getElementById('memoryContent').textContent = mem.memory || t('memory.none');
     document.getElementById('memoryMeta').textContent = agents[0].agent_id;
+    _pinnedFacts = (mem.pinnedFacts && typeof mem.pinnedFacts === 'object') ? mem.pinnedFacts : {};
+    renderPinnedMemory();
   } catch(e) { document.getElementById('memoryContent').textContent=t('err.loadFail'); }
+}
+// ── 20261222: 固定记忆（pinned_facts）—— 手动添加/删除，每轮必注、AI 不可改 ──
+let _pinnedFacts = {};
+function renderPinnedMemory() {
+  const box = document.getElementById('pinnedMemoryList');
+  if (!box) return;
+  const keys = Object.keys(_pinnedFacts || {});
+  if (!keys.length) { box.innerHTML = '<div style="color:var(--text3)">' + t('memory.pinnedEmpty') + '</div>'; return; }
+  box.innerHTML = keys.map(function(k){
+    return '<div style="display:flex;justify-content:space-between;align-items:center;padding:3px 0;border-bottom:1px solid var(--border)">'
+      + '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(String(_pinnedFacts[k])) + '">' + esc(k) + '：' + esc(String(_pinnedFacts[k]).slice(0, 80)) + '</span>'
+      + '<button class="btn-sm" style="color:var(--red);border-color:var(--red);font-size:10px;padding:1px 6px;flex-shrink:0;margin-left:6px" onclick="deletePinnedMemory(\'' + esc(k).replace(/'/g, '\\\'') + '\')">×</button>'
+      + '</div>';
+  }).join('');
+}
+async function addPinnedMemory() {
+  const k = (document.getElementById('pinnedKeyInput').value || '').trim();
+  const v = (document.getElementById('pinnedValInput').value || '').trim();
+  if (!k || !v) { toast(t('memory.pinnedNeedBoth')); return; }
+  const agentId = document.getElementById('memoryMeta').textContent.trim();
+  if (!agentId) { toast(t('chat.selectChat')); return; }
+  const next = {}; for (const key of Object.keys(_pinnedFacts || {})) next[key] = _pinnedFacts[key];
+  next[k] = v;
+  try {
+    await api('/api/agents/' + encodeURIComponent(agentId) + '/memory', 'PUT', { pinnedFacts: next });
+    _pinnedFacts = next;
+    document.getElementById('pinnedKeyInput').value = '';
+    document.getElementById('pinnedValInput').value = '';
+    renderPinnedMemory();
+    toast('✅ ' + t('memory.pinnedAdded'));
+  } catch (e) { toast('⚠' + e.message); }
+}
+async function deletePinnedMemory(key) {
+  const agentId = document.getElementById('memoryMeta').textContent.trim();
+  if (!agentId) return;
+  const next = {}; for (const k of Object.keys(_pinnedFacts || {})) if (k !== key) next[k] = _pinnedFacts[k];
+  try {
+    await api('/api/agents/' + encodeURIComponent(agentId) + '/memory', 'PUT', { pinnedFacts: next });
+    _pinnedFacts = next;
+    renderPinnedMemory();
+    toast('✅ ' + t('memory.pinnedDeleted'));
+  } catch (e) { toast('⚠' + e.message); }
 }
 async function searchMemory() {
   const q = document.getElementById('memorySearchInput').value.trim();
@@ -4600,7 +4644,25 @@ function continueReverseAsk(btn) {
 async function adminAgents() {
   try {
     const d = await api('/api/agents');
-    document.getElementById('adminAgentsOut').textContent = JSON.stringify(d.agents || [], null, 2).slice(0, 600);
+    const agents = d.agents || [];
+    const out = document.getElementById('adminAgentsOut');
+    if (!out) return;
+    // 20261222: 原实现 JSON.stringify(...).slice(0,600) 只显示第一条，多个 Agent 全被截断。
+    // 改成可滚动的渲染列表：每条显示 名称 / 模型 / id，点一下看完整 JSON。
+    if (!agents.length) { out.textContent = '(无 Agent)'; return; }
+    out.innerHTML = '';
+    out.style.cssText = 'max-height:220px;overflow:auto;font-size:11px;line-height:1.5;margin:0;white-space:normal';
+    agents.forEach(function(a){
+      const row = document.createElement('div');
+      row.style.cssText = 'padding:3px 0;border-bottom:1px solid var(--border);cursor:pointer';
+      row.title = '点击查看完整配置';
+      row.textContent = (a.displayName || a.id) + ' · ' + (a.model || 'default') + ' · ' + a.id;
+      row.onclick = function(){
+        out.style.whiteSpace = 'pre-wrap';
+        out.textContent = JSON.stringify(a, null, 2);
+      };
+      out.appendChild(row);
+    });
   } catch(e) { document.getElementById('adminAgentsOut').textContent = '⚠' + e.message; }
 }
 async function adminSessions() {

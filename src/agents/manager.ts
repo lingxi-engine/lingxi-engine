@@ -15,6 +15,8 @@ export interface AgentDTO {
   memorySummary: string;
   memoryFacts: Record<string, string>;
   personalityDims: Record<string, number>;
+  /** 20261222: 手动钉死的永久记忆（每轮必注、AI 不可改、不占 memory_facts 的 5 条配额） */
+  pinnedFacts: Record<string, string>;
   status: string;
   createdAt: number;
 }
@@ -31,6 +33,7 @@ interface AgentRow {
   memory_summary: string;
   memory_facts: string;
   personality_dims: string;
+  pinned_facts?: string;
   status: string;
   created_at: number;
 }
@@ -50,6 +53,7 @@ function rowToDTO(row: any): AgentDTO {
       memorySummary: row[8] || '',
       memoryFacts: safeObj(row[9]),
       personalityDims: safeObj(row[10]),
+      pinnedFacts: safeObj(row[13]),
       status: row[11],
       createdAt: row[12],
     };
@@ -66,6 +70,7 @@ function rowToDTO(row: any): AgentDTO {
     memorySummary: row.memory_summary || '',
     memoryFacts: safeObj(row.memory_facts),
     personalityDims: safeObj(row.personality_dims),
+    pinnedFacts: safeObj(row.pinned_facts),
     status: row.status,
     createdAt: row.created_at,
   };
@@ -159,6 +164,10 @@ export class AgentManager {
       }
     }
     if (updates.status) agent.status = updates.status;
+    // 20261222: pinnedFacts = 手动钉死的永久记忆，AI 不能改，也不走 memory 冲突护栏
+    if (updates.pinnedFacts !== undefined) {
+      agent.pinned_facts = JSON.stringify(updates.pinnedFacts || {});
+    }
 
     const dbRef: any = this.db;
 
@@ -186,8 +195,8 @@ export class AgentManager {
 
     // 其它字段常规更新
     dbRef.raw.run(
-      'UPDATE agents SET display_name=?,model=?,model_source=?,personality=?,autonomy=?,skills=?,memory_summary=?,memory_facts=?,status=? WHERE id=?',
-      [agent.display_name, agent.model, agent.model_source, agent.personality, agent.autonomy, agent.skills, agent.memory_summary, agent.memory_facts, agent.status, id]
+      'UPDATE agents SET display_name=?,model=?,model_source=?,personality=?,autonomy=?,skills=?,memory_summary=?,memory_facts=?,pinned_facts=?,status=? WHERE id=?',
+      [agent.display_name, agent.model, agent.model_source, agent.personality, agent.autonomy, agent.skills, agent.memory_summary, agent.memory_facts, agent.pinned_facts ?? '{}', agent.status, id]
     );
     dbRef.markDirty?.();
     return rowToDTO(agent);
