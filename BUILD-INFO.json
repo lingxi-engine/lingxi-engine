@@ -1,7 +1,7 @@
 {
     "version":  "2.0.48",
-    "commit":  "046724e",
-    "buildTime":  "2026-12-22T00:03:28.3912824Z",
+    "commit":  "a360866",
+    "buildTime":  "2026-12-22T00:05:19.0440390Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
                        "子代理/多智能体协作可观测性落盘：data/ledger/{subagent,collab,msg}-YYYY-MM-DD.jsonl 追加式台账，跨重启可查；新增 /api/observability/subagents 与 /api/observability/ledger/:kind/:id",
