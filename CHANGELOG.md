@@ -2,6 +2,18 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.52] - 2026-12-23
+
+- ✨ 管理后台新增「流量/下载统计」接口（/api/admin/traffic）与页面 tab：读取 nginx 日志统计首页浏览、下载路径排行、下载来源 UA 分类
+- ✨ 新增群发消息 / 单账号发消息（/api/admin/broadcast）：写入用户收件箱 + WebSocket 实时推送
+- 🔐 找回密码改用邮箱验证码（6 位码，5 分钟有效）：forgot-password 真发信；reset-password 支持 邮箱+验证码+新密码；send-code 增加 purpose 隔离（注册码不能用于重置密码）；保留旧 token 链接路径
+- ✨ Provider 管理新增「连通性测试」按钮（POST /api/providers/:id/test）：用该 provider 的真实 key 发最小 chat 请求，返回 通/不通 + 延迟 + 错误原因
+- 🧹 去掉重复的「+ 为已有Provider添加模型」入口（每个 Provider 卡片上已有「＋ 添加模型」）
+- 🧹 新增 Provider 的 id 改为可读（type / type-2），不再拼 13 位时间戳（如 stepfun-1790091645508）
+- 🐛 修复收件箱消息因 NOT NULL 约束写入失败（只存内存、重启丢失）的旧 bug
+- 📊 用量统计新增口径提示（统计仅覆盖最近 10000 条调用记录）；个人中心标注「ⓘ全局」说明其为全局统计
+- 🔒 web/admin.html 与 web/platform-admin.html 从开源仓库移除跟踪并加入 .gitignore（管理后台页面不外传）
+
 ## [2.0.51] - 2026-12-22
 手动永久记忆层（固定记忆 pinned_facts）+ 审查修复。
 ### 新增

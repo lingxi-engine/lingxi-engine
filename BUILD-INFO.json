@@ -1,14 +1,16 @@
 {
-    "version":  "2.0.51",
-    "commit":  "8652a61",
-    "buildTime":  "2026-12-22T15:00:11.9167418Z",
+    "version":  "2.0.52",
+    "commit":  "5e0beb7",
+    "buildTime":  "2026-12-22T16:08:41.7473161Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
-                       "手动永久记忆层 pinned_facts：会话「🧠 记忆」弹窗新增「📌 固定记忆」区，手动添加/删除（名称+内容）；每轮无条件注入 system prompt（不占 maxFacts=5 配额、不做词面过滤），AI 自动写入路径不碰该列（AI 不可改）",
-                       "GET/PUT /api/agents/:id/memory 返回/接受 pinnedFacts；PUT 清洗空 key/value、截断 60/500 字；注入带 6000 字符总长度闸门",
-                       "修复「📋 Agent」卡片只显示前 600 字符导致多 Agent 被截断 → 改为可滚动列表，点条目看完整 JSON",
-                       "审查修复：固定记忆删除按钮改 data-key + 事件委托（原 onclick 拼字符串，esc 把引号转 \u0026#39; 后 HTML 解码引号复活 → 语法错/可注入）；PUT /memory 空串语义还原；Agent 类型补 pinnedFacts",
-                       "新增测试 pinned-facts-20261222（19 条）+ pinned-facts-runtime-20261222（4 条），vitest 99 文件 / 1283 用例全过"
+                       "管理后台新增「流量/下载统计」接口 /api/admin/traffic + 页面 tab（读 nginx 日志统计首页浏览、下载路径排行、下载来源 UA 分类）",
+                       "新增群发消息 / 单账号发消息：/api/admin/broadcast 写入用户收件箱 + WebSocket 实时推送；后台每用户行加「发消息」按钮",
+                       "找回密码改用邮箱验证码（6 位 / 5 分钟）：forgot-password 真发信，reset-password 支持 邮箱+验证码+新密码；send-code 加 purpose 隔离（注册码不能用于重置）",
+                       "Provider 管理新增「连通性测试」按钮（POST /api/providers/:id/test）：用该 provider 的真实 key 发最小 chat，返回 通/不通·延迟·错误原因",
+                       "去掉重复的「+ 为已有Provider添加模型」入口（每个 Provider 卡片已有「＋ 添加模型」）；新增 Provider 的 id 不再拼 13 位时间戳",
+                       "修复收件箱消息 NOT NULL 写入失败（只存内存、重启丢失）；用量统计加「仅最近 10000 条」口径提示；个人中心标注「ⓘ全局」",
+                       "🔒 web/admin.html 与 web/platform-admin.html 从开源仓库移除跟踪并加入 .gitignore（管理后台页面不外传）"
                    ],
-    "notes":  "v2.0.51 手动永久记忆层（固定记忆 pinned_facts）+ 审查修复。"
+    "notes":  "v2.0.52 管理后台统计/群发 + 找回密码验证码 + Provider 连通性测试 + 管理页面移出开源仓库。"
 }

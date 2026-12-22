@@ -41,7 +41,7 @@ New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
 $excludeDirs = @('node_modules','coverage','.git','workspace','data','data-platform','docs','mobile-dist','app','diffrhythm-local','song_maker','_verify_tmp','_release_check','_pkgx','backup_20260825_reasoning','data-smoke-b13b','_smoke_v5_data','_archive','release','release-v2','stage')
 $excludeDirsRegex = '^backup[_-]|^data-bench|^data-|^_|^archive|^\.e2e|^\.tmp|^tmp$|^logs$'  # v2.0.47: exclude .e2e-dual/ + .tmp-probe/ + tmp/ (test debris) + archive_scratch_* junk
-$excludeFilesRegex = '^\.eslint-report\.json$|^\.e2e|^\.puppeteer|\.tar\.gz$|\.bak|\.orig$|\.zip$|_cleanup-bak-|\.patch-ctor|fix-task-interrupt.*\.cjs|fix-install\.cjs$|patch-admin\.|\.log$|\.err$|^e2e-|\.tmp$|patch-db\.cjs|startup\.err|usage\.json$|\.func$|_\.(py|cjs|mjs|ps1|sh)$|_verify_.*\.js$|tsc_.*\.txt$|\.pre-|\.pid$|tmp_server_clean\.sh$|^_|^fo_main\.txt$|^DEPLOY_RECORD_.*[.]md$|^(check|find|fix|grep|patch|probe|repair|show|verify)-?[A-Za-z0-9_-]*[.](cjs|ps1|js)$|^tmp[-_].*[.](cjs|ps1|json)$|^dl-(check|detail)[.]|^oc_root[.]json;?$|^vuefull[.]json;?$|^[0-9]{10,}[0-9]*$'
+$excludeFilesRegex = '^\.eslint-report\.json$|^\.e2e|^\.puppeteer|\.tar\.gz$|\.bak|\.orig$|\.zip$|_cleanup-bak-|\.patch-ctor|fix-task-interrupt.*\.cjs|fix-install\.cjs$|patch-admin\.|\.log$|\.err$|^e2e-|\.tmp$|patch-db\.cjs|startup\.err|usage\.json$|\.func$|_\.(py|cjs|mjs|ps1|sh)$|_verify_.*\.js$|tsc_.*\.txt$|\.pre-|\.pid$|tmp_server_clean\.sh$|^_|^fo_main\.txt$|^DEPLOY_RECORD_.*[.]md$|^(check|find|fix|grep|patch|probe|repair|show|verify)-?[A-Za-z0-9_-]*[.](cjs|ps1|js)$|^tmp[-_].*[.](cjs|ps1|json)$|^dl-(check|detail)[.]|^oc_root[.]json;?$|^(admin|platform-admin)[.]html$|^vuefull[.]json;?$|^[0-9]{10,}[0-9]*$'
 
 # 只锟斤拷锟斤拷锟斤拷些 env 模锟斤拷锟斤拷锟斤拷锟斤拷锟斤拷锟?.env* 一锟缴帮拷锟斤拷
 $keptEnvNames = @('.env.example', '.env.template')
@@ -88,6 +88,14 @@ function Remove-JunkFiles($path) {
         } |
         ForEach-Object {
             Write-Host "  [EXCLUDE] file -> $($_.FullName)" -ForegroundColor DarkGray
+            Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+
+    # 2026-12-23: 管理后台页面不得进发布包（用户要求：官网后台不公开）
+    Get-ChildItem $path -Recurse -Force -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in @('admin.html','platform-admin.html') } |
+        ForEach-Object {
+            Write-Host "  [EXCLUDE] admin-page -> $($_.FullName)" -ForegroundColor DarkGray
             Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
         }
 }
@@ -334,11 +342,13 @@ try {
     # Verify v2.0.18 platform admin features
     Write-Host ""
     Write-Host "Verify v2.0.20 platform admin..." -ForegroundColor Yellow
-    $adminPage = $tarList | Where-Object { $_ -match 'platform-admin\.html$' }
-    if ($adminPage) {
-        Write-Host "  [OK] platform-admin.html present ($($adminPage[0]))" -ForegroundColor Green
+        # 2026-12-23: 管理后台页面（admin.html / platform-admin.html）不得进发布包
+    #   （用户要求：官网后台不公开；前端页面不外传，后端 API 仍保留）
+    $adminPages = $tarList | Where-Object { $_ -match '(admin|platform-admin)\.html$' }
+    if ($adminPages) {
+        throw "[FAIL] admin page leaked into package: $($adminPages -join ', ')"
     } else {
-        throw "[FAIL] platform-admin.html missing from package"
+        Write-Host "  [OK] admin pages excluded from package" -ForegroundColor Green
     }
     if ($platformSrc -match 'PLATFORM_ADMIN_TOKEN') {
         Write-Host "  [OK] PLATFORM_ADMIN_TOKEN auth present" -ForegroundColor Green
