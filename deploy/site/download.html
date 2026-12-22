@@ -308,13 +308,25 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </div>
   </details>
 
-  <!-- v2.0.49：跨实例社交全链路打通 + 安装脚本 Node 版本/架构兼容 -->
+  <!-- v2.0.49：群聊 auto 自动协作模式 -->
+<section class="card" id="v249">
+<h2>🤖 v2.0.49 变更：群聊 auto（自动）协作模式 —— 按话题自动选模式</h2>
+<p>群聊模式新增 <code>auto</code>（自动）：按话题特征（关键词 / 长度 / 问号 / 多问句）自动选择 debate / review / orchestrator / pipeline / roundtable / voting 之一，并给出选择理由。<code>/mode</code> 接受 auto 并持久化；前端模式选择器增加 auto 选项，面板显示「(自动)」徽标与理由。auto 落到 free 模式时保留「@提及则仅被 @ 的 AI 回复」的既有行为。新增 25 条单元测试、端到端脚本与逐模式诊断探针。</p>
+</section>
+
+  <!-- v2.0.48：子代理 / 多智能体协作可观测性落盘 -->
+<section class="card" id="v248">
+<h2>📊 v2.0.48 变更：子代理 / 多智能体协作可观测性落盘</h2>
+<p>新增 <code>data/ledger/*.jsonl</code> 追加式台账（子代理终态、协作会话终态、Agent 间消息），跨重启可查，接口 <code>/api/observability/subagents</code>。<code>/metrics</code> 新增子代理总数/耗时、协作会话总数/耗时、Agent 消息计数与 4 个实时 gauge。上下文压实、滚动窗口、steer 中断、工具执行与重试协调器加固。</p>
+</section>
+
+  <!-- v2.0.47：跨实例社交全链路打通 + 安装脚本 Node 版本/架构兼容 -->
 <section class="card" id="v247">
-<h2>🔗 v2.0.49 变更：跨实例（多台电脑）社交全链路打通 + 安装兼容性修复</h2>
+<h2>🔗 v2.0.47 变更：跨实例（多台电脑）社交全链路打通 + 安装兼容性修复</h2>
 <p>两台电脑（两个独立引擎实例）之间：LAN 自动发现 → 互相加好友 → 跨实例私聊 → 跨实例建群 + 群聊 → 在群里调用对方的 AI 并拿到实时回话，全链路打通。好友 AI 授权申请自动转发到对方引擎，对方点同意后即可把好友的 AI 拉进群；对方离线会给出明确提示而不是静默失败。群会话消息合并读取（裸群 ID 自动展开 <code>-human</code> / <code>-agents</code> 两个子会话），跨实例群聊不再漏消息。跨实例成员使用别名 <code>xlan:&lt;instanceId&gt;:&lt;userId&gt;</code>，不同实例数字号撞号时不再误判成自己。注册成功立即广播 LAN 信标。安装脚本兼容性修复：better-sqlite3 原生模块只支持 Node 22/24/25/26 的预编译二进制（Node 18/20 会退到 node-gyp 编译直接失败）；新增 ARM64 架构识别；macOS / Linux 默认安装 Node 22；Windows 启动脚本不再写死用户路径。</p>
 </section>
 
- + 排队按会话隔离 + 同实例社交内核 + 跨公网 Mesh 互通 -->
+<!-- v2.0.46：P2P 直连崩溃根治 + 排队按会话隔离 + 同实例社交内核 + 跨公网 Mesh 互通 -->
 <section class="card" id="v246">
 <h2>🛰️ v2.0.46 变更：P2P 直连崩溃根治、排队按会话隔离、同实例社交内核</h2>
 <p>P2P 直连崩溃根治：发起方/应答方角色分离，修复 libdatachannel C++ 异常直接终止 Node 进程（多实例组网/好友直连时反复重启的真凶）。排队/取消排队按会话隔离，取消排队不再误删其他会话的待发消息；断线重连自动补发。聊天页更顺：粘贴/拖拽附件先进预览条、右栏任务按钮可切换、API 状态栏自动恢复。新增同实例社交内核（交友聊天）与模型供应商级故障转移；修复跨公网 Mesh 互通，补回被误删的 HUB_ONLY / metrics / 注册开关（REGISTRATION_OPEN，私有实例可关闭陌生人注册）。浏览器自动化支持 CDP 会话复用与任务编排。发布包 sha256 <code>56391b1287355e97d2d4f49695fe1e034bb84cbac3853128d1e1ac4bb906e44f</code>，2,052,578 字节。</p>
