@@ -249,9 +249,36 @@ export function initGoalTrackerTable(): void {
       parent_id TEXT,
       "order" INTEGER DEFAULT 0,
       created_at INTEGER NOT NULL,
-      done_at INTEGER
+      done_at INTEGER,
+      exec_status TEXT,
+      exec_round INTEGER DEFAULT 0,
+      exec_progress INTEGER DEFAULT 0,
+      exec_log TEXT
     )
   `);
+  // 2026-12-21 修复：GoalExecutor 会读写 exec_status/exec_round/exec_progress/exec_log 四列，
+  // 但建表语句里一直没有它们 —— 一旦 GoalExecutor 接进生产（本轮追平项 4），
+  // 每轮 getStatus/saveExec 都会 "no such column: exec_status" 报错并静默吞掉。
+  // 老库（表已存在、缺列）走 ALTER TABLE 补列；新库建表时已带列，这里全是 no-op。
+  const cols: Array<[string, string]> = [
+    ['exec_status', 'TEXT'],
+    ['exec_round', 'INTEGER DEFAULT 0'],
+    ['exec_progress', 'INTEGER DEFAULT 0'],
+    ['exec_log', 'TEXT'],
+  ];
+  try {
+    const existing = new Set(
+      (db.prepare('PRAGMA table_info(project_goals)').all() as Array<{ name: string }>).map(c => c.name)
+    );
+    for (const [name, ddl] of cols) {
+      if (!existing.has(name)) {
+        db.run(`ALTER TABLE project_goals ADD COLUMN ${name} ${ddl}`);
+        console.log(`[GoalTracker] 迁移：project_goals 补列 ${name}`);
+      }
+    }
+  } catch (e: any) {
+    console.warn('[GoalTracker] 补列迁移失败（不影响启动）:', e?.message || e);
+  }
   db.run('CREATE INDEX IF NOT EXISTS idx_goals_project ON project_goals(project_id)');
   console.log('[GoalTracker] 数据库表已初始化');
 }

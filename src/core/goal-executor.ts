@@ -1,18 +1,13 @@
 /**
- * ╔══════════════════════════════════════════════════════════════════════╗
- * ║ ⚠️ NOT-WIRED — 本文件及其依赖（TaskStore / Watchdog / ContextRoller） ║
- * ║ 构成完整的「目标闭环自治执行引擎 v2.0」（共约 969 行），但截至      ║
- * ║ 2026-12-09 在生产代码中零引用：index.ts 未 import，也无任何地方调用   ║
- * ║ GoalExecutor.init / start / resumeAll。                              ║
- * ║                                                                      ║
- * ║ 生产现状：index.ts 的 GoalTracker.onGoalStarted 仍是 v1 简易实现——   ║
- * ║ 拼一段 prompt 注入会话后调用一次 processUserMessage 即结束，         ║
- * ║ 无监督循环 / 无验收裁判 / 无断点续传 / 无看门狗。                     ║
- * ║                                                                      ║
- * ║ ⚠️ 请勿将本文件按死代码归档或删除！它是待上线的核心功能，不是废弃代码。║
- * ║ 上线前需补：单测覆盖、token 消耗上限评审、start API 与前端入口、     ║
- * ║ resumeAll 是否允许开机自动续跑（会真实烧 token，建议默认关闭）。     ║
- * ╚══════════════════════════════════════════════════════════════════════╝
+ * ✅ WIRED（2026-12-21）：已接进生产。
+ *   - index.ts import { GoalExecutor } → ensureGoalExecutorInited() 注入 router/broadcast，
+ *     并启动 Watchdog（心跳超时 → 从 checkpoint 断点续跑）。
+ *   - GoalTracker.onGoalStarted：GOAL_EXECUTOR_V2=1 时走本引擎（闭环监督循环 + 验收裁判），
+ *     否则保留 v1 单次注入行为（可回滚）。
+ *   - API：POST /api/goals/:id/exec（手动启动）、GET /api/goals/:id/exec（状态）、
+ *     POST /api/goals/:id/stop（停止）、POST /api/goals/resume-all（批量断点续跑）。
+ *   - 注意：仍受 GOAL_MAX_ROUNDS / FORCE_COMPLETE 等护栏约束；resumeAll 需显式调用，
+ *     不会开机自动续跑（避免烧 token）。
  */
 
 /**

@@ -41,7 +41,7 @@ function startInst(tag, port) {
   const out = fs.openSync(logPath, 'a');
   const tsxCli = path.join(ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const p = spawn(process.execPath, [tsxCli, 'index.ts', '--port', String(port), '--data-dir', dataDir], { cwd: ROOT, stdio: ['ignore', out, out],
-    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, LAN_SECRET, LAN_DISCOVERY_PORT: String(DISC_PORT),
+    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, LINGXI_DATA_DIR: dataDir, LAN_SECRET, LAN_DISCOVERY_PORT: String(DISC_PORT),
       JWT_SECRET: 'jwt-' + tag + '-' + stamp, NODE_ENV: 'test' } });
   procs.push(p);
   console.log('  [' + tag + '] pid=' + p.pid + ' port=' + port + ' log=' + logPath);
