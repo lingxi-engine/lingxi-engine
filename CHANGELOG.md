@@ -2,6 +2,15 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.54] - 2026-12-23
+
+- 🔧 跨平台修复：Linux 上 Windows 风格路径也要被识别（CI 7 个 vitest 失败）
+  - `src/core/path-guard.ts` 新增 `isAbsoluteAnyOS()`（isAbsolute / win32.isAbsolute / posix.isAbsolute 三者取或），Linux 上 `guardToolPath('C:\Users\bob\.ssh\id_rsa')` 不再被当作相对路径放过
+  - `src/core/approval.ts` `needsApproval` 的 `sysPaths` 不再按平台二选一（Windows + POSIX 目录集合都保留）；Windows 风格路径改用 `win32.resolve` 归一化（`resolve('C:\Windows\x')` 在 Linux 会变成 `/repo/C:/Windows/x` → 前缀匹配失效）
+- 🧹 修 24 个 eslint error（prefer-template / object-shorthand / no-unused-expressions / consistent-type-imports / prefer-const），eslint --fix 等量改写
+- 📏 Monolith line ratchet 一次性重定（index.ts 5482 / app.js 6003 / db.ts 2189）与 eslint warning 基线（3174）——历史累积，v2.0.45 先例
+- 🧪 新增回归测试 `src/tests/path-guard-crossplatform-20261223.test.ts`
+
 ## [2.0.53] - 2026-12-23
 
 - 🧹 刷新已下线的预置模型（按各家 `/models` 实测校正）：

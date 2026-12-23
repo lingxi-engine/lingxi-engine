@@ -1,11 +1,13 @@
 {
-    "version":  "2.0.53",
-    "commit":  "0062fb1",
-    "buildTime":  "2026-12-23T10:32:22.6742530Z",
+    "version":  "2.0.54",
+    "commit":  "a3d0ce0",
+    "buildTime":  "2026-12-23T13:13:45.4904541Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
-                       "刷新已下线的预置模型（按各家 /models 实测校正）：DeepSeek 去掉 deepseek-chat/reasoner/v4-flash，Moonshot 去掉 kimi-latest/moonshot-v1-128k，Qwen 去掉 qwen-max，NVIDIA NIM 预置 5 个全部 410 EOL 全换，StepFun 去掉 step-3-8k",
-                       "默认模型兜底 deepseek-chat → deepseek-v4-pro；onboarding 提示文案同步"
+                       "跨平台修复：Linux 上 Windows 风格路径也要被识别 —— path-guard 新增 isAbsoluteAnyOS()；approval 的 sysPaths 两平台并集 + Windows 风格路径改用 win32.resolve 归一化（修 CI 7 个 vitest 失败）",
+                       "修 24 个 eslint error（prefer-template / object-shorthand / no-unused-expressions / consistent-type-imports / prefer-const）",
+                       "Monolith line ratchet 一次性重定（index.ts 5482 / app.js 6003 / db.ts 2189）+ eslint warning 基线 3174（历史累积）",
+                       "新增回归测试 path-guard-crossplatform-20261223"
                    ],
-    "notes":  "v2.0.53 预置模型刷新（去掉已下线模型）。"
+    "notes":  "v2.0.54 CI 跨平台修复 + lint 清理。"
 }
