@@ -9,7 +9,7 @@
  *   现在只保留这一份实现，其它模块调用即可。
  */
 import { realpathSync } from 'fs';
-import { resolve, sep, isAbsolute } from 'path';
+import { resolve, sep, isAbsolute, win32 as winPath, posix as posixPath } from 'path';
 
 /** 沙箱关闭时仍然禁止访问的敏感位置（小写、正斜杠、子串匹配） */
 const BLOCKED_WHEN_SANDBOX_OFF = [
@@ -21,6 +21,16 @@ const BLOCKED_WHEN_SANDBOX_OFF = [
   '/appdata/local/google/chrome/user data/default/login data',
   '/.env', '/.dbkey', '/id_rsa', '/id_ed25519',
 ];
+
+/**
+ * 跨平台绝对路径判定。
+ * 为什么不能只用 path.isAbsolute：在 Linux 上 isAbsolute('C:\Windows\x') === false，
+ * 而安全判断（敏感路径拦截）必须对「Windows 风格路径」也生效 —— 否则同一段
+ * 测试在 Windows 绿、在 CI(Linux) 红（2026-12-23 修）。
+ */
+function isAbsoluteAnyOS(p: string): boolean {
+  return isAbsolute(p) || winPath.isAbsolute(p) || posixPath.isAbsolute(p);
+}
 
 /** base 自身或以 base + 分隔符开头，才算在目录内（挡住 ws-evil 这类兄弟目录） */
 export function isInsideBase(resolvedPath: string, base: string): boolean {
@@ -78,7 +88,7 @@ export function guardToolPath(inputPath: string, opts: GuardToolPathOptions): st
   const raw = String(inputPath ?? '');
   if (!raw) throw new Error('路径不能为空');
 
-  if (opts.sandboxEnabled || (opts.sessionIsolated && isAbsolute(raw))) {
+  if (opts.sandboxEnabled || (opts.sessionIsolated && isAbsoluteAnyOS(raw))) {
     const resolved = resolve(base, raw);
     if (!isInsideBase(resolved, base)) {
       throw new Error(opts.sandboxEnabled
@@ -92,7 +102,7 @@ export function guardToolPath(inputPath: string, opts: GuardToolPathOptions): st
   }
 
   if (!opts.sandboxEnabled) {
-    if (!isAbsolute(raw)) return resolve(base, raw);
+    if (!isAbsoluteAnyOS(raw)) return resolve(base, raw);
     const normalized = raw.replace(/\\/g, '/').toLowerCase();
     for (const b of BLOCKED_WHEN_SANDBOX_OFF) {
       if (normalized.includes(b)) throw new Error(`安全限制：禁止访问敏感位置 (${b})`);
