@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      v1.6.0: 启动闪屏（杜绝白屏）
+      以前用 @android:style/Theme.Material.NoActionBar 默认主题 —— 启动瞬间窗口背景是
+      系统白/浅色，用户看到「一闪白」再进入黑底页面，很像网页加载。
+      改为自建主题：windowBackground 用应用底色 #0b0f14，从冷启动第一帧就是深色，
+      视觉上等同「启动画面」（有 Splash 的观感，不增加任何依赖/图资源）。
+    -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/lx_bg</item>
+        <item name="android:colorPrimary">@color/lx_bar</item>
+        <item name="android:colorPrimaryDark">@color/lx_bg</item>
+        <item name="android:colorAccent">@color/lx_accent</item>
+        <item name="android:navigationBarColor">@color/lx_bg</item>
+        <item name="android:statusBarColor">@color/lx_bg</item>
+    </style>
+</resources>

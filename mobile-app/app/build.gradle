@@ -10,8 +10,8 @@ android {
         applicationId "com.lingxi.engine"
         minSdk 24
         targetSdk 34
-        versionCode 4
-        versionName "1.2.0-app"
+        versionCode 8
+        versionName "1.6.0"
     }
 
     buildTypes {

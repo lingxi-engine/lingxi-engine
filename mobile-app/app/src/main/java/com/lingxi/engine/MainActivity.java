@@ -109,6 +109,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         applyLocale(savedLang());
         setContentView(R.layout.activity_main);
+        applyStatusBarStyle();
 
         web           = (WebView) findViewById(R.id.web);
         progress      = (ProgressBar) findViewById(R.id.progress);
@@ -178,6 +179,19 @@ public class MainActivity extends Activity {
             return (tag.contains("tw") || tag.contains("hk") || tag.contains("hant")) ? "zh-TW" : "zh";
         }
         return tag.startsWith("en") ? "en" : "zh";
+    }
+
+    /**
+     * v1.6.0: 状态栏 / 导航栏跟应用底色一致（#0b0f14）+ 图标浅色。
+     * 以前没设 → 系统默认浅色状态栏 + 深色字，和黑底界面脱节（"像网页"的观感来源之一）。
+     * minSdk 24：setStatusBarColor / navigationBarColor 可用；LIGHT 图标用 SYSTEM_UI_FLAG_LIGHT_*
+     * 的反向标志（这里要的是"不要浅色图标"，所以不加 LIGHT 标志，保持浅色图标）。
+     */
+    private void applyStatusBarStyle() {
+        try {
+            getWindow().setStatusBarColor(0xFF0b0f14);
+            getWindow().setNavigationBarColor(0xFF0b0f14);
+        } catch (Throwable ignored) { }
     }
 
     private void applyLocale(String code) {
@@ -487,6 +501,11 @@ public class MainActivity extends Activity {
         s.setBuiltInZoomControls(false);
         s.setDisplayZoomControls(false);
 
+        // v1.6.0: 去掉滚动条 + 去掉 overscroll 波纹（原生 App 不会有网页那种边缘发光/滚动条）
+        web.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        web.setVerticalScrollBarEnabled(false);
+        web.setHorizontalScrollBarEnabled(false);
+
         // 混合内容：自部署常用 http://192.168.x.x 内网地址
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
@@ -550,6 +569,15 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 if (!loadingFailed) errorPage.setVisibility(View.GONE);
+                // v1.6.0: 注入滚动监听 → 告知 Java 是否在顶部（供下拉刷新判定）
+                try {
+                    view.evaluateJavascript(
+                        "(function(){try{"
+                        + "var send=function(){try{window.LingxiScroll&&window.LingxiScroll.onScroll(window.scrollY||document.documentElement.scrollTop||0);}catch(e){}};"
+                        + "window.addEventListener('scroll',send,{passive:true});"
+                        + "send();"
+                        + "}catch(e){}})();", null);
+                } catch (Throwable ignored) { }
             }
 
             @Override
@@ -572,6 +600,62 @@ public class MainActivity extends Activity {
                 } else {
                     showError(getString(R.string.err_http, appUrl(), code));
                 }
+            }
+        });
+
+        installPullToRefresh();
+    }
+
+    /** v1.6.0: 页面是否已滚到顶部 —— 由 JS 侧 scroll 监听回填（WebView 的 getScrollY() 恒为 0，不可用）。 */
+    private volatile boolean pageAtTop = true;
+
+    /** JS 回调桥：页面滚动时告知 Java 当前是否在顶部。 */
+    public class ScrollBridge {
+        @android.webkit.JavascriptInterface
+        public void onScroll(final int scrollY) {
+            pageAtTop = scrollY <= 2;
+        }
+    }
+
+    /**
+     * v1.6.0: 下拉刷新（原生实现，不依赖 AndroidX）。
+     * 网页版在桌面浏览器里能 F5/刷新；手机改成壳之后没有刷新入口会很别扭
+     * （顶栏有个刷新按钮，但用户习惯是下拉）。这里在 WebView 触摸手势里
+     * 判断「在页面顶部向下滑超过阈值」→ reload()。
+     * 判定用 pageAtTop（JS 回填的 window.scrollY）—— WebView.getScrollY() 恒为 0，
+     * 用它会导致「页面中段往下一划就刷新」。
+     */
+    private void installPullToRefresh() {
+        try {
+            web.addJavascriptInterface(new ScrollBridge(), "LingxiScroll");
+        } catch (Throwable ignored) { }
+        final float[] startY = {0f};
+        final boolean[] pulled = {false};
+        web.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, android.view.MotionEvent ev) {
+                switch (ev.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN:
+                        startY[0] = ev.getY();
+                        pulled[0] = false;
+                        break;
+                    case android.view.MotionEvent.ACTION_MOVE:
+                        if (pageAtTop && startY[0] > 0
+                                && ev.getY() - startY[0] > 90) {
+                            pulled[0] = true;
+                        }
+                        break;
+                    case android.view.MotionEvent.ACTION_UP:
+                        if (pulled[0]) {
+                            pulled[0] = false;
+                            reload();
+                            return true;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                return false;
             }
         });
     }

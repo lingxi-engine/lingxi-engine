@@ -97,9 +97,9 @@ ssh lingxi-server "bash /tmp/build-apk.sh"
 产物已放到：
 
 - 线上：`https://lingxi-engine.com/lingxi-app.apk`
-- 仓库：`mobile-app/lingxi-app-v1.3.0.apk`
+- 仓库：`mobile-app/lingxi-app-v1.6.0.apk`
 
-版本：`versionCode 5 / versionName 1.3.0`，minSdk 24，targetSdk 34。
+版本：`versionCode 8 / versionName 1.6.0`，minSdk 24，targetSdk 34。
 签名证书 SHA-256：`fc3654fdab59a4bb331bf7bfb492518593934d3f2dab8942a7b43a2546713753`
 （如需上架应用商店，请换成你自己的正式 keystore。）
 
