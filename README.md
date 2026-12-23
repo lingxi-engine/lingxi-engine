@@ -7,7 +7,7 @@
 [![Tests](https://img.shields.io/badge/tests-649%20passing-brightgreen)](https://github.com/lingxi-engine/lingxi-engine/actions/workflows/ci.yml)
 [![Node](https://img.shields.io/badge/node-18%2B-brightgreen)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-blue)](https://www.typescriptlang.org/)
-[![Version](https://img.shields.io/badge/version-2.0.54-orange)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.55-orange)](CHANGELOG.md)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
 ---

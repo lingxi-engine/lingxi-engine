@@ -2,6 +2,13 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.55] - 2026-12-23
+
+- 🔌 补齐 `/api/lan/peer/key-exchange` 的 HTTP 路由与 Mesh 分发（此前 lan-social.ts 侧 handleKeyExchange 早已写好、发送方 exchangeKeyWithPeer 会 POST 该路径，但 index.ts 没接入口 → 跨实例 E2EE 公钥交换 404）
+- 🔧 `getLocalLanUsers` + `lanSocial` 声明提前到 `registerFriendsChatsRoutes` 之前（闭包 `getLanSocial: () => lanSocial` 原先跨 1300 行引用）
+- 🔧 CI: node-version 20 → 22.12.0（消除 Node 20 deprecated 警告；vitest 5.x 在 Node 20 上会崩）
+- 🧪 新增 `src/tests/lan-peer-routes.test.ts`（2 条）
+
 ## [2.0.54] - 2026-12-23
 
 - 🔧 跨平台修复：Linux 上 Windows 风格路径也要被识别（CI 7 个 vitest 失败）

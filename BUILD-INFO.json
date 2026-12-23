@@ -1,13 +1,12 @@
 {
-    "version":  "2.0.54",
-    "commit":  "a3d0ce0",
-    "buildTime":  "2026-12-23T13:13:45.4904541Z",
+    "version":  "2.0.55",
+    "commit":  "570c51c",
+    "buildTime":  "2026-12-23T13:58:19.7829295Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
-                       "跨平台修复：Linux 上 Windows 风格路径也要被识别 —— path-guard 新增 isAbsoluteAnyOS()；approval 的 sysPaths 两平台并集 + Windows 风格路径改用 win32.resolve 归一化（修 CI 7 个 vitest 失败）",
-                       "修 24 个 eslint error（prefer-template / object-shorthand / no-unused-expressions / consistent-type-imports / prefer-const）",
-                       "Monolith line ratchet 一次性重定（index.ts 5482 / app.js 6003 / db.ts 2189）+ eslint warning 基线 3174（历史累积）",
-                       "新增回归测试 path-guard-crossplatform-20261223"
+                       "补齐 /api/lan/peer/key-exchange 的 HTTP 路由与 Mesh 分发（跨实例 E2EE 公钥交换此前 404）",
+                       "getLocalLanUsers + lanSocial 声明提前到 registerFriendsChatsRoutes 之前",
+                       "CI node-version 20 -\u003e 22.12.0；新增 lan-peer-routes 测试"
                    ],
-    "notes":  "v2.0.54 CI 跨平台修复 + lint 清理。"
+    "notes":  "v2.0.55 LAN key-exchange 路由补齐 + 初始化顺序 + CI node22。"
 }
