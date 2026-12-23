@@ -8,7 +8,7 @@
  *  - 仅保留真正高危的破坏性操作强制审批
  */
 
-import { resolve } from 'path';
+import { resolve, win32 as winPath } from 'path';
 import { findDangerousCommand } from './shell-guard.js';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'timeout';
 
@@ -225,8 +225,12 @@ export class ApprovalManager {
       ];
       const raw = String(args.path);
       let normalized: string;
+      // 2026-12-23: 跨平台修复 —— Linux 上 resolve('C:\\Windows\\x') 会变成
+      //   /home/runner/work/.../C:/Windows/x，前缀匹配 sysPaths 永远失败（CI 7 个红）。
+      //   Windows 风格盘符路径改用 win32.resolve 归一化（同时消掉 `..` 穿越）。
+      const isWinStyle = /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\');
       try {
-        normalized = resolve(raw).replace(/\\/g, '/').toLowerCase();
+        normalized = (isWinStyle ? winPath.resolve(raw) : resolve(raw)).replace(/\\/g, '/').toLowerCase();
       } catch {
         normalized = raw.replace(/\\/g, '/').toLowerCase();
       }
