@@ -3013,6 +3013,25 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   // ── 灵犀 MVP 闭环（任务/报价/合同/交付/争议/结算/通知/审计/智能体预算）──
   // ── 好友/会话路由（含 PATCH /api/chats/:id/name 会话重命名）──
   // v2.0.25: 此前该模块仅被测试引用，主入口从未注册 → 生产环境改名端点 404
+  // 本机用户列表（含数字 ID 与各自灵犀引擎），供灯塔广播与社交层共用
+  function getLocalLanUsers(): LanUser[] {
+    const agentByUser = new Map<string, string>();
+    for (const a of manager.list() as any[]) {
+      const owner = a.userId || a.user_id;
+      if (owner && !agentByUser.has(owner)) agentByUser.set(owner, a.id);
+    }
+    return (db.listUsers() as any[])
+      .filter((u) => u.numeric_id)
+      .map((u) => ({
+        id: u.id,
+        numericId: u.numeric_id,
+        displayName: u.display_name || u.username || u.id,
+        agentId: agentByUser.get(u.id),
+      }));
+  }
+
+  const lanSocial = new LanSocialHub({ router, manager, broadcast, getLocalUsers: getLocalLanUsers });
+
   registerFriendsChatsRoutes(app, { db, requireAuth, broadcast, getLanSocial: () => lanSocial } as any);
 
   // AI 使用权授权（加好友默认无授权，需主人同意；FEATURE_AGENT_GRANTS=off 可回滚）
@@ -4280,34 +4299,12 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     app.post('/api/mesh/p2p-connect', requireAuth, async (_req, res) => {
       res.status(410).json({ ok: false, error: 'P2P 直连已停用（v2.0.50 统一走官网/中继）', p2p: { ready: false, peers: {} } });
     });
-
-
-
   }
   }  // end of [FEATURE_PLATFORM] mesh block
-
 
   // ────────────────────────────────────────
   // 局域网社交 (LAN Social) — 同网段引擎自动发现 + ID 加好友 + 群组双聊天 + 多智能体
   // ────────────────────────────────────────
-  // 本机用户列表（含数字 ID 与各自灵犀引擎），供灯塔广播与社交层共用
-  function getLocalLanUsers(): LanUser[] {
-    const agentByUser = new Map<string, string>();
-    for (const a of manager.list() as any[]) {
-      const owner = a.userId || a.user_id;
-      if (owner && !agentByUser.has(owner)) agentByUser.set(owner, a.id);
-    }
-    return (db.listUsers() as any[])
-      .filter((u) => u.numeric_id)
-      .map((u) => ({
-        id: u.id,
-        numericId: u.numeric_id,
-        displayName: u.display_name || u.username || u.id,
-        agentId: agentByUser.get(u.id),
-      }));
-  }
-
-  const lanSocial = new LanSocialHub({ router, manager, broadcast, getLocalUsers: getLocalLanUsers });
   // P3: LAN-RPC over Mesh 分发器 — 跨公网好友/群组同步（relay 已用 MESH_TOKEN 鉴权实例身份）
   setLanRpcHandler(async (rpcPath: string, rpcBody: any, fromMeshInstance: string) => {
     // 剥离可伪造字段，注入可信来源
@@ -4345,6 +4342,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       case '/api/lan/peer/group-invite': return lanSocial.handleGroupInvite(body);
       case '/api/lan/peer/group-message': return lanSocial.handleGroupMessage(body);
       case '/api/lan/peer/private-message': return lanSocial.handlePrivateMessage(body);
+      case '/api/lan/peer/key-exchange': return lanSocial.handleKeyExchange(body);
       case '/api/lan/peer/group-mode': return lanSocial.handleGroupMode(body);
       case '/api/lan/peer/user-lookup': return lanSocial.handleUserLookup(body);
       case '/api/lan/peer/group-member-added': return lanSocial.handleGroupMemberAdded(body);
@@ -4972,6 +4970,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   app.post('/api/lan/peer/private-message', (req, res) => {
     if (verifyLanRequest(req, res) === null) return;
     sendPeerResult(res, lanSocial.handlePrivateMessage(req.body));
+  });
+  app.post('/api/lan/peer/key-exchange', (req, res) => {
+    if (verifyLanRequest(req, res) === null) return;
+    sendPeerResult(res, lanSocial.handleKeyExchange(req.body));
   });
   app.post('/api/lan/peer/group-mode', (req, res) => {
     if (verifyLanRequest(req, res) === null) return;
