@@ -3384,16 +3384,16 @@ async function addProvider() {
 }
 
 const PROVIDER_PRESETS = {
-  deepseek: {name:'DeepSeek',url:'https://api.deepseek.com/v1',models:'deepseek-v4-pro,deepseek-v4-flash,deepseek-chat,deepseek-reasoner',keyHint:'sk-xxx'},
+  deepseek: {name:'DeepSeek',url:'https://api.deepseek.com/v1',models:'deepseek-v4-pro,deepseek-flash',keyHint:'sk-xxx'},
   zhipu: {name:'智谱GLM',url:'https://open.bigmodel.cn/api/paas/v4',models:'glm-5.2,glm-5.1,glm-5-turbo,glm-4.7,glm-4.7-flash',keyHint:'智谱API Key',nk:'provider.zhipu',hk:'provider.keyZhipu'},
-  moonshot: {name:'Kimi',url:'https://api.moonshot.ai/v1',models:'kimi-latest,kimi-k2.6,kimi-k2.7-code,moonshot-v1-128k',keyHint:'Kimi API Key'},
-  nvidia: {name:'NVIDIA NIM',url:'https://integrate.api.nvidia.com/v1',models:'minimaxai/minimax-m3,z-ai/glm-5.2,stepfun-ai/step-3.7-flash,qwen/qwen3-next-80b-a3b-instruct,deepseek-ai/deepseek-v4-flash',keyHint:'__hintFree__'},
+  moonshot: {name:'Kimi',url:'https://api.moonshot.ai/v1',models:'kimi-k3.1-pro,kimi-k2.7-code,kimi-k2.6',keyHint:'Kimi API Key'},
+  nvidia: {name:'NVIDIA NIM',url:'https://integrate.api.nvidia.com/v1',models:'nvidia/nemotron-3-ultra-550b-a55b,nvidia/nemotron-3.5-lightning-30b-a3b,z-ai/glm-5.3-flash,moonshotai/kimi-k3.1-pro,stepfun-ai/step-5-preview',keyHint:'__hintFree__'},
   minimax: {name:'MiniMax',url:'https://api.minimax.io/v1',models:'MiniMax-M3,abab6.5-chat',keyHint:'MiniMax Key'},
-  qwen: {name:'通义千问',url:'https://dashscope.aliyuncs.com/compatible-mode/v1',models:'qwen3.7-max,qwen3.7-plus,qwen3.6-flash,qwen-max',keyHint:'DashScope Key',nk:'provider.qwen'},
+  qwen: {name:'通义千问',url:'https://dashscope.aliyuncs.com/compatible-mode/v1',models:'qwen4-max,qwen3.8-max,qwen3.8-flash',keyHint:'DashScope Key',nk:'provider.qwen'},
   baidu: {name:'百度文心',url:'https://qianfan.baidubce.com/v2',models:'ernie-4.0-turbo,ernie-3.5-turbo',keyHint:'千帆API Key',nk:'provider.baidu',hk:'provider.keyBaidu'},
   yi: {name:'零一万物',url:'https://api.lingyiwanwu.com/v1',models:'yi-large,yi-medium,yi-lightning',keyHint:'Yi API Key',nk:'provider.yi'},
   baichuan: {name:'百川',url:'https://api.baichuan-ai.com/v1',models:'Baichuan4,Baichuan3-Turbo',keyHint:'百川API Key',nk:'provider.baichuan',hk:'provider.keyBaichuan'},
-  stepfun: {name:'阶跃星辰',url:'https://api.stepfun.com/v1',models:'step-3-8k,step-3.7-flash',keyHint:'StepFun Key',nk:'provider.stepfun'},
+  stepfun: {name:'阶跃星辰',url:'https://api.stepfun.com/v1',models:'step-5,step-3.7-flash',keyHint:'StepFun Key',nk:'provider.stepfun'},
   siliconflow: {name:'硅基流动',url:'https://api.siliconflow.cn/v1',models:'Qwen/Qwen3-235B-A22B,deepseek-ai/deepseek-v4-flash',keyHint:'硅基流动Key',nk:'provider.siliconflow',hk:'provider.keySiliconflow'},
   iflytek: {name:'讯飞星火',url:'https://spark-api-open.xf-yun.com/v1',models:'spark-v4.0,spark-v3.5',keyHint:'讯飞API Key',nk:'provider.iflytek',hk:'provider.keyIflytek'},
   volcengine: {name:'火山引擎',url:'https://ark.cn-beijing.volces.com/api/v3',models:'doubao-pro-128k,doubao-pro-32k',keyHint:'火山引擎Key',nk:'provider.volcengine',hk:'provider.keyVolc'},

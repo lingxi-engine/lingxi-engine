@@ -2359,7 +2359,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           providers.push({ id: p.id, type: p.type, name: p.name, baseUrl: p.baseUrl, models: p.models, isLocal: p.isLocal, enabled: p.enabled, hasKey: !!(p.apiKey && p.apiKey.length > 8 && !p.apiKey.startsWith('your-')) });
         }
       }
-      res.json({ ok: true, defaultModel: process.env.DEFAULT_MODEL || 'deepseek-chat', providers });
+      res.json({ ok: true, defaultModel: process.env.DEFAULT_MODEL || 'deepseek-v4-pro', providers });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 

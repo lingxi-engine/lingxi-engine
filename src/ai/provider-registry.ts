@@ -404,7 +404,7 @@ export class ProviderRegistry {
         name: 'DeepSeek',
         apiKey: process.env.DEEPSEEK_API_KEY,
         baseUrl: 'https://api.deepseek.com',  // FIX: 去掉 /v1，官方兼容端点不需要 /v1
-        models: ['deepseek-chat', 'deepseek-reasoner'],  // 官方仅有这两个模型
+        models: ['deepseek-v4-pro', 'deepseek-flash'],  // 2026-12-23: 服务端 /models 只剩这两个（deepseek-chat/reasoner 已下线）
         isLocal: false,
         enabled: true,
       }, sp);

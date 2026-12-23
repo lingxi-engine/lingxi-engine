@@ -204,7 +204,7 @@ const DEFAULT_PROVIDERS: AIProviderConfig[] = [
     type: "deepseek",
     apiKey: process.env.DEEPSEEK_API_KEY || "",
     baseUrl: DEEPSEEK_BASE_URL,
-    models: ["deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash", "deepseek-chat", "deepseek-reasoner"],
+    models: ["deepseek-flash", "deepseek-v4-pro"],
     isLocal: false,
   },
   // ── 智谱 GLM ──
@@ -222,7 +222,7 @@ const DEFAULT_PROVIDERS: AIProviderConfig[] = [
     type: "moonshot",
     apiKey: process.env.MOONSHOT_API_KEY || process.env.KIMI_API_KEY || "",
     baseUrl: "https://api.moonshot.cn/v1",  // 国内域名
-    models: ["kimi-latest", "k3", "k3-instruct", "kimi-k2.6", "kimi-k2.7-code", "kimi-k2.7-code-highspeed", "moonshot-v1-8k", "moonshot-v1-32k", "moonshot-v1-128k"],
+    models: ["kimi-k3.1-pro", "kimi-k3", "kimi-k2.7-code", "kimi-k3.1-pro-highspeed"],
     isLocal: false,
   },
   // ── MiniMax ──
@@ -240,7 +240,7 @@ const DEFAULT_PROVIDERS: AIProviderConfig[] = [
     type: "qwen",
     apiKey: process.env.QWEN_API_KEY || "",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    models: ["qwen3.7-max", "qwen3.7-plus", "qwen3.6-flash", "qwen3.5-omni-plus", "qwen-max", "qwen-plus", "qwen-turbo", "qwen3-coder-plus"],
+    models: ["qwen4-max", "qwen3.8-max", "qwen3.8-flash", "qwen3.7-max"],
     isLocal: false,
   },
   // ── 百度文心 (千帆) ──

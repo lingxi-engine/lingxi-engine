@@ -87,7 +87,7 @@ function checkDefaultModel(): OnboardingCheck {
   if (!m) {
     return {
       id, name, ok: false,
-      fix: '在 .env 中设置 DEFAULT_MODEL（如 DEFAULT_MODEL=deepseek-chat）。可用模型见 README 或 /api/models',
+      fix: '在 .env 中设置 DEFAULT_MODEL（如 DEFAULT_MODEL=deepseek-v4-pro）。可用模型见 README 或 /api/models',
     };
   }
   return { id, name, ok: true, detail: `DEFAULT_MODEL=${m}` };
