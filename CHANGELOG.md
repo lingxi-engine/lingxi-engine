@@ -2,6 +2,16 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.53] - 2026-12-23
+
+- 🧹 刷新已下线的预置模型（按各家 `/models` 实测校正）：
+  - DeepSeek：去掉 `deepseek-chat` / `deepseek-reasoner` / `deepseek-v4-flash`（已下线），保留 `deepseek-v4-pro` / `deepseek-flash`
+  - Moonshot：去掉 `kimi-latest` / `moonshot-v1-128k`，改为 `kimi-k3.1-pro` / `kimi-k3` / `kimi-k2.7-code`
+  - Qwen：去掉 `qwen-max`，改为 `qwen4-max` / `qwen3.8-max` / `qwen3.8-flash`
+  - NVIDIA NIM：预置 5 个模型全部 410 EOL → 换成 `nemotron-3-ultra-550b` 等现役模型
+  - StepFun：去掉 `step-3-8k`，加入 `step-5`
+- 默认模型兜底 `deepseek-chat` → `deepseek-v4-pro`；onboarding 提示文案同步
+
 ## [2.0.52] - 2026-12-23
 
 - ✨ 管理后台新增「流量/下载统计」接口（/api/admin/traffic）与页面 tab：读取 nginx 日志统计首页浏览、下载路径排行、下载来源 UA 分类

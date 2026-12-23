@@ -1,16 +1,11 @@
 {
-    "version":  "2.0.52",
-    "commit":  "5e0beb7",
-    "buildTime":  "2026-12-22T16:08:41.7473161Z",
+    "version":  "2.0.53",
+    "commit":  "0062fb1",
+    "buildTime":  "2026-12-23T10:32:22.6742530Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
-                       "管理后台新增「流量/下载统计」接口 /api/admin/traffic + 页面 tab（读 nginx 日志统计首页浏览、下载路径排行、下载来源 UA 分类）",
-                       "新增群发消息 / 单账号发消息：/api/admin/broadcast 写入用户收件箱 + WebSocket 实时推送；后台每用户行加「发消息」按钮",
-                       "找回密码改用邮箱验证码（6 位 / 5 分钟）：forgot-password 真发信，reset-password 支持 邮箱+验证码+新密码；send-code 加 purpose 隔离（注册码不能用于重置）",
-                       "Provider 管理新增「连通性测试」按钮（POST /api/providers/:id/test）：用该 provider 的真实 key 发最小 chat，返回 通/不通·延迟·错误原因",
-                       "去掉重复的「+ 为已有Provider添加模型」入口（每个 Provider 卡片已有「＋ 添加模型」）；新增 Provider 的 id 不再拼 13 位时间戳",
-                       "修复收件箱消息 NOT NULL 写入失败（只存内存、重启丢失）；用量统计加「仅最近 10000 条」口径提示；个人中心标注「ⓘ全局」",
-                       "🔒 web/admin.html 与 web/platform-admin.html 从开源仓库移除跟踪并加入 .gitignore（管理后台页面不外传）"
+                       "刷新已下线的预置模型（按各家 /models 实测校正）：DeepSeek 去掉 deepseek-chat/reasoner/v4-flash，Moonshot 去掉 kimi-latest/moonshot-v1-128k，Qwen 去掉 qwen-max，NVIDIA NIM 预置 5 个全部 410 EOL 全换，StepFun 去掉 step-3-8k",
+                       "默认模型兜底 deepseek-chat → deepseek-v4-pro；onboarding 提示文案同步"
                    ],
-    "notes":  "v2.0.52 管理后台统计/群发 + 找回密码验证码 + Provider 连通性测试 + 管理页面移出开源仓库。"
+    "notes":  "v2.0.53 预置模型刷新（去掉已下线模型）。"
 }

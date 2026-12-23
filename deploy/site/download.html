@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>下载部署 · 灵犀引擎 v2.0.52</title>
+<title>下载部署 · 灵犀引擎 v2.0.53</title>
 <style>
   :root{--bg:#0b0f1a;--card:#151d2e;--card2:#1a2338;--line:#24304a;--text:#e6eaf2;--muted:#8b96ad;--brand:#7c5cfc;--brand2:#4a9eff;--green:#4ade80;--amber:#fbbf24}
   *{margin:0;padding:0;box-sizing:border-box}
@@ -64,7 +64,7 @@
 <body>
 <div class="wrap">
   <a class="back" href="/">← 返回首页</a>
-  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.52</span></h1>
+  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.53</span></h1>
   <p class="sub">本地优先的 AI 助手平台 · Windows / Linux / macOS 三端一行命令部署 · 手机遥控同一账号</p>
 
   <div class="detect" id="detectBar"><span class="dot"></span><span id="detectText">正在识别你的操作系统…</span></div>
@@ -219,7 +219,7 @@
   <div class="card">
     <h2>🐍 源码包（全平台通用）</h2>
     <p>完整源码，解压后 npm install 即可运行，适用于所有平台、二次开发与离线部署。</p>
-    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.52</span></a>
+    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.53</span></a>
     <a class="btn btn-ghost" href="/public/lingxi-engine.tar.gz" download>⬇ 最新版（通用名）</a>
   </div>
 
@@ -262,7 +262,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
 
       <h3>安装后验证</h3>
       <pre id="health-pre">curl http://localhost:3456/api/health
-# 期望返回 {"ok":true,"version":"2.0.52","agents":11,...}</pre>
+# 期望返回 {"ok":true,"version":"2.0.53","agents":11,...}</pre>
 
       <h3>手动部署（不用脚本）</h3>
       <p>完整手动步骤（Node 安装 → tarball 解压 → .env 配置 → npm install → PM2/systemd 托管）参考 <span class="ic">install.sh</span> 内的安装逻辑；Linux 桌面还可选 deb / AppImage 安装包（构建脚本在仓库 <span class="ic">linux_packaging/</span> 目录）。</p>
@@ -308,21 +308,21 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </div>
   </details>
 
-  <!-- v2.0.52：群聊 auto 自动协作模式 -->
-  <!-- v2.0.52：群组管理功能 + 多AI auto + 官网账号中心 -->
-  <!-- v2.0.52：固定记忆（pinned_facts） -->
+  <!-- v2.0.53：群聊 auto 自动协作模式 -->
+  <!-- v2.0.53：群组管理功能 + 多AI auto + 官网账号中心 -->
+  <!-- v2.0.53：固定记忆（pinned_facts） -->
 <section class="card" id="v251">
-<h2>📌 v2.0.52 变更：手动永久记忆层（固定记忆）</h2>
+<h2>📌 v2.0.53 变更：手动永久记忆层（固定记忆）</h2>
 <p>会话「🧠 记忆」弹窗新增「📌 固定记忆」区：手动填写名称+内容即可钉死为永久记忆，每轮对话无条件注入 system prompt（不过滤、不占 5 条记忆配额），AI 不能修改；带 6000 字符总长度闸门。同时修复「📋 Agent」卡片只显示前 600 字符导致多 Agent 被截断的问题，改为可滚动列表。</p>
 </section>
 
 <section class="card" id="v250">
-<h2>👥 v2.0.52 变更：群组管理功能补全 + 多AI auto + 官网账号中心</h2>
+<h2>👥 v2.0.53 变更：群组管理功能补全 + 多AI auto + 官网账号中心</h2>
 <p>群组标题栏新增「邀请成员 / 退出群组 / 删除群组」三个按钮，同实例建群现在写入 <code>lan_groups</code> 表。多AI交互面板新增 <code>auto</code> 自动模式；Agent 管理面板新增「新建 AI」与删除；成员面板新增「添加成员」。官网账号中心可通过 <code>LINGXI_ACCOUNT_HUB</code> 配置，P2P 直连已停用，统一走官网/中继。</p>
 </section>
 
 <section class="card" id="v249">
-<h2>🤖 v2.0.52 变更：群聊 auto（自动）协作模式 —— 按话题自动选模式</h2>
+<h2>🤖 v2.0.53 变更：群聊 auto（自动）协作模式 —— 按话题自动选模式</h2>
 <p>群聊模式新增 <code>auto</code>（自动）：按话题特征（关键词 / 长度 / 问号 / 多问句）自动选择 debate / review / orchestrator / pipeline / roundtable / voting 之一，并给出选择理由。<code>/mode</code> 接受 auto 并持久化；前端模式选择器增加 auto 选项，面板显示「(自动)」徽标与理由。auto 落到 free 模式时保留「@提及则仅被 @ 的 AI 回复」的既有行为。新增 25 条单元测试、端到端脚本与逐模式诊断探针。</p>
 </section>
 
@@ -629,7 +629,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </p>
   </section>
 
-<div class="foot">灵犀引擎 <span class="ver">v2.0.52</span> · <a href="/">返回首页</a></div>
+<div class="foot">灵犀引擎 <span class="ver">v2.0.53</span> · <a href="/">返回首页</a></div>
 </div>
 
 <script>
