@@ -288,7 +288,7 @@ const _remoteStatusCache = new Map<string, { at: number; val: any }>();
 async function fetchRemoteGrantStatus(agentId: string, myLocalUserId: string): Promise<any | null> {
   const owner = findRemoteAgentOwner(agentId);
   if (!owner) return null;
-  const key = owner.instance_id + '|' + owner.agent_id + '|' + myLocalUserId;
+  const key = `${owner.instance_id}|${owner.agent_id}|${myLocalUserId}`;
   const hit = _remoteStatusCache.get(key);
   if (hit && Date.now() - hit.at < 5000) return hit.val;
   let val: any;
@@ -602,7 +602,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
               }
             }
             out.push({
-              id: rid.agent_id, displayName: (rid.display_name || '好友') + ' 的 AI', type: 'agent',
+              id: rid.agent_id, displayName: `${rid.display_name || '好友'} 的 AI`, type: 'agent',
               ownerId: fid, ownerName: rid.display_name, grantStatus: rstatus, grant: rgrant,
               remote: true, instanceId: rid.instance_id,
             });
@@ -741,7 +741,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
             _remoteStatusCache.clear();
             return res.status(201).json({ ok: true, remote: true, ...r });
           } catch (e: any) {
-            return res.status(502).json({ error: '对方引擎不可达：' + (e?.message || e), remote: true });
+            return res.status(502).json({ error: `对方引擎不可达：${e?.message || e}`, remote: true });
           }
         }
         return res.status(404).json({ error: '该 AI 不存在' });

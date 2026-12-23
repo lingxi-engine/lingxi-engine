@@ -13,6 +13,7 @@ export default [
     ignores: [
       'node_modules/**',
       '.tmp-probe/**',
+      '.e2e-dual/**',
       'tmp/**',
       'dist/**',
       'workspace/**',

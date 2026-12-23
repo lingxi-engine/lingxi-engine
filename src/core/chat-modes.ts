@@ -552,7 +552,7 @@ export function dispatchRoundtableNext(
     // 使用模板系统渲染圆桌总结 prompt
     const { prompt: summaryPrompt } = renderPrompt('roundtable', 'summary', {
       chatId,
-      content: `圆桌讨论第 ${round} 轮结束` + (allReplies ? `\n\n以下是各位成员各轮发言：\n${allReplies}` : ''),
+      content: `圆桌讨论第 ${round} 轮结束${allReplies ? `\n\n以下是各位成员各轮发言：\n${allReplies}` : ''}`,
       senderId: 'system',
       allReplies,
     });

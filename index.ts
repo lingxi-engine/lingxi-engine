@@ -2679,7 +2679,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       }
       // 失败：把上游 error 摘要回传（脱敏：不带头里的 key）
       let errMsg = `HTTP ${r.status}`;
-      try { const j = JSON.parse(text); errMsg += ': ' + String((j.error && (j.error.message || j.error)) || text.slice(0, 200)); } catch { errMsg += ': ' + text.slice(0, 200); }
+      try { const j = JSON.parse(text); errMsg += `: ${String((j.error && (j.error.message || j.error)) || text.slice(0, 200))}`; } catch { errMsg += `: ${text.slice(0, 200)}`; }
       return res.json({ ok: false, model, latency, status: r.status, error: errMsg });
     } catch (err: any) {
       return res.json({ ok: false, error: (err && err.message) || String(err) });

@@ -383,11 +383,11 @@ export function registerAdminConsoleRoutes(app: Express, ctx: AdminConsoleContex
         ok: true,
         available: true,
         dlLines,
-        downloads: downloads,
+        downloads,
         topDownloads,
         downloadsByUa: uaClass,
         pageViews,
-        pages: pages,
+        pages,
         topPages,
         totalRequests,
       });
@@ -431,7 +431,7 @@ export function registerAdminConsoleRoutes(app: Express, ctx: AdminConsoleContex
       const item = inboxManager.add('system', `[管理员通知 → ${targetLabel}] ${title}`, content);
       // 给在线客户端推一条事件 → 前端立刻刷新未读角标
       try {
-        _broadcast && _broadcast({
+        if (_broadcast) _broadcast({
           type: 'inbox.new',
           id: item.id,
           title: item.title,

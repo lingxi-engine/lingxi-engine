@@ -541,7 +541,7 @@ export class LanSocialHub {
     //   2) 成员标识支持跨实例别名 xlan:<instanceId>:<userId> —— 否则对方数字号与创建者相同时，
     //      会被 "nid === owner.numericId" 直接 continue 掉，对方永远收不到群邀请。
     const members: AgentRosterEntry[] = [];
-    const memberKey = (instanceId: string, userId: string) => instanceId + '|' + userId;
+    const memberKey = (instanceId: string, userId: string) => `${instanceId}|${userId}`;
     const addMember = (u: { id: string; numericId: number; displayName: string; agentId?: string }, instanceId: string, isLocal: boolean) => {
       const key = memberKey(String(instanceId), String(u.id));
       if (members.some((m) => memberKey(String(m.instanceId || ''), String(m.userId)) === key)) return;
@@ -926,7 +926,7 @@ export class LanSocialHub {
     const existing = getLanGroupMembers(groupId) as any[];
     // FIX-20261220-group-member-alias: 去重键由 numeric_id 改成 instanceId+userId —— 跨实例数字号/用户号都撞号，
     // 按数字号去重会把另一台机器上的同号用户当成「已在群里」直接跳过（拉人进群看似成功实际没加）。
-    const existingKeys = new Set(existing.map((m) => String(m.instance_id || '') + '|' + String(m.user_id || '')));
+    const existingKeys = new Set(existing.map((m) => `${String(m.instance_id || '')}|${String(m.user_id || '')}`));
     const selfInstanceId = String(getLanInstanceId());
     const added: AgentRosterEntry[] = [];
     const invitedPeers: LanPeer[] = [];
@@ -938,7 +938,7 @@ export class LanSocialHub {
         if (alias.instanceId === selfInstanceId) {
           const self = this.localUsers().find((u) => String(u.id) === alias.rawUserId);
           if (!self) throw new Error(`本机不存在用户 ${alias.rawUserId}`);
-          const k = selfInstanceId + '|' + String(self.id);
+          const k = `${selfInstanceId}|${String(self.id)}`;
           if (!existingKeys.has(k)) {
             existingKeys.add(k);
             added.push({ userId: self.id, numericId: self.numericId, displayName: self.displayName, agentId: self.agentId, instanceId: selfInstanceId, isLocal: true });
@@ -947,7 +947,7 @@ export class LanSocialHub {
         }
         const fa = await this.resolvePeerByAlias(alias.instanceId, alias.rawUserId);
         if (!fa) throw new Error(`未找到实例 ${alias.instanceId} 上的用户 ${alias.rawUserId}`);
-        const ka = fa.peer.instanceId + '|' + String(fa.user.id);
+        const ka = `${fa.peer.instanceId}|${String(fa.user.id)}`;
         if (existingKeys.has(ka)) continue;
         existingKeys.add(ka);
         added.push({ userId: fa.user.id, numericId: fa.user.numericId, displayName: fa.user.displayName, agentId: fa.user.agentId, instanceId: fa.peer.instanceId, isLocal: false });
@@ -961,7 +961,7 @@ export class LanSocialHub {
       if (!nid) continue;
       const localU = this.localUsers().find((u) => u.numericId === nid);
       if (localU) {
-        const k = selfInstanceId + '|' + String(localU.id);
+        const k = `${selfInstanceId}|${String(localU.id)}`;
         if (!existingKeys.has(k)) {
           existingKeys.add(k);
           added.push({ userId: localU.id, numericId: localU.numericId, displayName: localU.displayName, agentId: localU.agentId, instanceId: selfInstanceId, isLocal: true });
@@ -970,7 +970,7 @@ export class LanSocialHub {
       }
       const found = await this.resolvePeerByNumericId(nid);
       if (!found) throw new Error(`未找到数字 ID 为 ${nid} 的在线邻居`);
-      const k2 = found.peer.instanceId + '|' + String(found.user.id);
+      const k2 = `${found.peer.instanceId}|${String(found.user.id)}`;
       if (existingKeys.has(k2)) continue;
       existingKeys.add(k2);
       added.push({ userId: found.user.id, numericId: found.user.numericId, displayName: found.user.displayName, agentId: found.user.agentId, instanceId: found.peer.instanceId, isLocal: false });

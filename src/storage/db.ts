@@ -1028,7 +1028,7 @@ export function runMigrations(opts: { autoAddMissingColumns: boolean; failFast: 
 
   if (added > 0) console.log(`[migration] 本轮共补 ${added} 列`);
   // FIX-20261220: lan_group_members 唯一键从 (group_id,user_id) 迁到 (group_id,instance_id,user_id)
-  try { migrateLanGroupMembersInstanceKey(); } catch (e: any) { drift.push('lan_group_members key migrate failed: ' + e.message); }
+  try { migrateLanGroupMembersInstanceKey(); } catch (e: any) { drift.push(`lan_group_members key migrate failed: ${e.message}`); }
 
   return { drift, checksum };
 }
@@ -1079,7 +1079,7 @@ export function migrateLanGroupMembersInstanceKey(): boolean {
     return true;
   } catch (e: any) {
     try { _db.exec('ROLLBACK'); } catch {}
-    console.warn('[migration] lan_group_members 键迁移失败: ' + e.message);
+    console.warn(`[migration] lan_group_members 键迁移失败: ${e.message}`);
     return false;
   }
 }

@@ -17,7 +17,7 @@ import { hostname, networkInterfaces } from 'os';
 import { join } from 'path';
 import WebSocket from 'ws';
 import { setMeshInstanceIdProvider } from '../net/lan-discovery.js';
-import { P2PManager, type P2PSignal } from '../net/p2p-link.js';
+import type { P2PManager, P2PSignal } from '../net/p2p-link.js';
 import { getDataDir } from '../storage/db.js';
 import { signMeshMessage } from './mesh-security.js';
 
@@ -35,7 +35,7 @@ const MAX_RECONNECT_DELAY = 60_000;
 
 // ── P2P（WebRTC DataChannel）状态 ──
 let p2p: P2PManager | null = null;
-let p2pKeyProvider: (() => string) | null = null;
+const p2pKeyProvider: (() => string) | null = null;
 let p2pBootstrapped = false;
 
 export interface PeerMessage {
