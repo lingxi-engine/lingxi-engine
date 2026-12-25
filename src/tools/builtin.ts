@@ -1065,6 +1065,18 @@ async function handleWebFetch(args: Record<string, any>) {
 let _subAgentManager: any = null;
 export function setSubAgentManager(mgr: any) { _subAgentManager = mgr; }
 
+// v2.8.x FIX-COLLAB-MODEL-WHITELIST: 协作模型白名单提供器。
+// 之前 collab_task 的 models 参数未经校验直接透传给网关，LLM 编个不存在的模型名
+// 也能起会话，最后在网关侧报错、整场协作白跑。这里注入 AIHub 的真实模型列表做前置拦截。
+let _modelListProvider: (() => string[]) | null = null;
+export function setModelListProvider(fn: (() => string[]) | null) { _modelListProvider = fn; }
+
+/** 返回当前可用的模型 ID 列表；未注入提供器时返回 null（表示不做白名单校验） */
+function getAvailableModelIds(): string[] | null {
+  if (!_modelListProvider) return null;
+  try { return _modelListProvider(); } catch { return null; }
+}
+
 const TOOL_DELEGATE_TASK: ToolDefinition = {
   name: "delegate_task",
   description: "Spawn a sub-agent to handle a specific task independently. Use for complex multi-step tasks that benefit from focused attention. Returns the sub-agent's result.",
@@ -1231,11 +1243,24 @@ async function handleCollabTask(args: Record<string, any>) {
   if (!question || typeof question !== 'string' || !question.trim()) return { error: 'question 必填' };
   const validModes = ['auto', 'voting', 'debate', 'roundtable', 'pipeline', 'review', 'orchestrator'];
   if (!validModes.includes(mode)) return { error: `mode 必须是 ${validModes.join('/')}` };
+  // v2.8.x FIX-COLLAB-MODEL-WHITELIST: 模型 ID 必须在 AIHub 已注册列表内，防 LLM 幻觉出假模型名
+  const requestedModels: string[] = Array.isArray(models) ? models.filter((m: any) => typeof m === 'string' && m.trim()) : [];
+  const availableIds = getAvailableModelIds();
+  if (availableIds && requestedModels.length) {
+    const bad = requestedModels.filter((m: string) => !availableIds.includes(m));
+    if (bad.length) {
+      return {
+        error: `模型不可用: ${bad.join(', ')}`,
+        availableModels: availableIds,
+        hint: '请从 availableModels 中选择，或省略 models 使用默认模型',
+      };
+    }
+  }
   try {
     const sessionId = await _subAgentManager.collab({
       mode,
       question: question.trim(),
-      models: Array.isArray(models) ? models.filter((m: any) => typeof m === 'string') : [],
+      models: requestedModels,
       rounds: typeof rounds === 'number' && rounds > 0 ? rounds : undefined,
       parentId: _currentAgentId,
       chatId: _currentChatId,

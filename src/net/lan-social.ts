@@ -13,7 +13,7 @@
  * 且使用同一个 msgId，前端按 msgId 去重。
  */
 
-import { findMeshUserByNumericId, getInstanceId } from '../core/instance-mesh.js';
+import { findMeshUserByNumericId, getInstanceId, isMeshConnected } from '../core/instance-mesh.js';
 import type { MessageRouter } from '../core/router.js';
 import { encryptForPeer, decryptFromPeer, getPeerPublicKey, setPeerPublicKey, getIdentityPublicKeyB64, isE2EE } from '../security/e2ee.js';
 import { createChat, addParticipant, addMessage, setChatMode, getChatById, listMessages, messageExists, sendFriendRequest, respondFriendRequest, getFriendRequests, listFriends, getFriendshipById, getFriendshipByPair, createLanGroup, getLanGroup, listLanGroups, setLanGroupMode, addLanGroupMember, getLanGroupMembers, upsertLanRemoteIdentity, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, getAgentByUserId, getUser, getUserByNumericId, saveLanGroupInvite, getLanGroupInvite, listLanGroupInvites, updateLanGroupInviteStatus, getDB, deleteFriendshipByPair, deleteLanGroup, removeLanGroupMember, makePrivateChatId, setLanGroupMemberAgentId } from '../storage/db.js';
@@ -185,10 +185,20 @@ export class LanSocialHub {
     }
     if (!found) {
       if (localTarget) {
-        // 无同号在线邻居且本机持有该数字 ID → 实际是在添加自己
-        throw new Error(`不能添加自己为好友（数字 ID ${toNumericId} 与本机用户「${localTarget.displayName}」相同）。若对方在另一台引擎上，请确认对方在线且处于同一网段（或已配置 Mesh 跨公网中继）后重试`);
+        // 诊断（2026-12-25）：本机恰好有一个同号用户，但 LAN 与 Mesh 都没找到别的实例上的同号人。
+        // 旧报错一律说「不能添加自己」，但跨实例时更常见的是对方不在线/不在同一局域网/未配 Mesh，
+        // 用户会误以为是自己点错了。先探测 Mesh 目录是否在线，再决定措辞。
+        const meshOnline = !!process.env.MESH_PLATFORM_URL;
+        // 2026-12-25 补充：哪怕配了 MESH_PLATFORM_URL，Mesh 也可能此刻没连上（平台重启/网络抖动）。
+        // 这时提示「对方离线」会误导，直接说明通道状态更准确。
+        const advice = !meshOnline
+          ? '对方引擎可能不在同一局域网，或未配置 Mesh 跨公网中继（MESH_PLATFORM_URL）'
+          : (!isMeshConnected()
+            ? '本机 Mesh 中继当前未连接（稍等几秒重试，或检查 MESH_PLATFORM_URL/MESH_TOKEN）'
+            : '对方可能离线或未开启引擎');
+        throw new Error(`未找到数字 ID 为 ${toNumericId} 的在线邻居（LAN 与 Mesh 均未发现；本机已有一个同号用户「${localTarget.displayName}」，如果你要加的是另一台引擎上的同号用户：${advice}）。如你确实是在添加自己：不能添加自己为好友`);
       }
-      throw new Error(`未找到数字 ID 为 ${toNumericId} 的在线邻居（LAN 与 Mesh 均未发现）`);
+      throw new Error(`未找到数字 ID 为 ${toNumericId} 的在线邻居（LAN 与 Mesh 均未发现，请确认对方引擎已启动、在同一局域网，或已配置 MESH_PLATFORM_URL）`);
     }
     const fromInfo = {
       userId: fromUser.id, numericId: fromUser.numericId,
@@ -899,7 +909,7 @@ export class LanSocialHub {
     if (!Number.isFinite(asNum) || !asNum) return undefined;
     const meshUser = await findMeshUserByNumericId(asNum);
     if (!meshUser || meshUser.instanceId !== instanceId) return undefined;
-    registerMeshPeer({ lanInstanceId: meshUser.instanceId, meshInstanceId: meshUser.instanceId, lanIp: meshUser.lanIp, port: meshUser.port, users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }] });
+    registerMeshPeer({ lanInstanceId: meshUser.instanceId, meshInstanceId: meshUser.instanceId, lanIp: 'mesh', port: 0, users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }] });
     const mp = getLanPeer(instanceId) || getMeshPeer(instanceId);
     if (!mp) return undefined;
     return { peer: mp, user: { id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName } as LanUser };
@@ -912,7 +922,7 @@ export class LanSocialHub {
     if (lan) return { peer: lan.peer, user: await this.enrichPeerUser(lan.peer, lan.user) };
     const meshUser = await findMeshUserByNumericId(nid);
     if (!meshUser) return undefined;
-    registerMeshPeer({ lanInstanceId: meshUser.instanceId, meshInstanceId: meshUser.instanceId, lanIp: meshUser.lanIp, port: meshUser.port, users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }] });
+    registerMeshPeer({ lanInstanceId: meshUser.instanceId, meshInstanceId: meshUser.instanceId, lanIp: 'mesh', port: 0, users: [{ id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName }] });
     const mp = getLanPeer(meshUser.instanceId);
     if (!mp) return undefined;
     const meshLanUser = { id: meshUser.userId, numericId: meshUser.numericId, displayName: meshUser.displayName } as LanUser;

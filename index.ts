@@ -91,14 +91,14 @@ import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
 import { steerManager } from './src/core/steer.js';
-import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, type PeerMessage } from './src/core/instance-mesh.js';
+import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, findMeshUserByNumericId, type PeerMessage } from './src/core/instance-mesh.js';
 import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, announceLanNow, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
 import { LanSocialHub, LAN_SOCIAL_CHANNEL, humanChatId as lanHumanChatId, agentChatId as lanAgentChatId } from './src/net/lan-social.js';
 import { fetchPlatform } from './src/net/platform-fetch.js';
 import { ToolRegistry } from './src/tools/registry.js';
 import { ExecutorTool } from './src/tools/executor-tool.js';
-import { BUILTIN_TOOLS, BUILTIN_SKILLS, setSearchManager, setSubAgentManager } from './src/tools/builtin.js';
+import { BUILTIN_TOOLS, BUILTIN_SKILLS, setSearchManager, setSubAgentManager, setModelListProvider } from './src/tools/builtin.js';
 import { SearchManager } from './src/tools/search-providers.js';
 import { UsageTracker } from './src/core/usage-tracker.js';
 import { MCPManager } from './src/mcp/adapter.js';
@@ -643,6 +643,9 @@ async function main() {
   });
   // v1.5.0: 将 SubAgentManager 注入到 builtin 工具系统，使 delegate_task 可用
   setSubAgentManager(subAgentManager);
+  // v2.8.x FIX-COLLAB-MODEL-WHITELIST: 把 AIHub 真实模型列表注入 collab_task，
+  // 在入口就拦掉 LLM 幻觉出来的假模型名，而不是等网关报错。
+  setModelListProvider(() => aiHub.listModels().map((m: any) => m.id));
   setSubAgentManagerForWS(subAgentManager, toolRegistry);
   // FIX-SUBAGENT-MODEL: 子代理客户端按任务模型经 AIHub 解析（与主回复路径一致），
   // 不再钉死启动时 DEFAULT_MODEL 客户端——该通道欠费/故障时子代理（及拆分第一步）必挂。
@@ -3241,9 +3244,18 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       if (!mode || !question) return res.status(400).json({ error: 'mode/question 必填' });
       const validModes = ['auto', 'voting', 'debate', 'roundtable', 'pipeline', 'review', 'orchestrator'];
       if (!validModes.includes(mode)) return res.status(400).json({ error: `mode 必须是 ${validModes.join('/')}` });
+      // v2.8.x FIX-COLLAB-MODEL-WHITELIST: HTTP 入口同样校验模型 ID，与 collab_task 工具保持一致
+      const requestedModels: string[] = Array.isArray(models) ? models.filter((m: any) => typeof m === 'string' && m.trim()) : [];
+      if (requestedModels.length) {
+        const availableIds = aiHub.listModels().map((m: any) => m.id);
+        const bad = requestedModels.filter((m: string) => !availableIds.includes(m));
+        if (bad.length) {
+          return res.status(400).json({ error: `模型不可用: ${bad.join(', ')}`, availableModels: availableIds });
+        }
+      }
       // v2.8.x: 事件广播已由 setCollabEventHandler 全局接管，这里不再传 onEvent
       const sessionId = await subAgentManager.collab({
-        mode, question, models,
+        mode, question, models: requestedModels,
         rounds: typeof rounds === 'number' && rounds > 0 ? rounds : undefined,
         parentId: parentId || 'api-caller',
         chatId: chatId || 'chat-default',
@@ -4550,6 +4562,23 @@ app.use('/uploads', (req: any, res: any, next: any) => {
           push({ ...r, isSelf, source: r.local ? 'server' : 'lan' });
         }
       } catch { /* LAN 未启用时忽略 */ }
+
+      // 3) Mesh 目录（跨公网/跨网段）：LAN 发现被关掉或不同网段时，仍能按数字 ID 搜到对端用户。
+      //    2026-12-25 修复：用户能搜到人却加不上 → 根因之一就是「搜索只找 LAN 邻居」，
+      //    跨公网时列表为空；而加好友走的是 Mesh 目录。两者口径必须一致。
+      if (/^\d+$/.test(q)) {
+        try {
+          const mu = await findMeshUserByNumericId(Number(q));
+          if (mu && String(mu.instanceId) !== String(getLanInstanceId())) {
+            const isSelf = String(mu.userId) === myId || String(mu.numericId) === myNid;
+            push({
+              numericId: Number(mu.numericId), displayName: mu.displayName || ('用户' + mu.numericId),
+              userId: String(mu.userId), instanceId: String(mu.instanceId),
+              local: false, isSelf, source: 'mesh',
+            });
+          }
+        } catch { /* Mesh 未启用时忽略 */ }
+      }
 
       res.json({ ok: true, results, total: results.length });
     } catch (err: any) { res.status(500).json({ ok: false, error: err.message }); }

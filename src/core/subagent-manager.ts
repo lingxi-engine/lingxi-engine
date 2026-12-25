@@ -104,6 +104,8 @@ export interface CollabTurn {
   content: string;
   reasoning?: string; // v2.8.x: 该轮发言的思考过程
   failed?: boolean;
+  // 2026-12-24 FIX-COLLAB-CIRCUIT: 账户级错误（欠费/停用/鉴权/模型不存在）→ 本会话后续轮次熔断跳过
+  skippedByCircuit?: boolean;
   ts: number;
 }
 
@@ -122,6 +124,12 @@ export interface CollabSession {
   conclusion?: string;
   error?: string;
   chatId?: string;
+  // 2026-12-24 FIX-COLLAB-LEDGER: 有效发言记账，不再「有 turn 就算成功」
+  expectedSpeaks?: number;   // transcript 总条数（含失败/熔断轮次）
+  validSpeaks?: number;      // 真正产出非空正文的次数
+  speakingModels?: string[]; // 真正产出过正文的模型
+  degradedModels?: string[]; // 计划内但一条有效正文都没产出的模型
+  effectiveRounds?: number;  // 实际跑到的最大轮号（rounds 是「阶段1 之后的追加轮数」）
 }
 
 export interface CollabOptions {
@@ -213,6 +221,23 @@ export class SubAgentManager {
       }
     }
     return { client: this.aiClient, model: task.model || this.aiModel };
+  }
+
+  /**
+   * FIX-COLLAB-MODEL-ROUTE(2026-12-24): collab 发言按模型解析客户端。
+   * 之前 collabSpeak 直接用构造时的默认 aiClient（多为 deepseek），
+   * 请求别家模型（kimi/qwen/minimax…）会全被发到默认 provider → 100% 400。
+   */
+  private resolveCollabClient(model: string): { client: any; model: string } {
+    if (this.clientResolver) {
+      try {
+        const r = this.clientResolver(model);
+        if (r && r.client) return { client: r.client, model: r.resolvedModel || model };
+      } catch (e: any) {
+        console.warn('[collab] clientResolver 异常，回退默认客户端:', e?.message || e);
+      }
+    }
+    return { client: this.aiClient, model };
   }
 
   /** v2.0.22: 全局进度回调 —— 子代理每次工具调用/结果都会触发，供上层（WebSocket）广播。 */
@@ -674,7 +699,8 @@ export class SubAgentManager {
     const autoRounds = picked && (mode === 'debate' || mode === 'review') ? 2 : 1;
     const session: CollabSession = {
       id, mode, requestedMode: requested, autoReason: picked?.reason, question: opts.question,
-      models: finalModels, rounds: Math.max(1, opts.rounds || autoRounds),
+      // 2026-12-24 FIX-COLLAB-ROUNDS: rounds 封顶 5（之前传 100 也照跑，只能靠 10 分钟整体超时兜底）
+      models: finalModels, rounds: Math.min(5, Math.max(1, opts.rounds || autoRounds)),
       status: 'running', createdAt: Date.now(), updatedAt: Date.now(),
       transcript: [], chatId: opts.chatId,
     };
@@ -693,6 +719,12 @@ export class SubAgentManager {
         session.status = 'failed';
         session.error = err.message || '协作失败';
         session.updatedAt = Date.now();
+        this.collabStatRunning = Math.max(0, this.collabStatRunning - 1);
+        this.collabStatFailed++;
+        this.ledgerCollab(session, 'failed');
+        if (this.onMetrics) {
+          try { this.onMetrics('collab.done', { mode: session.mode, status: 'failed' }, Date.now() - session.createdAt); } catch { }
+        }
         this.emitCollabEvent(session, 'done');
       }
     });
@@ -809,33 +841,120 @@ export class SubAgentManager {
 
   /** 并行独立发言（任一失败不影响整体） */
   private async collabSpeakAll(models: string[], question: string, round: number, maxSpeakMs: number, signal: AbortSignal, session: CollabSession): Promise<{ model: string; content: string }[]> {
-    const settled = await Promise.allSettled(models.map(async (m) => {
+    // 2026-12-24 FIX-COLLAB-CIRCUIT: 账户级错误的模型后续轮次直接跳过（实测 minimax 429 欠费被空转 3 轮）
+    const dead = this.collabDeadModels(session);
+    const live = models.filter((m) => !dead.has(m));
+    for (const m of models.filter((x) => dead.has(x))) {
+      session.transcript.push({ round, model: m, role: 'speak', content: '(该模型账户级错误，后续轮次已跳过)', failed: true, skippedByCircuit: true, ts: Date.now() });
+      this.emitCollabEvent(session, 'turn', { model: m, role: 'speak', round, content: '(该模型账户级错误，后续轮次已跳过)', failed: true, skipped: true });
+    }
+    if (live.length === 0) {
+      this.emitCollabEvent(session, 'round', { round });
+      return [];
+    }
+    const settled = await Promise.allSettled(live.map(async (m) => {
       let think = '';
-      const c = await this.collabSpeak(m, this.collabSystem(m), `问题：${question}\n\n请直接给出你的观点和理由。`, maxSpeakMs, signal, (chunk) => {
+      const c = await this.collabSpeak(m, this.collabSystem(m), `问题：${question}\n\n请直接给出你的观点和理由。本轮是首轮独立发言，你看不到其他模型的观点，不要预设或反驳任何「对方」，只陈述你自己的立场和理由。`, maxSpeakMs, signal, (chunk) => {
         // v2.8.x: 协作发言的思考过程：累积到本轮 transcript，并实时推 think 事件
         think += chunk;
         this.emitCollabEvent(session, 'think', { model: m, role: 'speak', round, think: chunk });
-      });
+      }, this.collabMaxTokens('speak'));
       return { model: m, content: c, reasoning: think };
     }));
     const out: { model: string; content: string }[] = [];
     settled.forEach((r, i) => {
-      const m = models[i];
+      const m = live[i];
       if (r.status === 'fulfilled') {
         const v: any = r.value;
         out.push({ model: m, content: v.content });
-        session.transcript.push({ round, model: m, role: 'speak', content: v.content, reasoning: v.reasoning || undefined, ts: Date.now() });
+        // 2026-12-24 FIX-COLLAB-EMPTY: 空正文（思考耗尽预算）按失败轮次记账，不再伪装成成功发言
+        session.transcript.push({ round, model: m, role: 'speak', content: v.content, reasoning: v.reasoning || undefined, ...(v.content ? {} : { failed: true }), ts: Date.now() });
       } else {
-        out.push({ model: m, content: '(该模型发言失败/超时，已跳过)' });
-        session.transcript.push({ round, model: m, role: 'speak', content: '(该模型发言失败/超时，已跳过)', failed: true, ts: Date.now() });
+        // 2026-12-24 FIX-COLLAB-CIRCUIT: 失败原因写进 transcript，供后续轮次识别账户级错误并熔断
+        const emsg = `(该模型发言失败/超时，已跳过: ${(r as any).reason?.message || (r as any).reason})`;
+        out.push({ model: m, content: emsg });
+        session.transcript.push({ round, model: m, role: 'speak', content: emsg, failed: true, ts: Date.now() });
       }
     });
+    session.updatedAt = Date.now();
     this.emitCollabEvent(session, 'round', { round });
     return out;
   }
 
+  /**
+   * 2026-12-24 FIX-COLLAB-TOKENS: 按角色给 token 预算（env 可调）。
+   * 之前 speak 固定 2000：thinking 模型的 reasoning_content 也计入 max_tokens，
+   * 实测 reasoning ~3600 字符就把 2000 预算吃光，正文一个字没写就 finish_reason=length
+   * （7 条 speak 里 4 条 content 为空）；judge/summary 的 4000 也只是勉强够。
+   * 2026-12-24 实测（3 模型 3 轮 debate）：speak=6000 时 v4-pro 第 2/3 轮 reasoning ~3600 字符
+   * 就把预算吃光、正文为空（finish=length）；而 judge=8000 下 3859 字符 reasoning + 1754 字符正文
+   * 能完整放下。speak 默认提到 8000 与 judge 对齐，env 仍可覆盖。
+   */
+  private collabMaxTokens(role: CollabTurn['role']): number {
+    const envInt = (key: string, fallback: number): number => {
+      const n = parseInt(process.env[key] || '', 10);
+      return Number.isFinite(n) && n > 0 ? n : fallback;
+    };
+    return role === 'speak'
+      ? envInt('COLLAB_SPEAK_MAX_TOKENS', 8000)
+      : envInt('COLLAB_JUDGE_MAX_TOKENS', 8000);
+  }
+
+  /** 2026-12-24 FIX-COLLAB-LEDGER: 有效发言记账（失败轮次照样计入 expected，分母诚实） */
+  private collabLedger(session: CollabSession): void {
+    const valid = session.transcript.filter((t) => !t.failed && !!t.content && !!t.content.trim());
+    session.expectedSpeaks = session.transcript.length;
+    session.validSpeaks = valid.length;
+    session.speakingModels = Array.from(new Set(valid.map((t) => t.model)));
+    session.effectiveRounds = session.transcript.reduce((mx, t) => Math.max(mx, t.round), 0);
+    session.degradedModels = session.models.filter((m) => !(session.speakingModels as string[]).includes(m));
+  }
+
+  /** 2026-12-24 FIX-COLLAB-CIRCUIT: 账户级错误（欠费/停用/鉴权/模型不存在）——本会话后续轮次不会恢复 */
+  private collabIsAccountError(text: string): boolean {
+    return /insufficient[_\s-]?balance|余额不足|欠费|quota|credit|suspended|unauthor|invalid[_\s-]?api[_\s-]?key|\b401\b|\b402\b|\b403\b|does not exist|model[_\s-]?not[_\s-]?found/i.test(
+      text || ''
+    );
+  }
+
+  /** 已熔断模型集合：从 transcript 反推，无需额外状态 */
+  private collabDeadModels(session: CollabSession): Set<string> {
+    const dead = new Set<string>();
+    for (const t of session.transcript) {
+      if (t.skippedByCircuit) dead.add(t.model);
+      else if (t.failed && this.collabIsAccountError(t.content)) dead.add(t.model);
+    }
+    return dead;
+  }
+
+  /** 选第一个未熔断模型当裁判/主持/作者（原来钉死 models[0]，它欠费就等于整场没有裁判） */
+  private collabLiveFirst(session: CollabSession, models: string[]): string {
+    const dead = this.collabDeadModels(session);
+    return models.find((m) => !dead.has(m)) || models[0];
+  }
+
   /** 单次发言：独立 AbortController + 超时 abort，绝不卡死 */
-  private async collabSpeak(model: string, system: string, user: string, timeoutMs: number, signal?: AbortSignal, onThink?: (chunk: string) => void): Promise<string> {
+  private async collabSpeak(model: string, system: string, user: string, timeoutMs: number, signal?: AbortSignal, onThink?: (chunk: string) => void, maxTokens?: number): Promise<string> {
+    const baseBudget = maxTokens ?? this.collabMaxTokens('speak');
+    // 2026-12-24 FIX-COLLAB-REASONING-RETRY: 空正文 + finish_reason=length（思考吃光 max_tokens）时，
+    //   自动把预算放大到 2x（上限 24000）重试 1 次。实测 minimax 系单轮 reasoning 上万字符，
+    //   固定 8000 预算下正文必空，靠调大默认值治不了，只能按实际耗尽信号动态加码。
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const tokenBudget = attempt === 0 ? baseBudget : Math.min(baseBudget * 2, 24000);
+      // 重试轮不重复广播思考流（前端已收到第 1 轮的 reasoning）
+      const r = await this.collabSpeakOnce(model, system, user, timeoutMs, signal, attempt === 0 ? onThink : undefined, tokenBudget);
+      if (r.content && r.content.trim()) return r.content.trim();
+      if (r.finish !== 'length' || attempt === 1) {
+        console.warn('[collab] 发言正文为空 model=' + model + ' finish=' + r.finish + ' —— 思考可能耗尽 max_tokens(' + tokenBudget + ')，请调高 COLLAB_SPEAK_MAX_TOKENS/COLLAB_JUDGE_MAX_TOKENS');
+        return '';
+      }
+      console.warn('[collab] 正文为空且 finish=length model=' + model + ' —— 预算 ' + tokenBudget + ' → ' + Math.min(baseBudget * 2, 24000) + ' 重试一次');
+    }
+    return '';
+  }
+
+  /** 单次底层请求（collabSpeak 的一次尝试）：独立 AbortController + 硬超时兜底，绝不卡死 */
+  private async collabSpeakOnce(model: string, system: string, user: string, timeoutMs: number, signal: AbortSignal | undefined, onThink: ((chunk: string) => void) | undefined, tokenBudget: number): Promise<{ content: string; finish: string }> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => { try { ctrl.abort(); } catch { /* ignore */ } }, timeoutMs);
     if (timer.unref) timer.unref();
@@ -855,12 +974,13 @@ export class SubAgentManager {
         );
         if (hardTimer && (hardTimer as any).unref) (hardTimer as any).unref();
       });
+      const _collabRes = this.resolveCollabClient(model);
       const resp: any = await Promise.race([
-        this.aiClient.chat.completions.create({
-          model,
+        _collabRes.client.chat.completions.create({
+          model: _collabRes.model,
           messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
           temperature: 0.6,
-          max_tokens: 2000,
+          max_tokens: tokenBudget,
           signal: ctrl.signal,
         }),
         hardTimeout,
@@ -868,9 +988,14 @@ export class SubAgentManager {
       const _cm: any = resp?.choices?.[0]?.message;
       const _ct = _cm?.reasoning_content ?? _cm?.reasoning;
       if (_ct && onThink) { try { onThink(_ct); } catch { /* ignore */ } }
+      const _finishRaw: any = resp?.choices?.[0]?.finish_reason;
+      const _finish = String(_finishRaw ?? '');
+      if (_finish === 'length') {
+        console.warn('[collab] 发言被 max_tokens(' + tokenBudget + ') 截断 model=' + model + ' —— 结论可能不完整');
+      }
       const content = _cm?.content;
-      if (!content || !content.trim()) return '(无内容)';
-      return content.trim();
+      // 2026-12-24 FIX-COLLAB-EMPTY: 空正文返回 ''（不再是占位符 '(无内容)'），由调用方标记 failed。
+      return { content: typeof content === 'string' ? content : '', finish: _finish };
     } finally {
       clearTimeout(timer);
       if (hardTimer) clearTimeout(hardTimer);
@@ -884,14 +1009,25 @@ export class SubAgentManager {
    * 既不接思考过程也不推事件，前端只能等最终结果。
    * 失败不中断会话（记为 failed 轮次并返回 ''），除非是整体超时/取消（向上抛给外层收尾）。
    */
-  private async collabTurn(session: CollabSession, model: string, role: CollabTurn['role'], round: number, user: string, maxSpeakMs: number, signal: AbortSignal): Promise<string> {
+  private async collabTurn(session: CollabSession, model: string, role: CollabTurn['role'], round: number, user: string, maxSpeakMs: number, signal: AbortSignal, maxTokens?: number): Promise<string> {
+    // 2026-12-24 FIX-COLLAB-TOKENS: 预算按角色取（speak 6000 / judge|summary 8000，env 可调）
+    const tokenBudget = maxTokens ?? this.collabMaxTokens(role);
+    // 2026-12-24 FIX-COLLAB-CIRCUIT: 本会话已确认账户级错误的模型，后续轮次直接熔断跳过（不再空转烧超时）
+    if (this.collabDeadModels(session).has(model)) {
+      session.transcript.push({ round, model, role, content: '(该模型账户级错误，后续轮次已跳过)', failed: true, skippedByCircuit: true, ts: Date.now() });
+      session.updatedAt = Date.now();
+      this.emitCollabEvent(session, 'turn', { model, role, round, content: '(该模型账户级错误，后续轮次已跳过)', failed: true, skipped: true });
+      return '';
+    }
     let think = '';
     try {
       const content = await this.collabSpeak(model, this.collabSystem(model), user, maxSpeakMs, signal, (chunk) => {
         think += chunk;
         this.emitCollabEvent(session, 'think', { model, role, round, think: chunk });
-      });
-      session.transcript.push({ round, model, role, content, reasoning: think || undefined, ts: Date.now() });
+      }, tokenBudget);
+      // 2026-12-24 FIX-COLLAB-EMPTY: 空正文按失败轮次记账；每轮刷新 updatedAt 供存活探测
+      session.transcript.push({ round, model, role, content, reasoning: think || undefined, ...(content ? {} : { failed: true }), ts: Date.now() });
+      session.updatedAt = Date.now();
       this.emitCollabEvent(session, 'turn', { model, role, round, content });
       return content;
     } catch (err: any) {
@@ -905,7 +1041,8 @@ export class SubAgentManager {
 
   /** 协作主流程 */
   private async runCollab(session: CollabSession, opts: CollabOptions, models: string[]): Promise<void> {
-    const maxSpeakMs = Math.max(15, Math.min(opts.maxSpeakSeconds || 60, 300)) * 1000;
+    // 2026-12-24 FIX-COLLAB-TOKENS: 默认单发言超时 60s → 90s（token 预算调大后 thinking 模型生成更久）
+    const maxSpeakMs = Math.max(15, Math.min(opts.maxSpeakSeconds || 90, 300)) * 1000;
     const overallMs = Math.min(
       30 * 1000 + (opts.rounds || 1) * (models.length + 2) * maxSpeakMs,
       10 * 60 * 1000
@@ -918,13 +1055,19 @@ export class SubAgentManager {
     try {
       const q = session.question;
       // ── 阶段1：独立发言 ──
-      const first = await this.collabSpeakAll(models, q, 1, maxSpeakMs, overall.signal, session);
+      // 2026-12-24 FIX-COLLAB-STAGE1: 只有 voting/debate/roundtable 消费阶段1产物；
+      //   pipeline/review/orchestrator 开头会各自重新生成（接力/初稿/拆解），阶段1 纯属浪费
+      //   （实测 review 白跑一轮并行发言：多花 ~30s + 一倍 token，还把「2 模型 3 条发言」搞成疑案）。
+      const needsFirst = session.mode === 'voting' || session.mode === 'debate' || session.mode === 'roundtable';
+      const first = needsFirst
+        ? await this.collabSpeakAll(models, q, 1, maxSpeakMs, overall.signal, session)
+        : ([] as { model: string; content: string }[]);
 
       // ── 阶段2：按模式交互 ──
       const mode = session.mode;
       if (mode === 'voting') {
         // 表决：独立作答 + 裁判投票
-        const judgeModel = models[0];
+        const judgeModel = this.collabLiveFirst(session, models);
         const verdict = await this.collabTurn(session, judgeModel, 'judge', 2, this.buildJudgePrompt(q, first, 'vote'), maxSpeakMs, overall.signal);
         session.conclusion = verdict;
         this.emitCollabEvent(session, 'round', { round: 2 });
@@ -941,7 +1084,7 @@ export class SubAgentManager {
           this.emitCollabEvent(session, 'round', { round });
           round++;
         }
-        const verdict = await this.collabTurn(session, models[0], 'judge', round, this.buildJudgePrompt(q, session.transcript, 'conclude'), maxSpeakMs, overall.signal);
+        const verdict = await this.collabTurn(session, this.collabLiveFirst(session, models), 'judge', round, this.buildJudgePrompt(q, session.transcript, 'conclude'), maxSpeakMs, overall.signal);
         session.conclusion = verdict;
       } else if (mode === 'roundtable') {
         // 圆桌：全员可见轮流发言 + 主持人总结
@@ -955,7 +1098,7 @@ export class SubAgentManager {
           }
           round++;
         }
-        const host = models[0];
+        const host = this.collabLiveFirst(session, models);
         const c = await this.collabTurn(session, host, 'summary', round, `问题：${q}\n\n圆桌讨论记录：\n${this.collabTranscriptText(session)}\n\n作为主持人，请总结讨论共识、分歧和最终建议。`, maxSpeakMs, overall.signal);
         session.conclusion = c;
       } else if (mode === 'pipeline') {
@@ -973,7 +1116,7 @@ export class SubAgentManager {
       } else if (mode === 'review') {
         // 评审：方案 → 评审意见 → 修订（迭代）。单模型时作者切换评审者视角自审一轮
         //   （原实现 reviewers 为空直接 break，评审模式退化成单次作答）
-        const author = models[0];
+        const author = this.collabLiveFirst(session, models);
         const reviewers = models.slice(1);
         const draft = await this.collabTurn(session, author, 'speak', 1, `问题：${q}\n\n请先给出你的方案初稿。`, maxSpeakMs, overall.signal);
         let current = draft;
@@ -996,7 +1139,7 @@ export class SubAgentManager {
         session.conclusion = current;
       } else {
         // orchestrator 总裁：拆解 → 并行执行 → 汇总
-        const boss = models[0];
+        const boss = this.collabLiveFirst(session, models);
         const workers = models.slice(1);
         const plan = await this.collabTurn(session, boss, 'speak', 1, `问题：${q}\n\n你是负责人。请把任务拆解为 ${workers.length} 个子任务，每行一个，格式：1. 子任务描述。不要多余解释。`, maxSpeakMs, overall.signal);
         const tasks = plan.split(/\r?\n/).map((l: string) => l.replace(/^\s*\d+[.)、]\s*/, '').trim()).filter((l: string) => l.length > 0).slice(0, workers.length);
@@ -1011,7 +1154,25 @@ export class SubAgentManager {
         this.emitCollabEvent(session, 'round', { round: 3 });
       }
 
+      // 2026-12-24 FIX-COLLAB-LEDGER: 终态前落账（有效发言数 / 谁真的说过话 / 实际轮数）
+      this.collabLedger(session);
       if (!session.conclusion) session.conclusion = this.collabTranscriptText(session);
+      // 2026-12-24 FIX-COLLAB-EMPTY: 全部发言为空（思考耗尽 token 预算）时如实报 failed，
+      //   不再把空内容包装成 completed —— 之前 review 会把空方案「自愈」成一份空白模板并宣布成功。
+      const meaningful = session.transcript.some((t) => !t.failed && !!t.content && !!t.content.trim());
+      if (!meaningful) {
+        session.status = 'failed';
+        session.error = '全部发言为空：思考可能耗尽 max_tokens 预算，请调高 COLLAB_SPEAK_MAX_TOKENS / COLLAB_JUDGE_MAX_TOKENS';
+        session.updatedAt = Date.now();
+        this.collabStatRunning = Math.max(0, this.collabStatRunning - 1);
+        this.collabStatFailed++;
+        this.ledgerCollab(session, 'failed');
+        if (this.onMetrics) {
+          try { this.onMetrics('collab.done', { mode: session.mode, status: 'failed' }, Date.now() - session.createdAt); } catch { /* ignore */ }
+        }
+        this.emitCollabEvent(session, 'done');
+        return;
+      }
       session.status = 'completed';
       session.updatedAt = Date.now();
       // 2026-12-22 可观测：终态落盘 + 计数（失败轮次也写进记录，便于定位是哪个模型挂了）

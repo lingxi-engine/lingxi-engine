@@ -148,6 +148,22 @@ export async function sendToPeer<T = any>(
       throw new Error(`邻居 ${peer.lanIp} 返回非 JSON (HTTP ${resp.status})`);
     }
     if (!resp.ok) {
+      // 2026-12-25 修复（跨公网加好友 403「未配置 LAN_SECRET」）：
+      // 对端的 LAN HTTP 入口是 fail-closed（未配 LAN_SECRET 一律 403），但它自己的 .env 往往没配共享密钥；
+      // 而 Mesh relay 通道（sendLanRpc）已用 MESH_TOKEN 鉴权过实例身份，无需 LAN_SECRET。
+      // 旧代码把这里当「逻辑错误直接抛」→ 用户看到「未配置 LAN_SECRET…」→ 跨公网/跨网段加好友 100% 失败，
+      // 且只有手动在每台引擎 .env 配同一个 LAN_SECRET 才能用。现在对端返回「缺 LAN_SECRET / 签名」类 403
+      // 且本机 Mesh 在线时，改走 relay 重试一次（安全模型不变：relay 侧仍校验实例身份）。
+      const errMsg = String(data?.error || '');
+      const isSecretReject = resp.status === 403 && /LAN_SECRET|局域网签名/.test(errMsg);
+      if (isSecretReject && isMeshConnected()) {
+        const meshRoute = (peer as any).meshRoute || peer.instanceId;
+        try {
+          return await sendLanRpc(meshRoute, path, body, opts.timeoutMs ?? 25000) as T;
+        } catch (rpcErr: any) {
+          throw new Error(`邻居 ${peer.lanIp} 被 LAN_SECRET 拒绝且 Mesh 兜底失败: ${rpcErr.message}`);
+        }
+      }
       // 逻辑错误：不重试，直接抛
       throw new Error(data?.error || `邻居返回错误 HTTP ${resp.status}`);
     }
