@@ -1,12 +1,15 @@
 {
-    "version":  "2.0.55",
-    "commit":  "570c51c",
-    "buildTime":  "2026-12-23T13:58:19.7829295Z",
+    "version":  "2.0.56",
+    "commit":  "674e4ed",
+    "buildTime":  "2026-12-25T14:06:02.0174486Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
-                       "补齐 /api/lan/peer/key-exchange 的 HTTP 路由与 Mesh 分发（跨实例 E2EE 公钥交换此前 404）",
-                       "getLocalLanUsers + lanSocial 声明提前到 registerFriendsChatsRoutes 之前",
-                       "CI node-version 20 -\u003e 22.12.0；新增 lan-peer-routes 测试"
+                       "跨机加好友不再需要手工配 LAN_SECRET：403「缺 LAN_SECRET/签名」且 Mesh 在线时自动改走 Mesh 中继重试",
+                       "/api/lan/search 补 Mesh 目录兜底：搜索与加好友走同一套通路",
+                       "加好友失败文案区分 离线/不同网段/Mesh 未连 与 不能添加自己",
+                       "协作(collab)：思考模型吃光 max_tokens 时预算自动放大重试；空正文标 failed/degradedModels，结论兜底不再被占位符顶掉",
+                       "协作模型名白名单前置校验（工具与 HTTP 入口一致）；发言按模型解析 provider 客户端",
+                       "安装脚本 Node 门槛白名单 22/24/25/26；修复桌面快捷方式硬编码用户路径"
                    ],
-    "notes":  "v2.0.55 LAN key-exchange 路由补齐 + 初始化顺序 + CI node22。"
+    "notes":  "v2.0.56 跨机加好友免 LAN_SECRET（Mesh 中继兜底）+ 搜索口径统一 + 协作空正文/模型白名单/多模型路由修复。"
 }
