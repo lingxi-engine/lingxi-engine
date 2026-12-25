@@ -73,7 +73,7 @@ import * as zlib from 'zlib';
 import express from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions } from './src/storage/db.js';
+import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions, upsertLanRemoteIdentity } from './src/storage/db.js';
 // FIX-BACKUP(2026-12-08): 备份实现位于 src/storage/backup.ts（此前从未被 import，
 // 导致 (db as any).exportBackup() 运行时必然 TypeError → /api/export/backup 100% 报 500，
 // 而 backup-roundtrip.test.ts 直接 import 该死文件，测试全绿、缺陷长期隐身）。
@@ -4527,7 +4527,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const seen = new Set<string>();
       const push = (r: any) => {
         // 2026-12-22 统一 ID：同一 numeric_id 只保留第一条（一个账号只能出现一次）
-        const k = `${String(r.instanceId || '')}:${String(r.numericId ?? r.userId)}`;
+        // 2026-12-25 修复：去重键必须带「来源实例」。本机用户与 LAN/Mesh 邻居的数字号
+        // 各自从 10000 起，跨实例撞号是常态；旧键在没有 instanceId 时（本机用户）都退化成
+        // `:10007`，会把邻居那一份整条丢掉 → 用户搜「另一台机器上同号的人」只看到自己。
+        const k = `${String(r.instanceId || (r.local ? '@local' : '@remote'))}:${String(r.numericId ?? r.userId)}`;
         if (seen.has(k)) return;
         seen.add(k);
         results.push(r);
@@ -4558,7 +4561,10 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       // 2) LAN 邻居 / Mesh 目录补充（跨引擎互通时仍然可用）
       try {
         for (const r of (lanSocial.search(q) || []) as any[]) {
-          const isSelf = String(r.userId) === myId || (r.local && String(r.numericId) === myNid);
+          // 2026-12-25 修复：邻居条目不能用「数字号等于我」来判自己——跨实例撞号是常态，
+          // 旧写法 `r.local && String(r.numericId) === myNid` 对 local 为 false 的邻居虽然不会命中，
+          // 但仍补一层：非本机条目一律不算自己（除非 userId 同为我的 id，这几乎不会发生）。
+          const isSelf = r.local ? (String(r.userId) === myId || String(r.numericId) === myNid) : false;
           push({ ...r, isSelf, source: r.local ? 'server' : 'lan' });
         }
       } catch { /* LAN 未启用时忽略 */ }
@@ -4570,7 +4576,9 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         try {
           const mu = await findMeshUserByNumericId(Number(q));
           if (mu && String(mu.instanceId) !== String(getLanInstanceId())) {
-            const isSelf = String(mu.userId) === myId || String(mu.numericId) === myNid;
+            // 2026-12-25 修复：Mesh 目录里的对端用户同样不能用「数字号等于我」判自己——
+            // 跨实例撞号时会把邻居显示成「我自己」，按钮变成不可点。远端一律不算自己。
+            const isSelf = false;
             push({
               numericId: Number(mu.numericId), displayName: mu.displayName || ('用户' + mu.numericId),
               userId: String(mu.userId), instanceId: String(mu.instanceId),
@@ -4780,10 +4788,34 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       // 2026-12-18 修复：跨实例申请成功时，除对端引擎落库外，本机也记一条 outgoing pending，
       // 否则前端只看到「已发送」但本机 friend-requests 的 outgoing 为空 → 状态显示「等待验证」却查不到记录。
       try {
-        const _t = (db.searchUsers(String(_toNid), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(_toNid));
-        if (_t && db.getUser(fromUserId)) {
-          const _lr = db.sendFriendRequest(fromUserId, _t.id, message || '') as any;
-          if (_lr && _lr.error && !/已发送|已经是好友/.test(String(_lr.error))) console.warn('[friends] 本机 outgoing 记录失败:', _lr.error);
+        // 2026-12-25 修复：跨实例撞号（对方在本机有同号用户，甚至就是自己）时，
+        // db.sendFriendRequest 的两个参数会被解析成同一个 id → 返回「不能添加自己为好友」，
+        // 本机 outgoing 记录直接丢失（日志刷 `[friends] 本机 outgoing 记录失败: 不能添加自己为好友`），
+        // 前端搜到的人一直显示「添加」而不是「等待验证」。
+        // 正确做法：给对方写一条 **跨实例别名**（xlan:<instanceId>:<userId>）的 remote 占位记录，
+        // 别名全局唯一，既不会撞到本机的同号用户，也方便接受回执精确匹配（见 lan-social 的 S7）。
+        const _inst = bodyInstanceId || (r && r.instanceId) || '';
+        const _me = db.getUser(fromUserId);
+        if (_inst && _inst !== getLanInstanceId()) {
+          const _alias = `xlan:${_inst}:${_toNid}`;
+          // 先登记远端身份，sendFriendRequest 才认「对方存在」（否则会被判成「对方用户不存在」）
+          try {
+            const _mu = await findMeshUserByNumericId(Number(_toNid));
+            upsertLanRemoteIdentity({
+              userId: _alias, instanceId: _inst,
+              numericId: Number(_toNid),
+              displayName: (_mu && _mu.displayName) || `用户${_toNid}`,
+              agentId: (_mu && (_mu as any).agentId) || undefined,
+            });
+          } catch { /* ignore */ }
+          const _lr = db.sendFriendRequest(fromUserId, _alias, message || '') as any;
+          if (_lr && _lr.error && !/已发送|已经是好友/.test(String(_lr.error))) console.warn('[friends] 本机 outgoing(跨实例) 记录失败:', _lr.error);
+        } else if (_me) {
+          const _t = (db.searchUsers(String(_toNid), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(_toNid));
+          if (_t && String(_t.id) !== String(fromUserId)) {
+            const _lr = db.sendFriendRequest(fromUserId, _t.id, message || '') as any;
+            if (_lr && _lr.error && !/已发送|已经是好友/.test(String(_lr.error))) console.warn('[friends] 本机 outgoing 记录失败:', _lr.error);
+          }
         }
       } catch (e: any) { console.warn('[friends] 本机 outgoing 记录异常:', e?.message || e); }
       // 2026-12-18 诊断：把跨实例申请的结果打出来，便于定位「显示等待验证但对方收不到」。

@@ -106,7 +106,10 @@ export class LanSocialHub {
     for (const u of this.localUsers()) {
       const hit = (kw && u.displayName.toLowerCase().includes(kw.toLowerCase())) ||
         (Number.isFinite(asNum) && u.numericId === asNum);
-      if (hit) results.push({ numericId: u.numericId, displayName: u.displayName, userId: u.id, agentId: u.agentId, instanceId: getLanInstanceId(), local: true });
+      // 2026-12-25 修复：本机条目的 instanceId 必须是非空真实实例 ID——
+      // LAN_DISCOVERY=off（纯 Mesh 部署，服务器/默认）时 getLanInstanceId() 返回空串，
+      // 前端拿它拼别名会得到 `xlan::10001`（非法），且「自己」判定也会失真。
+      if (hit) results.push({ numericId: u.numericId, displayName: u.displayName, userId: u.id, agentId: u.agentId, instanceId: getLanInstanceId() || getInstanceId(), local: true });
     }
     // 在线邻居
     for (const peer of getLanPeers()) {
