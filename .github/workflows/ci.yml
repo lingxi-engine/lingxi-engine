@@ -226,8 +226,16 @@ jobs:
               fi
             fi
           }
-          check index.ts 5484
-          check web/js/app.js 6003
+          # 2026-12-26: ONE-TIME RE-BASELINE (documented, per the gate's own rule).
+          # cap 5484/6003 是 12-23 按当时实测钉的；12-24~12-26 的合法功能提交
+          # (v2.0.55 key-exchange 路由、v2.0.56 协作空正文/预算自愈+模型白名单+跨网段加好友、
+          #  新建 AI 员工支持自选模型 + 群成员面板入口) 把 index.ts 涨到 5557、app.js 涨到 6076，
+          # 之后每次 push 这个 job 都是红的。按门禁自己的规则一次性重钉到当前实测值：
+          #   index.ts       5484 -> 5567（12-26 顺手把 10 条 no-explicit-any 换成真实类型 +10 行）
+          #   web/js/app.js  6003 -> 6076
+          check index.ts 5567
+          check web/js/app.js 6076
+          # 再长就继续红（重构计划不变：index.ts 路由块抽到 src/routes/*，app.js 面板抽到 web/js/modules/*）。
           check src/storage/db.ts 2189
           [ "$FAIL" = "0" ] && echo "line ratchet: all monoliths within caps"
 

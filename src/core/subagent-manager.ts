@@ -247,8 +247,8 @@ export class SubAgentManager {
       try {
         const r = this.clientResolver(model);
         if (r && r.client) return { client: r.client, model: r.resolvedModel || model };
-      } catch (e: any) {
-        console.warn('[collab] clientResolver 异常，回退默认客户端:', e?.message || e);
+      } catch (e) {
+        console.warn('[collab] clientResolver 异常，回退默认客户端:', e instanceof Error ? e.message : e);
       }
     }
     return { client: this.aiClient, model };
@@ -494,9 +494,9 @@ export class SubAgentManager {
       writeMsgRecord(true);
 
       return { ok: true, reply, messageId: msgId };
-    } catch (err: any) {
-      writeMsgRecord(false, err.message);
-      return { ok: false, error: err.message, messageId: msgId };
+    } catch (err) {
+      writeMsgRecord(false, err instanceof Error ? err.message : String(err));
+      return { ok: false, error: err instanceof Error ? err.message : String(err), messageId: msgId };
     }
   }
 
@@ -789,7 +789,7 @@ export class SubAgentManager {
         error: session.error || undefined,
         turns: session.transcript.length,
         usage: session.usage || undefined,
-        badCitations: session.transcript.reduce((n, t) => n + ((t as any).citations?.bad?.length || 0), 0) || undefined,
+        badCitations: session.transcript.reduce((n, t) => n + (t.citations?.bad?.length || 0), 0) || undefined,
         failedTurns: session.transcript.filter(t => t.failed).length,
         perModelTurns: session.transcript.reduce((acc: Record<string, number>, t) => {
           acc[t.model] = (acc[t.model] || 0) + 1; return acc;
@@ -881,14 +881,15 @@ export class SubAgentManager {
     settled.forEach((r, i) => {
       const m = live[i];
       if (r.status === 'fulfilled') {
-        const v: any = r.value;
+        const v = r.value;
         out.push({ model: m, content: v.content });
         // 2026-12-24 FIX-COLLAB-EMPTY: 空正文（思考耗尽预算）按失败轮次记账，不再伪装成成功发言
         const _cit2 = this.verifyCollabCitations(v.content);
         session.transcript.push({ round, model: m, role: 'speak', content: v.content, reasoning: v.reasoning || undefined, ...(v.content ? {} : { failed: true }), ...(_cit2.total ? { citations: _cit2 } : {}), ts: Date.now() });
       } else {
         // 2026-12-24 FIX-COLLAB-CIRCUIT: 失败原因写进 transcript，供后续轮次识别账户级错误并熔断
-        const emsg = `(该模型发言失败/超时，已跳过: ${(r as any).reason?.message || (r as any).reason})`;
+        const _why = r.reason;
+        const emsg = `(该模型发言失败/超时，已跳过: ${_why instanceof Error ? _why.message : _why})`;
         out.push({ model: m, content: emsg });
         session.transcript.push({ round, model: m, role: 'speak', content: emsg, failed: true, ts: Date.now() });
       }
@@ -1058,7 +1059,7 @@ export class SubAgentManager {
       const _cm: any = resp?.choices?.[0]?.message;
       const _ct = _cm?.reasoning_content ?? _cm?.reasoning;
       if (_ct && onThink) { try { onThink(_ct); } catch { /* ignore */ } }
-      const _finishRaw: any = resp?.choices?.[0]?.finish_reason;
+      const _finishRaw: string | null | undefined = resp?.choices?.[0]?.finish_reason;
       const _finish = String(_finishRaw ?? '');
       if (_finish === 'length') {
         console.warn(`[collab] 发言被 max_tokens(${tokenBudget}) 截断 model=${model} —— 结论可能不完整`);
@@ -1066,7 +1067,7 @@ export class SubAgentManager {
       const content = _cm?.content;
       // 2026-12-24 FIX-COLLAB-EMPTY: 空正文返回 ''（不再是占位符 '(无内容)'），由调用方标记 failed。
       // 2026-12-26 FIX-COLLAB-LEDGER-USAGE: 从响应里取 usage，供会话级成本归因
-      const _u: any = resp?.usage;
+      const _u = resp?.usage as { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined;
       const usage: CollabUsage = {
         promptTokens: Number(_u?.prompt_tokens ?? 0) || 0,
         completionTokens: Number(_u?.completion_tokens ?? 0) || 0,
@@ -1261,11 +1262,11 @@ export class SubAgentManager {
         try { this.onMetrics('collab.done', { mode: session.mode, status: 'completed' }, Date.now() - session.createdAt); } catch { /* ignore */ }
       }
       this.emitCollabEvent(session, 'done');
-    } catch (err: any) {
+    } catch (err) {
       // 取消后 abort 抛错到这里：保留 cancelled 状态，不要覆盖成 failed
       if (session.status !== 'cancelled') {
         session.status = 'failed';
-        session.error = overall.signal.aborted ? '协作整体超时' : (err.message || '协作失败');
+        session.error = overall.signal.aborted ? '协作整体超时' : ((err instanceof Error && err.message) || '协作失败');
         this.collabStatRunning = Math.max(0, this.collabStatRunning - 1);
         this.collabStatFailed++;
         this.ledgerCollab(session, 'failed');

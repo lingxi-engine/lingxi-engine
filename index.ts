@@ -226,6 +226,16 @@ interface User {
   createdAt: number;
 }
 
+/** listUsers()/searchUsers() 返回的 SQLite users 行（db.ts 里是 SELECT *，列名即蛇形） */
+interface UserListRow {
+  id: string;
+  numeric_id?: number;
+  display_name?: string;
+  username?: string;
+  email?: string;
+  [key: string]: unknown;
+}
+
 interface VerificationCode {
   email: string;
   code: string;
@@ -645,7 +655,7 @@ async function main() {
   setSubAgentManager(subAgentManager);
   // v2.8.x FIX-COLLAB-MODEL-WHITELIST: 把 AIHub 真实模型列表注入 collab_task，
   // 在入口就拦掉 LLM 幻觉出来的假模型名，而不是等网关报错。
-  setModelListProvider(() => aiHub.listModels().map((m: any) => m.id));
+  setModelListProvider(() => aiHub.listModels().map((m) => m.id));
   setSubAgentManagerForWS(subAgentManager, toolRegistry);
   // FIX-SUBAGENT-MODEL: 子代理客户端按任务模型经 AIHub 解析（与主回复路径一致），
   // 不再钉死启动时 DEFAULT_MODEL 客户端——该通道欠费/故障时子代理（及拆分第一步）必挂。
@@ -3031,13 +3041,13 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   // 本机用户列表（含数字 ID 与各自灵犀引擎），供灯塔广播与社交层共用
   function getLocalLanUsers(): LanUser[] {
     const agentByUser = new Map<string, string>();
-    for (const a of manager.list() as any[]) {
-      const owner = a.userId || a.user_id;
+    for (const a of manager.list()) {
+      const owner = a.userId;
       if (owner && !agentByUser.has(owner)) agentByUser.set(owner, a.id);
     }
-    return (db.listUsers() as any[])
-      .filter((u) => u.numeric_id)
-      .map((u) => ({
+    return db.listUsers()
+      .filter((u: UserListRow) => u.numeric_id)
+      .map((u: UserListRow) => ({
         id: u.id,
         numericId: u.numeric_id,
         displayName: u.display_name || u.username || u.id,
@@ -3257,9 +3267,9 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const validModes = ['auto', 'voting', 'debate', 'roundtable', 'pipeline', 'review', 'orchestrator'];
       if (!validModes.includes(mode)) return res.status(400).json({ error: `mode 必须是 ${validModes.join('/')}` });
       // v2.8.x FIX-COLLAB-MODEL-WHITELIST: HTTP 入口同样校验模型 ID，与 collab_task 工具保持一致
-      const requestedModels: string[] = Array.isArray(models) ? models.filter((m: any) => typeof m === 'string' && m.trim()) : [];
+      const requestedModels: string[] = Array.isArray(models) ? models.filter((m: unknown): m is string => typeof m === 'string' && m.trim().length > 0) : [];
       if (requestedModels.length) {
-        const availableIds = aiHub.listModels().map((m: any) => m.id);
+        const availableIds = aiHub.listModels().map((m) => m.id);
         const bad = requestedModels.filter((m: string) => !availableIds.includes(m));
         if (bad.length) {
           return res.status(400).json({ error: `模型不可用: ${bad.join(', ')}`, availableModels: availableIds });
@@ -4754,7 +4764,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         // 公开部署几万用户：不能 listUsers() 全表拉取，按数字 ID 定点查（走 idx_users_numeric_id）
         const target = (() => {
           try {
-            const hit = (db.searchUsers(String(_toNid), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(_toNid));
+            const hit = (db.searchUsers(String(_toNid), 5) as UserListRow[]).find((u) => Number(u.numeric_id) === Number(_toNid));
             return hit ? db.getUser(hit.id) : undefined;
           } catch { return undefined; }
         })();
@@ -4817,15 +4827,15 @@ app.use('/uploads', (req: any, res: any, next: any) => {
               userId: _alias, instanceId: _inst,
               numericId: Number(_toNid),
               displayName: (_mu && _mu.displayName) || `用户${_toNid}`,
-              agentId: (_mu && (_mu as any).agentId) || undefined,
+              agentId: _mu && 'agentId' in _mu ? String((_mu as { agentId?: string }).agentId || '') || undefined : undefined,
             });
           } catch { /* ignore */ }
-          const _lr = db.sendFriendRequest(fromUserId, _alias, message || '') as any;
+          const _lr = db.sendFriendRequest(fromUserId, _alias, message || '');
           if (_lr && _lr.error && !/已发送|已经是好友/.test(String(_lr.error))) console.warn('[friends] 本机 outgoing(跨实例) 记录失败:', _lr.error);
         } else if (_me) {
-          const _t = (db.searchUsers(String(_toNid), 5) as any[]).find((u: any) => Number(u.numeric_id) === Number(_toNid));
+          const _t = (db.searchUsers(String(_toNid), 5) as UserListRow[]).find((u) => Number(u.numeric_id) === Number(_toNid));
           if (_t && String(_t.id) !== String(fromUserId)) {
-            const _lr = db.sendFriendRequest(fromUserId, _t.id, message || '') as any;
+            const _lr = db.sendFriendRequest(fromUserId, _t.id, message || '');
             if (_lr && _lr.error && !/已发送|已经是好友/.test(String(_lr.error))) console.warn('[friends] 本机 outgoing 记录失败:', _lr.error);
           }
         }

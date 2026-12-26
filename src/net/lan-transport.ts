@@ -157,11 +157,11 @@ export async function sendToPeer<T = any>(
       const errMsg = String(data?.error || '');
       const isSecretReject = resp.status === 403 && /LAN_SECRET|局域网签名/.test(errMsg);
       if (isSecretReject && isMeshConnected()) {
-        const meshRoute = (peer as any).meshRoute || peer.instanceId;
+        const meshRoute = peer.meshRoute || peer.instanceId;
         try {
           return await sendLanRpc(meshRoute, path, body, opts.timeoutMs ?? 25000) as T;
-        } catch (rpcErr: any) {
-          throw new Error(`邻居 ${peer.lanIp} 被 LAN_SECRET 拒绝且 Mesh 兜底失败: ${rpcErr.message}`);
+        } catch (rpcErr) {
+          throw new Error(`邻居 ${peer.lanIp} 被 LAN_SECRET 拒绝且 Mesh 兜底失败: ${rpcErr instanceof Error ? rpcErr.message : String(rpcErr)}`);
         }
       }
       // 逻辑错误：不重试，直接抛
