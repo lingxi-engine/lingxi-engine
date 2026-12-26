@@ -240,7 +240,12 @@ jobs:
           #  挂载点仍在原来那一行，Express 路由顺序不变）。
           # index.ts 5567 -> 5351，cap 同步下调到实测 5351。
           check index.ts 5351
-          check web/js/app.js 6076
+          # 2026-12-26 (3): 按门禁 ratchet-down 规则降 cap ——
+          # 把 web/js/app.js 原 4147-4445 行（299 行 Workflow Editor 面板：wf* 状态/函数、
+          # renderWF/openWorkflowEditor/loadWFAgents、canvas 与键盘监听）原样抽到
+          # web/js/modules/workflow-editor.js（classic script，在 app.js 之前加载；共享全局
+          # api/toast/esc（app.js）与 t（i18n.js）运行时解析，行为不变）。app.js 6076 → 5778，cap 同步下调到实测 5778。
+          check web/js/app.js 5778
           # 再长就继续红（重构计划不变：index.ts 路由块抽到 src/routes/*，app.js 面板抽到 web/js/modules/*）。
           check src/storage/db.ts 2189
           [ "$FAIL" = "0" ] && echo "line ratchet: all monoliths within caps"
