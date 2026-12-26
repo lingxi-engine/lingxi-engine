@@ -233,7 +233,13 @@ jobs:
           # 之后每次 push 这个 job 都是红的。按门禁自己的规则一次性重钉到当前实测值：
           #   index.ts       5484 -> 5567（12-26 顺手把 10 条 no-explicit-any 换成真实类型 +10 行）
           #   web/js/app.js  6003 -> 6076
-          check index.ts 5567
+          # 2026-12-26 (2): 按门禁自己的 ratchet-down 规则降 cap —— 
+          # 把 index.ts 3487-3708 行整块（233 行：自定义 Provider / Vision / 推送 / 调试面板 /
+          # 运行设置 / 日志 / 语音 共 23 条路由）原样抽到 src/routes/service-routes.ts
+          # （createServiceRoutes(ctx)，鉴权中间件 requireAuth/adminAuth 由调用方传入，
+          #  挂载点仍在原来那一行，Express 路由顺序不变）。
+          # index.ts 5567 -> 5351，cap 同步下调到实测 5351。
+          check index.ts 5351
           check web/js/app.js 6076
           # 再长就继续红（重构计划不变：index.ts 路由块抽到 src/routes/*，app.js 面板抽到 web/js/modules/*）。
           check src/storage/db.ts 2189
