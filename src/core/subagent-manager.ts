@@ -9,10 +9,10 @@
  * 对标 CrewAI delegation + AutoGen GroupChat
  */
 
-import { runToolsLoop } from "../tools/executor.js";
-import { appendLedger } from './subagent-ledger.js';
 import * as nodeFs from 'node:fs';
 import * as nodePath from 'node:path';
+import { runToolsLoop } from "../tools/executor.js";
+import { appendLedger } from './subagent-ledger.js';
 
 
 export interface SubAgentTask {
@@ -990,7 +990,7 @@ export class SubAgentManager {
       const hit = cands.some((c) => roots.some((r) => {
         try { return nodeFs.existsSync(nodePath.join(r, c)); } catch { return false; }
       }));
-      if (!hit) bad.push(raw + (m[2] ? ':' + m[2] : ''));
+      if (!hit) bad.push(m[2] ? `${raw}:${m[2]}` : raw);
     }
     return { total, bad };
   }
@@ -1013,11 +1013,11 @@ export class SubAgentManager {
       usageAcc.totalTokens += r.usage.totalTokens;
       if (r.content && r.content.trim()) { emitUsage(); return r.content.trim(); }
       if (r.finish !== 'length' || attempt === 1) {
-        console.warn('[collab] 发言正文为空 model=' + model + ' finish=' + r.finish + ' —— 思考可能耗尽 max_tokens(' + tokenBudget + ')，请调高 COLLAB_SPEAK_MAX_TOKENS/COLLAB_JUDGE_MAX_TOKENS');
+        console.warn(`[collab] 发言正文为空 model=${model} finish=${r.finish} —— 思考可能耗尽 max_tokens(${tokenBudget})，请调高 COLLAB_SPEAK_MAX_TOKENS/COLLAB_JUDGE_MAX_TOKENS`);
         emitUsage();
         return '';
       }
-      console.warn('[collab] 正文为空且 finish=length model=' + model + ' —— 预算 ' + tokenBudget + ' → ' + Math.min(baseBudget * 2, 24000) + ' 重试一次');
+      console.warn(`[collab] 正文为空且 finish=length model=${model} —— 预算 ${tokenBudget} → ${Math.min(baseBudget * 2, 24000)} 重试一次`);
     }
     emitUsage();
     return '';
@@ -1061,7 +1061,7 @@ export class SubAgentManager {
       const _finishRaw: any = resp?.choices?.[0]?.finish_reason;
       const _finish = String(_finishRaw ?? '');
       if (_finish === 'length') {
-        console.warn('[collab] 发言被 max_tokens(' + tokenBudget + ') 截断 model=' + model + ' —— 结论可能不完整');
+        console.warn(`[collab] 发言被 max_tokens(${tokenBudget}) 截断 model=${model} —— 结论可能不完整`);
       }
       const content = _cm?.content;
       // 2026-12-24 FIX-COLLAB-EMPTY: 空正文返回 ''（不再是占位符 '(无内容)'），由调用方标记 failed。

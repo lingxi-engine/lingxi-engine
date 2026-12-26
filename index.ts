@@ -4592,7 +4592,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
             // 跨实例撞号时会把邻居显示成「我自己」，按钮变成不可点。远端一律不算自己。
             const isSelf = false;
             push({
-              numericId: Number(mu.numericId), displayName: mu.displayName || ('用户' + mu.numericId),
+              numericId: Number(mu.numericId), displayName: mu.displayName || `用户${mu.numericId}`,
               userId: String(mu.userId), instanceId: String(mu.instanceId),
               local: false, isSelf, source: 'mesh',
             });
