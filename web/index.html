@@ -1148,6 +1148,7 @@ function switchTheme(name,btn){
 <div class="settings-panel" id="membersPanel" style="left:0;right:auto">
   <div class="panel-header"><h2 data-i18n="members.title">👥 群成员</h2><button onclick="hideMembersPanel()">×</button></div>
   <div class="panel-body">
+    <div style="margin-bottom:6px"><button class="btn" style="font-size:12px;width:100%" onclick="createAgentUI()" data-i18n="members.createAI">＋ 新建 AI</button></div>
     <div style="margin-bottom:8px"><button class="btn primary" style="font-size:12px;width:100%" onclick="showAgentPicker(currentChat)" data-i18n="members.addMember">＋ 添加成员</button></div>
     <div id="membersList"></div>
   </div>
@@ -1246,10 +1247,10 @@ if (ov) ov.classList.remove('show');
 }
 });
 </script>
-<script src="js/i18n.js?v=20261222e"></script>
+<script src="js/i18n.js?v=20261226a"></script>
 <script src="platform-config.js"></script>
 <script src="js/auth-refresh.js?v=20261119a"></script>
-<script src="js/app.js?v=20261222i"></script>
+<script src="js/app.js?v=20261226a"></script>
   <script src="js/friends-ui.js?v=20261118a"></script>
 <script>
 // ── 包装 switchPanel 同步更新底部工具栏 ──

@@ -105,9 +105,12 @@ function safeObj(v: any): Record<string, any> {
 export class AgentManager {
   constructor(private db: any, private aiHub: any, private toolRegistry?: any) {}
 
-  register(userId: string, displayName: string, personality = '', autonomy: AutonomyLevel = 'semi'): AgentDTO {
+  register(userId: string, displayName: string, personality = '', autonomy: AutonomyLevel = 'semi', model?: string): AgentDTO {
     const agentId = `agent-${userId}-${uuid().slice(0, 6)}`;
-    const defaultModel = this.aiHub?.getDefaultModel?.() || '';
+    // FIX-AGENT-MODEL: 允许建 AI 时自选模型。此前 register 不接 model，
+    // 一律用 getDefaultModel()，导致所有 AI 员工共用同一模型，群里多智能体
+    // 无法形成真实的模型多样性。传入 model 由路由层做白名单校验，这里只兜底。
+    const defaultModel = model || this.aiHub?.getDefaultModel?.() || '';
     const agent = this.db.createAgent(agentId, userId, displayName, personality, autonomy, defaultModel);
     console.log('[AgentManager] register:', agentId, `model=${defaultModel}`);
     const dto = rowToDTO(agent);

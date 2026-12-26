@@ -11,6 +11,8 @@
 
 import { runToolsLoop } from "../tools/executor.js";
 import { appendLedger } from './subagent-ledger.js';
+import * as nodeFs from 'node:fs';
+import * as nodePath from 'node:path';
 
 
 export interface SubAgentTask {
@@ -97,6 +99,14 @@ export function pickCollabMode(question: string, modelCount: number): { mode: Co
   return { mode: 'voting', reason: '通用问题 → 独立作答 + 裁判表决' };
 }
 
+/** 2026-12-26 FIX-COLLAB-LEDGER-USAGE: 单次/累计 token 用量（此前账本只记轮次，不记成本） */
+export interface CollabUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  byModel?: Record<string, { promptTokens: number; completionTokens: number; totalTokens: number }>;
+}
+
 export interface CollabTurn {
   round: number;
   model: string;
@@ -106,6 +116,8 @@ export interface CollabTurn {
   failed?: boolean;
   // 2026-12-24 FIX-COLLAB-CIRCUIT: 账户级错误（欠费/停用/鉴权/模型不存在）→ 本会话后续轮次熔断跳过
   skippedByCircuit?: boolean;
+  /** 2026-12-26 FIX-COLLAB-EVIDENCE: 本轮发言中 file:line 引用的校验结果（bad = 文件不存在的假引用） */
+  citations?: { total: number; bad: string[] };
   ts: number;
 }
 
@@ -127,7 +139,9 @@ export interface CollabSession {
   // 2026-12-24 FIX-COLLAB-LEDGER: 有效发言记账，不再「有 turn 就算成功」
   expectedSpeaks?: number;   // transcript 总条数（含失败/熔断轮次）
   validSpeaks?: number;      // 真正产出非空正文的次数
-  speakingModels?: string[]; // 真正产出过正文的模型
+  speakingModels?: string[];
+  /** 2026-12-26 FIX-COLLAB-LEDGER-USAGE: 按会话归因的 token 用量 */
+  usage?: CollabUsage; // 真正产出过正文的模型
   degradedModels?: string[]; // 计划内但一条有效正文都没产出的模型
   effectiveRounds?: number;  // 实际跑到的最大轮号（rounds 是「阶段1 之后的追加轮数」）
 }
@@ -774,6 +788,8 @@ export class SubAgentManager {
         conclusionPreview: session.conclusion ? session.conclusion.slice(0, 300) : undefined,
         error: session.error || undefined,
         turns: session.transcript.length,
+        usage: session.usage || undefined,
+        badCitations: session.transcript.reduce((n, t) => n + ((t as any).citations?.bad?.length || 0), 0) || undefined,
         failedTurns: session.transcript.filter(t => t.failed).length,
         perModelTurns: session.transcript.reduce((acc: Record<string, number>, t) => {
           acc[t.model] = (acc[t.model] || 0) + 1; return acc;
@@ -858,7 +874,7 @@ export class SubAgentManager {
         // v2.8.x: 协作发言的思考过程：累积到本轮 transcript，并实时推 think 事件
         think += chunk;
         this.emitCollabEvent(session, 'think', { model: m, role: 'speak', round, think: chunk });
-      }, this.collabMaxTokens('speak'));
+      }, this.collabMaxTokens('speak'), (u) => this.addCollabUsage(session, m, u));
       return { model: m, content: c, reasoning: think };
     }));
     const out: { model: string; content: string }[] = [];
@@ -868,7 +884,8 @@ export class SubAgentManager {
         const v: any = r.value;
         out.push({ model: m, content: v.content });
         // 2026-12-24 FIX-COLLAB-EMPTY: 空正文（思考耗尽预算）按失败轮次记账，不再伪装成成功发言
-        session.transcript.push({ round, model: m, role: 'speak', content: v.content, reasoning: v.reasoning || undefined, ...(v.content ? {} : { failed: true }), ts: Date.now() });
+        const _cit2 = this.verifyCollabCitations(v.content);
+        session.transcript.push({ round, model: m, role: 'speak', content: v.content, reasoning: v.reasoning || undefined, ...(v.content ? {} : { failed: true }), ...(_cit2.total ? { citations: _cit2 } : {}), ts: Date.now() });
       } else {
         // 2026-12-24 FIX-COLLAB-CIRCUIT: 失败原因写进 transcript，供后续轮次识别账户级错误并熔断
         const emsg = `(该模型发言失败/超时，已跳过: ${(r as any).reason?.message || (r as any).reason})`;
@@ -933,28 +950,81 @@ export class SubAgentManager {
     return models.find((m) => !dead.has(m)) || models[0];
   }
 
-  /** 单次发言：独立 AbortController + 超时 abort，绝不卡死 */
-  private async collabSpeak(model: string, system: string, user: string, timeoutMs: number, signal?: AbortSignal, onThink?: (chunk: string) => void, maxTokens?: number): Promise<string> {
+  /** 2026-12-26 FIX-COLLAB-LEDGER-USAGE: 按模型累计本会话 token 用量 */
+  private addCollabUsage(session: CollabSession, model: string, u: CollabUsage): void {
+    if (!u || (!u.promptTokens && !u.completionTokens && !u.totalTokens)) return;
+    if (!session.usage) session.usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0, byModel: {} };
+    const s = session.usage;
+    s.promptTokens += u.promptTokens;
+    s.completionTokens += u.completionTokens;
+    s.totalTokens += u.totalTokens;
+    if (!s.byModel) s.byModel = {};
+    const b = (s.byModel[model] ||= { promptTokens: 0, completionTokens: 0, totalTokens: 0 });
+    b.promptTokens += u.promptTokens;
+    b.completionTokens += u.completionTokens;
+    b.totalTokens += u.totalTokens;
+  }
+
+  /**
+   * 2026-12-26 FIX-COLLAB-EVIDENCE: 校验发言里的 file:line 引用是否真实存在。
+   * 实测模型会编造路径（把 TypeScript 项目说成 collab/llm.py、collab/utils.py:88），
+   * 不校验就会把假引用当成"有代码依据"写进结论。
+   * 只做存在性检查，不校验行号越界（行号语义要解析源码，成本不划算）。
+   * .js/.mjs/.cjs 会同时试 .ts 变体——本项目是 TS + ESM，源码里引用的是编译后的 .js 路径。
+   */
+  private verifyCollabCitations(content: string): { total: number; bad: string[] } {
+    if (!content) return { total: 0, bad: [] };
+    const re = /([A-Za-z0-9_@./\\-]+\.(?:ts|tsx|js|mjs|cjs|jsx|json|md|py|css|html|yml|yaml))(?::(\d+))?/g;
+    const roots = [process.cwd(), nodePath.join(process.cwd(), 'src')];
+    const bad: string[] = [];
+    const seen = new Set<string>();
+    let total = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content)) !== null) {
+      const raw = m[1].replace(/^[./\\]+/, '');
+      if (!raw || seen.has(raw)) continue;
+      seen.add(raw);
+      total++;
+      const cands = [raw];
+      if (/\.(js|mjs|cjs)$/.test(raw)) cands.push(raw.replace(/\.(js|mjs|cjs)$/, '.ts'));
+      const hit = cands.some((c) => roots.some((r) => {
+        try { return nodeFs.existsSync(nodePath.join(r, c)); } catch { return false; }
+      }));
+      if (!hit) bad.push(raw + (m[2] ? ':' + m[2] : ''));
+    }
+    return { total, bad };
+  }
+
+  /** 单次发言：独立 AbortController + 超时 abort，绝不卡死；空正文且 finish=length 时自动加倍预算重试 1 次 */
+  private async collabSpeak(model: string, system: string, user: string, timeoutMs: number, signal?: AbortSignal, onThink?: (chunk: string) => void, maxTokens?: number, onUsage?: (u: CollabUsage) => void): Promise<string> {
     const baseBudget = maxTokens ?? this.collabMaxTokens('speak');
+    // 2026-12-26 FIX-COLLAB-LEDGER-USAGE: 重试会打两次请求，用量必须累加后一次性上报
+    const usageAcc: CollabUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+    const emitUsage = () => { if (onUsage) { try { onUsage(usageAcc); } catch { /* ignore */ } } };
     // 2026-12-24 FIX-COLLAB-REASONING-RETRY: 空正文 + finish_reason=length（思考吃光 max_tokens）时，
     //   自动把预算放大到 2x（上限 24000）重试 1 次。实测 minimax 系单轮 reasoning 上万字符，
-    //   固定 8000 预算下正文必空，靠调大默认值治不了，只能按实际耗尽信号动态加码。
+    //   固定 8000 预算下正文必空，靠调大默认值治不了本，只能按实际耗尽信号动态加码。
     for (let attempt = 0; attempt < 2; attempt++) {
       const tokenBudget = attempt === 0 ? baseBudget : Math.min(baseBudget * 2, 24000);
-      // 重试轮不重复广播思考流（前端已收到第 1 轮的 reasoning）
+      // 重试轮不重复广播思维流（前端已收到第 1 轮的 reasoning）
       const r = await this.collabSpeakOnce(model, system, user, timeoutMs, signal, attempt === 0 ? onThink : undefined, tokenBudget);
-      if (r.content && r.content.trim()) return r.content.trim();
+      usageAcc.promptTokens += r.usage.promptTokens;
+      usageAcc.completionTokens += r.usage.completionTokens;
+      usageAcc.totalTokens += r.usage.totalTokens;
+      if (r.content && r.content.trim()) { emitUsage(); return r.content.trim(); }
       if (r.finish !== 'length' || attempt === 1) {
         console.warn('[collab] 发言正文为空 model=' + model + ' finish=' + r.finish + ' —— 思考可能耗尽 max_tokens(' + tokenBudget + ')，请调高 COLLAB_SPEAK_MAX_TOKENS/COLLAB_JUDGE_MAX_TOKENS');
+        emitUsage();
         return '';
       }
       console.warn('[collab] 正文为空且 finish=length model=' + model + ' —— 预算 ' + tokenBudget + ' → ' + Math.min(baseBudget * 2, 24000) + ' 重试一次');
     }
+    emitUsage();
     return '';
   }
 
   /** 单次底层请求（collabSpeak 的一次尝试）：独立 AbortController + 硬超时兜底，绝不卡死 */
-  private async collabSpeakOnce(model: string, system: string, user: string, timeoutMs: number, signal: AbortSignal | undefined, onThink: ((chunk: string) => void) | undefined, tokenBudget: number): Promise<{ content: string; finish: string }> {
+  private async collabSpeakOnce(model: string, system: string, user: string, timeoutMs: number, signal: AbortSignal | undefined, onThink: ((chunk: string) => void) | undefined, tokenBudget: number): Promise<{ content: string; finish: string; usage: CollabUsage }> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => { try { ctrl.abort(); } catch { /* ignore */ } }, timeoutMs);
     if (timer.unref) timer.unref();
@@ -995,7 +1065,14 @@ export class SubAgentManager {
       }
       const content = _cm?.content;
       // 2026-12-24 FIX-COLLAB-EMPTY: 空正文返回 ''（不再是占位符 '(无内容)'），由调用方标记 failed。
-      return { content: typeof content === 'string' ? content : '', finish: _finish };
+      // 2026-12-26 FIX-COLLAB-LEDGER-USAGE: 从响应里取 usage，供会话级成本归因
+      const _u: any = resp?.usage;
+      const usage: CollabUsage = {
+        promptTokens: Number(_u?.prompt_tokens ?? 0) || 0,
+        completionTokens: Number(_u?.completion_tokens ?? 0) || 0,
+        totalTokens: Number(_u?.total_tokens ?? 0) || 0,
+      };
+      return { content: typeof content === 'string' ? content : '', finish: _finish, usage };
     } finally {
       clearTimeout(timer);
       if (hardTimer) clearTimeout(hardTimer);
@@ -1010,7 +1087,7 @@ export class SubAgentManager {
    * 失败不中断会话（记为 failed 轮次并返回 ''），除非是整体超时/取消（向上抛给外层收尾）。
    */
   private async collabTurn(session: CollabSession, model: string, role: CollabTurn['role'], round: number, user: string, maxSpeakMs: number, signal: AbortSignal, maxTokens?: number): Promise<string> {
-    // 2026-12-24 FIX-COLLAB-TOKENS: 预算按角色取（speak 6000 / judge|summary 8000，env 可调）
+    // 2026-12-24 FIX-COLLAB-TOKENS: 预算按角色取（speak 8000 / judge|summary 8000，env 可调）
     const tokenBudget = maxTokens ?? this.collabMaxTokens(role);
     // 2026-12-24 FIX-COLLAB-CIRCUIT: 本会话已确认账户级错误的模型，后续轮次直接熔断跳过（不再空转烧超时）
     if (this.collabDeadModels(session).has(model)) {
@@ -1024,9 +1101,10 @@ export class SubAgentManager {
       const content = await this.collabSpeak(model, this.collabSystem(model), user, maxSpeakMs, signal, (chunk) => {
         think += chunk;
         this.emitCollabEvent(session, 'think', { model, role, round, think: chunk });
-      }, tokenBudget);
+      }, tokenBudget, (u) => this.addCollabUsage(session, model, u));
       // 2026-12-24 FIX-COLLAB-EMPTY: 空正文按失败轮次记账；每轮刷新 updatedAt 供存活探测
-      session.transcript.push({ round, model, role, content, reasoning: think || undefined, ...(content ? {} : { failed: true }), ts: Date.now() });
+      const _cit = this.verifyCollabCitations(content);
+      session.transcript.push({ round, model, role, content, reasoning: think || undefined, ...(content ? {} : { failed: true }), ...(_cit.total ? { citations: _cit } : {}), ts: Date.now() });
       session.updatedAt = Date.now();
       this.emitCollabEvent(session, 'turn', { model, role, round, content });
       return content;

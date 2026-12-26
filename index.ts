@@ -1719,7 +1719,7 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
 
   app.post('/api/agents/register', requireAuth, (req, res) => {
     try {
-      const { userId, displayName, personality, autonomy } = req.body;
+      const { userId, displayName, personality, autonomy, model } = req.body;
       if (!userId || !displayName) return res.status(400).json({ error: 'userId 和 displayName 必填' });
       // P0-5 修复: 越权防护 — 校验 userId 是否为 JWT 持有者
       const jwtUser = (req as any).user;
@@ -1728,7 +1728,19 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
       if (jwtUserId && jwtUserId !== userId && jwtNumericId !== userId) {
         return res.status(403).json({ error: '无权为他人创建 agent' });
       }
-      const agent = manager.register(userId, displayName, personality || '你是一个友好的 AI 助手', autonomy || 'semi');
+      // FIX-AGENT-MODEL: 建智能体时允许自选模型（白名单校验）。
+      let pickedModel: string | undefined;
+      if (model) {
+        const all = (aiHub.listModels?.() || []) as { id: string }[];
+        if (!all.some((m) => m.id === model)) {
+          return res.status(400).json({
+            error: `模型不可用: ${model}`,
+            availableModels: all.map((m) => m.id),
+          });
+        }
+        pickedModel = model;
+      }
+      const agent = manager.register(userId, displayName, personality || '你是一个友好的 AI 助手', autonomy || 'semi', pickedModel);
       // 新 agent 补到已有私聊
       try {
         const synced = syncAgentToPrivateChats(userId);

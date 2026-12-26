@@ -788,6 +788,7 @@
     'toast.removed': '已移除成员',
     'err.removeFail': '移除失败',
     'members.addMember': '＋ 添加成员',
+    'members.createAI': '＋ 新建 AI',
   };
 
   /* ─────────────── 繁體中文 ─────────────── */
@@ -1553,6 +1554,7 @@
     'toast.removed': '已移除成員',
     'err.removeFail': '移除失敗',
     'members.addMember': '＋ 新增成員',
+    'members.createAI': '＋ 新增 AI',
   };
 
   /* ─────────────── English ─────────────── */
@@ -2319,6 +2321,7 @@
     'toast.removed': 'Member removed',
     'err.removeFail': 'Failed to remove',
     'members.addMember': '＋ Add Member',
+    'members.createAI': '＋ New AI',
   };
 
   /* ─────────────── 日本語 ─────────────── */
@@ -3084,6 +3087,7 @@
     'toast.removed': 'メンバーを削除しました',
     'err.removeFail': '削除に失敗しました',
     'members.addMember': '＋ メンバー追加',
+    'members.createAI': '＋ AI 新規',
   };
 
   /* ─────────────── 한국어 ─────────────── */
@@ -3849,6 +3853,7 @@
     'toast.removed': '멤버가 제거되었습니다',
     'err.removeFail': '제거 실패',
     'members.addMember': '＋ 멤버 추가',
+    'members.createAI': '＋ AI 생성',
   };
 
   /* ─────────────── Tiếng Việt ─────────────── */
@@ -4614,6 +4619,7 @@
     'toast.removed': 'Đã xóa thành viên',
     'err.removeFail': 'Xóa thất bại',
     'members.addMember': '＋ Thêm thành viên',
+    'members.createAI': '＋ Tạo AI mới',
   };
 
   /* ─────────────── ไทย ─────────────── */
@@ -5379,6 +5385,7 @@
     'toast.removed': 'ลบสมาชิกแล้ว',
     'err.removeFail': 'ลบไม่สำเร็จ',
     'members.addMember': '＋ เพิ่มสมาชิก',
+    'members.createAI': '＋ สร้าง AI',
   };
 
   var DICTS = { 'zh': zh, 'zh-TW': zhTW, 'en': en, 'ja': ja, 'ko': ko, 'vi': vi, 'th': th };

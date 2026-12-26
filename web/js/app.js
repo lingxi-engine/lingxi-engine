@@ -2813,19 +2813,92 @@ function showAgentMgmt(){var ov=document.getElementById('agentMgmtOverlay'),pn=d
 function hideAgentMgmt(){document.getElementById('agentMgmtOverlay').classList.remove('open');document.getElementById('agentMgmtPanel').classList.remove('open');}
 // ── 新建 AI 智能体（单灵犀多智能体协作：多建几个不同模型的 AI 才能辩论/圆桌/投票）──
 async function createAgentUI() {
-  var name = prompt('AI 员工名称（例如：批判者 / 设计师 / 代码审查）', '');
-  if (!name || !name.trim()) return;
+  // FIX-AGENT-MODEL: 建智能体支持自选模型。原来只有两个 prompt()，所有 AI 员工
+  // 都用同一个默认模型，群里多智能体等于「同一个脑子戴不同帽子」。现在改成
+  // 弹窗：名字 + 人设 + 模型下拉（模型来自 /api/providers）。
+  var models = [];
+  try {
+    var d = await api('/api/providers');
+    var ms = d.models || [];
+    if (ms.length === 0 && d.providers) {
+      ms = d.providers.flatMap(function (p) {
+        return (p.models || []).map(function (m) {
+          return { id: m.id || m.name || m, provider: p.id, providerName: p.name };
+        });
+      });
+    }
+    models = ms;
+  } catch (e) {}
+
+  var opts = models.map(function (m) {
+    var mid = m.id || m;
+    var label = (m.providerName || m.provider || '') + ' / ' + mid;
+    return '<option value="' + esc(mid) + '">' + esc(label) + '</option>';
+  }).join('');
+  if (!opts) opts = '<option value="">（使用默认模型）</option>';
+
+  var wrap = document.createElement('div');
+  wrap.id = 'agentCreateOverlay';
+  wrap.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:10050;display:flex;align-items:center;justify-content:center';
+  wrap.onclick = function (e) { if (e.target === wrap) closeAgentCreateUI(); };
+  wrap.innerHTML = ''
+    + '<div style="width:min(440px,92vw);background:var(--bg2);border:1px solid var(--border);border-radius:12px;padding:18px;box-shadow:0 12px 40px rgba(0,0,0,0.4)">'
+    +   '<div style="font-size:15px;font-weight:600;margin-bottom:14px">新建 AI 员工</div>'
+    +   '<div style="font-size:11px;color:var(--text3);margin-bottom:4px">名字（例如：批判者 / 设计师 / 代码审查）</div>'
+    +   '<input id="agentCreateName" placeholder="给 AI 起个名字" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);font-size:13px;outline:none" />'
+    +   '<div style="font-size:11px;color:var(--text3);margin:12px 0 4px">人设 / 专长（可留空）</div>'
+    +   '<textarea id="agentCreatePersona" rows="3" placeholder="例如：你是一个毒舌但专业的代码审查员，只挑真问题，不客套。" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);font-size:13px;resize:vertical;outline:none;font-family:inherit"></textarea>'
+    +   '<div style="font-size:11px;color:var(--text3);margin:12px 0 4px">使用哪个模型</div>'
+    +   '<select id="agentCreateModel" style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg);color:var(--text);font-size:13px;outline:none">'
+    +     opts
+    +   '</select>'
+    +   '<div style="font-size:10px;color:var(--text3);margin-top:6px">不同模型各有脾气：有的擅长推理，有的嘴快，有的爱抬杠 —— 组合起来才像真团队。</div>'
+    +   '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:18px">'
+    +     '<button class="btn-sm" onclick="closeAgentCreateUI()">取消</button>'
+    +     '<button class="btn-sm" style="background:var(--accent);color:#fff;border:none" onclick="submitAgentCreate()">创建</button>'
+    +   '</div>'
+    + '</div>';
+  document.body.appendChild(wrap);
+  setTimeout(function () {
+    var el = document.getElementById('agentCreateName');
+    if (el) el.focus();
+  }, 30);
+}
+
+function closeAgentCreateUI() {
+  var el = document.getElementById('agentCreateOverlay');
+  if (el && el.parentNode) el.parentNode.removeChild(el);
+}
+
+async function submitAgentCreate() {
+  var nameEl = document.getElementById('agentCreateName');
+  var personaEl = document.getElementById('agentCreatePersona');
+  var modelEl = document.getElementById('agentCreateModel');
+  var name = ((nameEl && nameEl.value) || '').trim();
+  if (!name) { toast('⚠ 名字不能为空'); return; }
   if (!lanMeId && authToken) {
     try { var d = await platformApi('/api/user/me', 'GET'); if (d && d.ok && d.user) lanMeId = d.user.id || d.user.sub || null; } catch (e) {}
   }
   var uid = (authToken && lanMeId) ? String(lanMeId) : 'admin';
-  var personality = prompt('人设/专长（可留空）', '你是一个有独立观点的 AI 助手。');
+  var personality = ((personaEl && personaEl.value) || '').trim();
+  var model = ((modelEl && modelEl.value) || '').trim();
+  var body = { userId: uid, displayName: name, personality: personality, autonomy: 'semi' };
+  if (model) body.model = model;
   try {
-    var r = await api('/api/agents/register', 'POST', { userId: uid, displayName: name.trim(), personality: personality || '', autonomy: 'semi' });
-    if (r && r.ok) { toast('✅ 已创建 AI：' + name.trim()); _agentInfoMap = null; loadAgentMgmt(); }
-    else toast('⚠' + ((r && r.error) || '创建失败'));
+    var r = await api('/api/agents/register', 'POST', body);
+    if (r && r.ok) {
+      toast('✅ 已创建 AI：' + name + (model ? '（' + model + '）' : ''));
+      _agentInfoMap = null;
+      loadAgentMgmt();
+      /* membersPanel-refresh-after-create: 群成员面板开着时，新建 AI 后立刻刷新列表 */
+      try { var _mp = document.getElementById('membersPanel'); if (_mp && _mp.classList.contains('open')) renderMembers(); } catch (_e) {}
+      closeAgentCreateUI();
+    } else {
+      toast('⚠' + ((r && r.error) || '创建失败'));
+    }
   } catch (e) { toast('⚠' + (e && e.message ? e.message : '创建失败')); }
 }
+
 async function loadAgentMgmt(){const c=document.getElementById('agentMgmtList');c.innerHTML='<div style="padding:10px;color:var(--text3)">'+t('common.loading')+'</div>';try{const d=await api('/api/agents');const agents=d.agents||[];var nameCount={};for(var a of agents){nameCount[a.displayName]=(nameCount[a.displayName]||0)+1;}var dupNames=Object.keys(nameCount).filter(function(n){return nameCount[n]>1;});var html='<div style="font-size:11px;color:var(--text3);margin-bottom:6px">'+t('agentMgmt.total',{n:agents.length});if(dupNames.length)html+=' | <span style="color:var(--red)">'+t('agentMgmt.dups',{n:dupNames.length})+'</span>';html+='</div>';html+=agents.map(function(a){var isDup=nameCount[a.displayName]>1;var badge=isDup?' <span style="color:var(--red);font-size:10px">['+t('agentMgmt.dupTag')+']</span>':'';return '<div style="padding:8px 10px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center"><div style="flex:1;min-width:0"><div style="font-size:12px">'+esc(a.displayName)+badge+'</div><div style="font-size:10px;color:var(--text3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(a.id)+' | '+esc(a.model||'default')+'</div></div><button class="btn-sm" style="color:var(--red);border-color:var(--red);font-size:10px;padding:2px 8px;flex-shrink:0;margin-left:6px" onclick="deleteAgentMgmt(\''+esc(a.id)+'\',\''+esc(a.displayName)+'\')">'+t('common.delete')+'</button></div>';}).join('');c.innerHTML=html;}catch(e){c.innerHTML='<div style="padding:10px;color:var(--red)">'+t('err.loadFail')+'</div>';}}
 async function deleteAgentMgmt(agentId,displayName){if(!confirm(t('agentMgmt.confirmDelete',{name:displayName})))return;try{await api('/api/agents/'+encodeURIComponent(agentId),'DELETE');toast(t('toast.deleted'));loadAgentMgmt();}catch(e){toast(t('err.deleteFail'));}}
 async function batchDeleteDefaultAgents(){if(!confirm(t('agentMgmt.confirmBatch')))return;try{var d=await api('/api/agents');var agents=d.agents||[];var toDelete=agents.filter(function(a){return a.displayName==='AI助手';});if(!toDelete.length){toast(t('agentMgmt.noDup'));return;}var deleted=0;for(var i=0;i<toDelete.length;i++){try{await api('/api/agents/'+encodeURIComponent(toDelete[i].id),'DELETE');deleted++;}catch(e){}}toast(t('agentMgmt.batchDone',{n:deleted}));loadAgentMgmt();}catch(e){toast(t('err.loadFail'));}}

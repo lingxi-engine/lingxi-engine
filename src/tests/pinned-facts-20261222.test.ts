@@ -160,8 +160,8 @@ describe('前端：两份 HTML + app.js + i18n', () => {
 
   it('js 版本号已 bump（两份 HTML 同步）', () => {
     for (const p of ['web/index.html', 'web/chat/index.html']) {
-      expect(read(p)).toMatch(/app\.js\?v=20261222i/);
-      expect(read(p)).toMatch(/i18n\.js\?v=20261222e/);
+      expect(read(p)).toMatch(/app\.js\?v=20261226a/);
+      expect(read(p)).toMatch(/i18n\.js\?v=20261226a/);
     }
   });
 });
