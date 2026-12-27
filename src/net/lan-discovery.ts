@@ -377,6 +377,16 @@ export function getMeshPeer(instanceId: string): LanPeer | undefined {
   return meshPeers.get(instanceId);
 }
 
+/** [安全 2026-12-27 P1] 按 Mesh 路由键（relay 鉴权的 meshInstanceId）反查其 LAN instanceId（社交层身份键）。
+ *  用于把「鉴权过的发送方」绑定到群组 ownerInstance，防止请求体自报身份绕过好友担保。 */
+export function resolveMeshRouteToLanId(meshRoute: string): string | undefined {
+  if (!meshRoute) return undefined;
+  for (const p of meshPeers.values()) {
+    if (p.meshRoute === meshRoute) return p.instanceId;
+  }
+  return undefined;
+}
+
 /** 按 instanceId 查找邻居（LAN 优先，Mesh 虚拟邻居兜底） */
 export function getLanPeer(instanceId: string): LanPeer | undefined {
   const p = peers.get(instanceId);

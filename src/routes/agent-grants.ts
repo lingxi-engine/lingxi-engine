@@ -308,12 +308,16 @@ async function fetchRemoteGrantStatus(agentId: string, myLocalUserId: string): P
 
 /** 授权记录是否覆盖给定上下文 */
 function grantCovers(g: any, ctx: GrantCtx): boolean {
-  if (g.scope === 'group') return ctx.chatId ? String(g.chat_id) === String(ctx.chatId) : true;
-  if (g.scope === 'friend') {
-    if (!ctx.peerUserId) return true;
-    return String(g.owner_id) === String(ctx.peerUserId) || String(g.chat_id) === String(ctx.chatId || '');
+  // [安全 2026-12-27] fail-closed：缺少对应上下文时一律不覆盖，杜绝「无 chatId/peerUserId 即放行」。
+  if (g.scope === 'group') {
+    return !!ctx.chatId && String(g.chat_id) === String(ctx.chatId);
   }
-  if (g.scope === 'task') return ctx.taskId ? String(g.task_id) === String(ctx.taskId) : false;
+  if (g.scope === 'friend') {
+    // 好友授权只在「与该 owner 的 1:1 场景」生效：必须显式带 peerUserId 且等于 owner。
+    if (!ctx.peerUserId) return false;
+    return String(g.owner_id) === String(ctx.peerUserId);
+  }
+  if (g.scope === 'task') return !!ctx.taskId && String(g.task_id) === String(ctx.taskId);
   return false;
 }
 
@@ -325,7 +329,9 @@ export function canUseAgent(
   if (!grantsEnabled()) return { allowed: true, reason: 'feature_disabled' };
   // Local no-login / admin virtual identity bypass (same as jwt-auth admin-auto mode)
   const BYPASS = ['admin', 'admin-auto', 'admin-token', 'platform-admin', 'system'];
-  if (!granteeId || BYPASS.includes(String(granteeId))) {
+  // P0 fix: fail-closed on empty identity (no unauthenticated bypass)
+  if (!granteeId) return { allowed: false, reason: 'no_identity' };
+  if (BYPASS.includes(String(granteeId))) {
     return { allowed: true, reason: 'bypass_identity' };
   }
   const agent = getAgent(agentId);
@@ -336,11 +342,22 @@ export function canUseAgent(
   // 只对「好友的 AI」强制授权：本机/共享 Agent 保持历史行为，
   // 需求范围是「加好友后默认没有授权」，不误伤老用户正在用的 AI。
   if (!areFriends(String(agent.user_id), String(granteeId))) {
-    // [安全] 陌生人默认拒绝；唯一例外：该 AI 本来就在这个群里（不打断存量群聊）
+    // [安全] 陌生人默认拒绝；唯一例外：该 AI 本来就在这个群里（不打断存量群聊）。
+    // [安全加固 2026-12] 但「AI 在群里」不再等于「可白嫖」：若该 AI 的 owner 是【远程用户】
+    // （非本机 users 表里的账号），还要求 owner 本人也在该群参与者中——materializeGroupLocally
+    // 落库时 agent 参与者行会同时带上 owner 的 user_id，正常群必然满足。
+    // 堵死「陌生人先 inviteToGroup 把别人 AI 拉进群（该接口无 owner 确认）→ 永久白嫖」。
+    // 本机/共享 Agent（owner 是本机账号）保持历史行为，不误伤老用户。
     let alreadyIn = false;
     if (ctx.chatId) {
       try {
-        alreadyIn = !!one('SELECT 1 AS x FROM participants WHERE chat_id=? AND agent_id=? LIMIT 1', [String(ctx.chatId), String(agentId)]);
+        const agentIn = !!one('SELECT 1 AS x FROM participants WHERE chat_id=? AND agent_id=? LIMIT 1', [String(ctx.chatId), String(agentId)]);
+        if (agentIn) {
+          const ownerIsLocal = !!one('SELECT 1 AS x FROM users WHERE id=? LIMIT 1', [String(agent.user_id)]);
+          alreadyIn = ownerIsLocal
+            ? true
+            : !!one('SELECT 1 AS x FROM participants WHERE chat_id=? AND user_id=? LIMIT 1', [String(ctx.chatId), String(agent.user_id)]);
+        }
       } catch { alreadyIn = false; }
     }
     if (alreadyIn) return { allowed: true, reason: 'already_participant' };
@@ -389,7 +406,9 @@ export async function canUseAgentRemote(
 ): Promise<{ allowed: boolean; reason: string; grant?: any } | null> {
   if (!grantsEnabled()) return null;
   const BYPASS = ['admin', 'admin-auto', 'admin-token', 'platform-admin', 'system'];
-  if (!granteeId || BYPASS.includes(String(granteeId))) return null;
+  // P0 fix: fail-closed on empty identity (explicit deny, not fallback)
+  if (!granteeId) return { allowed: false, reason: 'no_identity' };
+  if (BYPASS.includes(String(granteeId))) return null;
   if (getAgent(agentId)) return null;                      // 本机 AI
   const owner = findRemoteAgentOwner(agentId);
   if (!owner) return null;                                 // 不认识的 AI，交给本地逻辑报错
@@ -567,7 +586,19 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
   // ── 1. 我可见的 AI 及授权状态（供成员面板使用） ──
   app.get('/api/agent-grants/available', requireAuth, async (req, res) => {
     try {
-      const userId = String((req.query.userId as string) || me(req));
+      // [安全 2026-12-27] userId 绑定 JWT 持有者（与 /api/chats/:id/available-members S5 同款）：
+      // 禁止 ?userId= 枚举他人的好友列表与授权状态。本机免登录（admin-auto/admin-token）放行。
+      const jwtU: any = (req as any).user;
+      const jwtUid = String(jwtU?.sub || jwtU?.id || '');
+      const jwtNid = String(jwtU?.numeric_id || '');
+      const sid = String(jwtU?.sid || '');
+      const isLocalAuto = sid === 'admin-auto' || sid === 'admin-token';
+      const reqUid = String((req.query.userId as string) || '');
+      if (!isLocalAuto && reqUid && jwtUid && reqUid !== jwtUid && reqUid !== jwtNid) {
+        return res.status(403).json({ error: '无权查看他人的可用成员' });
+      }
+      const userId = jwtUid || jwtNid || (isLocalAuto ? reqUid : '');
+      if (!userId) return res.status(401).json({ error: '未登录' });
       const chatId = (req.query.chatId as string) || '';
       const db = getDB();
 
@@ -645,7 +676,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
   // ── 1.5 批量查询授权状态（供聊天成员面板一次性拿全量） ──
   app.post('/api/agent-grants/status', requireAuth, async (req, res) => {
     try {
-      const granteeId = me(req) || String(req.body?.userId || '');
+      const granteeId = me(req); // [安全 2026-12-27] 身份只认 JWT，不再回退 body.userId
       const chatId = String(req.body?.chatId || '');
       const tool = req.body?.tool ? String(req.body.tool) : '';
       const ids: string[] = Array.isArray(req.body?.agentIds) ? req.body.agentIds.map(String) : [];
@@ -694,7 +725,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
   // ── 1.6 工具级检查（v1.2：按技能细分） ──
   app.post('/api/agent-grants/check-tool', requireAuth, (req, res) => {
     try {
-      const granteeId = me(req) || String(req.body?.userId || '');
+      const granteeId = me(req); // [安全 2026-12-27] 身份只认 JWT，不再回退 body.userId
       const agentId = String(req.body?.agentId || '');
       const tool = String(req.body?.tool || req.body?.skill || '');
       const chatId = String(req.body?.chatId || '');
@@ -711,7 +742,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
   // ── 2. 发起申请 ──
   app.post('/api/agent-grants', requireAuth, async (req, res) => {
     try {
-      const granteeId = me(req) || String(req.body?.granteeId || '');
+      const granteeId = me(req); // [安全 2026-12-27] 申请人只认 JWT，不再回退 body.granteeId
       const { agentId, scope = 'group', chatId, taskId, note, ttlHours, skills } = req.body || {};
       if (!granteeId) return res.status(401).json({ error: '未登录' });
       if (!agentId) return res.status(400).json({ error: 'agentId 必填' });
@@ -1094,9 +1125,24 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
       audit(g.id, uidMe, 'revoke', { by: isOwner ? 'owner' : 'grantee' });
 
       // 撤销后把该 AI 从相关群里踢出去（保证「已撤销」不是嘴上说说）
-      if (g.chat_id) {
+      // [正确性/安全 2026-12-27] 收紧踢出条件，否则会误伤：
+      //   · grantee 自己放弃授权 → 不该把别人还在用的 AI 踢出群；
+      //   · owner 撤销 10 人里的 1 人 → 其余 9 人的 accepted 授权不该被连带作废；
+      //   · owner 本人还在群里 → AI 是 owner 自己带的，不替 owner 做决定。
+      // 仅：owner 主动撤销一条 accepted 授权 + 该 (agent, chat) 已无其它 accepted 授权 + owner 不在群 → 才踢。
+      if (g.chat_id && isOwner && g.status === 'accepted') {
         try {
-          getDB().run('DELETE FROM participants WHERE chat_id=? AND agent_id=?', [g.chat_id, g.agent_id]);
+          const others = one(
+            `SELECT 1 AS x FROM agent_grants WHERE agent_id=? AND chat_id=? AND status='accepted' AND id != ? LIMIT 1`,
+            [g.agent_id, g.chat_id, g.id]
+          );
+          const ownerStillIn = !!one(
+            `SELECT 1 AS x FROM participants WHERE chat_id=? AND user_id=? LIMIT 1`,
+            [g.chat_id, String(g.owner_id)]
+          );
+          if (!others && !ownerStillIn) {
+            getDB().run('DELETE FROM participants WHERE chat_id=? AND agent_id=?', [g.chat_id, g.agent_id]);
+          }
         } catch {}
       }
       push(isOwner ? g.grantee_id : g.owner_id, {

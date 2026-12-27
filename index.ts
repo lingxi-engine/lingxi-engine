@@ -94,6 +94,32 @@ import { steerManager } from './src/core/steer.js';
 import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, findMeshUserByNumericId, type PeerMessage } from './src/core/instance-mesh.js';
 import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, announceLanNow, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
+
+/**
+ * [安全 2026-12-27 P1] 16 条 /api/lan/peer/* 路由的统一鉴权入口。
+ * verifyLanRequest 通过后，把「接收端观测到的发送方身份」注入 req.body（覆盖发送方自报的同名字段）：
+ *  - _requestIp：TCP 对端地址（发送方伪造不了），优先 socket.remoteAddress，不信任 X-Forwarded-For / req.ip；
+ *  - _fromInstance：按观测 IP 反查 LAN 发现表得到的实例 ID。同机多实例（同 IP）时，用 verifyLanRequest
+ *    返回的 from 头在候选里挑选；反查不到或歧义 → 'ip:<addr>' 占位，保证与任何 ownerInstance 都不相等（fail-closed）。
+ * 为什么不信 from 头：HMAC 签名体是 timestamp:nonce:path:body，不含 x-lingxi-from（审计 P4），
+ * 持 LAN_SECRET 的节点可任意填写该头；TCP 来源 IP + 发现表才是接收端能独立核验的锚点。
+ * lan-social.trustOf() 只读这两个字段，不读请求体自报的 ownerInstance/from。
+ */
+function lanAuthed(req: any, res: any): boolean {
+  const from = verifyLanRequest(req, res);
+  if (from === null) return false;
+  const body = ((req.body ??= {}) as any);
+  const normIp = (v: unknown) => { const t = String(v || '').replace(/^::ffff:/, ''); return t === '::1' ? '127.0.0.1' : t; };
+  const ip = normIp(req.socket?.remoteAddress || req.connection?.remoteAddress || '');
+  body._requestIp = ip;
+  const headerFrom = String(from || '');
+  const candidates = ip
+    ? (getLanPeers() as any[]).filter((p) => normIp(p?.lanIp) === ip)
+    : [];
+  const picked = candidates.find((p) => String(p?.instanceId || '') === headerFrom) || (candidates.length === 1 ? candidates[0] : null);
+  body._fromInstance = picked ? String(picked.instanceId) : `ip:${ip || 'unknown'}`;
+  return true;
+}
 import { LanSocialHub, LAN_SOCIAL_CHANNEL, humanChatId as lanHumanChatId, agentChatId as lanAgentChatId } from './src/net/lan-social.js';
 import { fetchPlatform } from './src/net/platform-fetch.js';
 import { ToolRegistry } from './src/tools/registry.js';
@@ -4765,7 +4791,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
   // P1: 邻居引擎群成员新增同步回调
   app.post('/api/lan/peer/group-member-added', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     const r = lanSocial.handleGroupMemberAdded(req.body);
     if (r && r.error) res.status(400).json(r); else res.json(r);
   });
@@ -4819,55 +4845,54 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     else res.json(result);
   };
   app.post('/api/lan/peer/friend-request', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     sendPeerResult(res, lanSocial.handleIncomingFriendRequest(req.body));
   });
   app.post('/api/lan/peer/friend-accept', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     sendPeerResult(res, lanSocial.handleFriendAccept(req.body));
   });
   app.post('/api/lan/peer/group-invite', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     sendPeerResult(res, lanSocial.handleGroupInvite(req.body));
   });
   app.post('/api/lan/peer/group-message', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     sendPeerResult(res, lanSocial.handleGroupMessage(req.body));
   });
   app.post('/api/lan/peer/private-message', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     sendPeerResult(res, lanSocial.handlePrivateMessage(req.body));
   });
   app.post('/api/lan/peer/key-exchange', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     sendPeerResult(res, lanSocial.handleKeyExchange(req.body));
   });
   app.post('/api/lan/peer/group-mode', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     sendPeerResult(res, lanSocial.handleGroupMode(req.body));
   });
   // FIX-20261220-group-agentid: 邻居查询本机用户身份（含 agentId）—— 信标为隐私不带 agentId，
   // 跨实例建群/拉人靠这个入口把群成员 agent_id 落全，否则群里 @ 不到对方智能体。
   app.post('/api/lan/peer/user-lookup', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     sendPeerResult(res, lanSocial.handleUserLookup(req.body));
   });
   // 跨实例授权申请 / 状态查询（对方电脑来的，走 LAN 鉴权）
   app.post('/api/lan/peer/agent-grant-request', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     try { res.json(createRemoteGrantRequest(req.body || {})); }
     catch (err: any) { res.json({ error: err.message }); }
   });
   app.post('/api/lan/peer/agent-grant-status', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     try { res.json(readRemoteGrantStatus(req.body || {})); }
     catch (err: any) { res.json({ error: err.message }); }
   });
   app.post('/api/lan/peer/agent-invoke', async (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     try {
-      // P0-1: pass request IP for source validation
-      (req.body as any)._requestIp = String((req as any).ip || (req as any).socket?.remoteAddress || '').replace(/^::ffff:/, '');
+      // [安全 2026-12-27 P1] _requestIp / _fromInstance 已由 lanAuthed() 以 TCP 观测地址注入
       sendPeerResult(res, await lanSocial.handleAgentInvoke(req.body));
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -4931,7 +4956,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
   // ── 新增 peer 路由：跨实例通知 ──
   app.post('/api/lan/peer/friend-remove', async (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     const { userId, friendId } = req.body || {};
     if (!userId || !friendId) return res.status(400).json({ error: 'userId/friendId 必填' });
     try {
@@ -4941,7 +4966,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   });
 
   app.post('/api/lan/peer/group-deleted', async (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     const { groupId } = req.body || {};
     if (!groupId) return res.status(400).json({ error: 'groupId 必填' });
     try {
@@ -4951,7 +4976,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   });
 
   app.post('/api/lan/peer/group-member-left', async (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     const { groupId, userId } = req.body || {};
     if (!groupId || !userId) return res.status(400).json({ error: 'groupId/userId 必填' });
     try {
@@ -5003,7 +5028,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
 
   /** 接收远程接受回调（创建者引擎接收到被邀请者已接受的通知） */
   app.post('/api/lan/peer/group-invite-accepted', (req, res) => {
-    if (verifyLanRequest(req, res) === null) return;
+    if (!lanAuthed(req, res)) return;
     try {
       const result = lanSocial.handleGroupInviteAccepted(req.body);
       res.json(result);

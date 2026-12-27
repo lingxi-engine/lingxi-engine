@@ -18,7 +18,7 @@ import type { MessageRouter } from '../core/router.js';
 import { encryptForPeer, decryptFromPeer, getPeerPublicKey, setPeerPublicKey, getIdentityPublicKeyB64, isE2EE } from '../security/e2ee.js';
 import { createChat, addParticipant, addMessage, setChatMode, getChatById, listMessages, messageExists, sendFriendRequest, respondFriendRequest, getFriendRequests, listFriends, getFriendshipById, getFriendshipByPair, createLanGroup, getLanGroup, listLanGroups, setLanGroupMode, addLanGroupMember, getLanGroupMembers, upsertLanRemoteIdentity, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, getAgentByUserId, getUser, getUserByNumericId, saveLanGroupInvite, getLanGroupInvite, listLanGroupInvites, updateLanGroupInviteStatus, getDB, deleteFriendshipByPair, deleteLanGroup, removeLanGroupMember, makePrivateChatId, setLanGroupMemberAgentId } from '../storage/db.js';
 import {
-  getLanPeers, getLanPeer, findPeerByNumericId, getLanInstanceId, registerMeshPeer, getMeshPeer,
+  getLanPeers, getLanPeer, findPeerByNumericId, getLanInstanceId, registerMeshPeer, getMeshPeer, resolveMeshRouteToLanId,
   type LanPeer, type LanUser,
 } from './lan-discovery.js';
 import { xlanAlias, parseXlanAlias, isXlanAlias, makeCrossEnginePrivateChatId } from './lan-identity.js';
@@ -628,9 +628,19 @@ export class LanSocialHub {
     // 如果已存在，跳过
     if (getLanGroup(group.id)) return { ok: true, note: '已存在' };
 
+    // [安全 2026-12-27 P1] 远端发送方只能邀请本机用户进「它自己当群主」的群：
+    // 请求体自报的 ownerInstance 必须等于接收端鉴权过的发送方，否则拒绝（防止冒充别的实例借好友担保）。
+    const inviteTrust = this.trustOf(body);
+    if (inviteTrust.sender && inviteTrust.sender !== String(getLanInstanceId()) && String(group.ownerInstance || '') !== inviteTrust.sender) {
+      console.warn(`[LAN][Security] 拒绝群邀请 ${group.id}：ownerInstance ${group.ownerInstance} 与鉴权发送方 ${inviteTrust.sender} 不一致`);
+      return { error: '群邀请来源校验失败' };
+    }
+
     // 记录远程身份
+    // [安全 2026-12-27 P2] 只缓存发送方自己实例的成员身份；其它实例成员身份由其本人经 user-lookup 解析，
+    // 不信任发送方对第三方的描述（防止昵称/agentId 投毒）。
     for (const m of members) {
-      if (m.instanceId !== getLanInstanceId()) {
+      if (m.instanceId !== getLanInstanceId() && (!inviteTrust.sender || String(m.instanceId) === inviteTrust.sender)) {
         upsertLanRemoteIdentity({ userId: m.userId, instanceId: m.instanceId, numericId: m.numericId, displayName: m.displayName, agentId: m.agentId });
       }
     }
@@ -705,7 +715,9 @@ export class LanSocialHub {
     // 本地落库建群
     this.materializeGroupLocally(
       group.id, group.name, invite.owner_instance || group.ownerInstance,
-      group.chatMode || 'free', members
+      group.chatMode || 'free', members,
+      // [安全 2026-12-27 P1] 邀请落库时已校验 ownerInstance === 鉴权发送方，这里把 owner_instance 作为可信来源传入
+      { sender: String(invite.owner_instance || ''), ip: '' }
     );
 
     // 更新邀请状态
@@ -805,11 +817,62 @@ export class LanSocialHub {
   }
 
   /** 本地建群：写 lan_groups/members + 两个聊天 + 参与者 */
-  private materializeGroupLocally(groupId: string, name: string, ownerInstance: string, chatMode: string, members: AgentRosterEntry[] | any[]) {
+  /**
+   * [安全 2026-12-27 P1] 提取「接收端鉴权过的发送方」信任上下文。
+   *  - Mesh 分发器注入 _meshFromInstance（relay 鉴权的 Mesh 路由）→ 反查其 LAN instanceId；
+   *  - HTTP 层 verifyLanRequest 注入 _fromInstance（协议头/HMAC）与 _requestIp（接收端观测的来源 IP）；
+   * 两者均由接收端在鉴权后写入、覆盖发送方同名字段，请求体自报的 ownerInstance/from 不参与。
+   * 返回空 sender 表示无可信来源（本机调用/历史数据/测试）。
+   */
+  private trustOf(body: any): { sender: string; ip: string } {
+    try {
+      const meshFrom = String((body as any)?._meshFromInstance || '');
+      if (meshFrom) {
+        const lanId = resolveMeshRouteToLanId(meshFrom);
+        if (lanId) return { sender: lanId, ip: '' };
+        // 路由未注册：返回占位，保证与任何 ownerInstance 都不相等 → fail-closed
+        return { sender: `mesh:${meshFrom}`, ip: '' };
+      }
+      return { sender: String((body as any)?._fromInstance || ''), ip: String((body as any)?._requestIp || '') };
+    } catch {
+      // Mesh 反查不可用（异常）→ 不能退化成无可信来源，返回 fail-closed 占位
+      return { sender: 'trust-error', ip: '' };
+    }
+  }
+
+  private materializeGroupLocally(groupId: string, name: string, ownerInstance: string, chatMode: string, members: AgentRosterEntry[] | any[], trust?: { sender: string; ip: string }) {
     // FIX-ALL(2026-11-04): 本机创建的群，ownerInstance 一律用当前实例 ID，
     // 避免历史脏数据残留旧 instanceId 导致本机成员显示成"跨实例、离线"。
     const selfId = getLanInstanceId();
-    const normalizedOwner = ownerInstance && ownerInstance !== selfId && !getLanPeer(ownerInstance) ? selfId : (ownerInstance || selfId);
+    const sender = String(trust?.sender || '');
+    const remoteSender = sender && sender !== selfId ? sender : '';
+    // [安全 2026-12-27 P1] 有可信发送方时不再把「认不出的 owner」静默归一化为本机（那会把远端群当成本机群全员放行）；
+    // ownerInstance 原样保留，由 remoteGroupInviterIsFriend 与鉴权发送方比对。无可信来源（本机调用/历史数据）保持原行为。
+    const normalizedOwner = remoteSender
+      ? (ownerInstance || selfId)
+      : (ownerInstance && ownerInstance !== selfId && !getLanPeer(ownerInstance) ? selfId : (ownerInstance || selfId));
+    // [安全 2026-12-27 P1] 远端发送方声称「本机建的群」：只有本机确实已有该群（是本机建的）、且只追加发送方自己实例的成员时才合法；
+    // 本机不存在的群一律拒绝——否则陌生节点可在本机凭空建群并把本机用户拽进去。
+    if (remoteSender && (!ownerInstance || ownerInstance === selfId)) {
+      if (!getLanGroup(groupId)) {
+        console.warn(`[LAN][Security] 拒绝远端发送方 ${sender} 在本机创建群 ${groupId}（声称本机为群主但本机无此群）`);
+        return;
+      }
+      members = (members || []).filter((m: any) => String(m?.instanceId || '') === sender);
+    }
+    // [安全 2026-12-27 P1·信任锚点] 远端建的群（owner 非本机）只有「群主实例本人」从「其已知 IP」发来才允许在本机落地——
+    // 包括群壳与远端成员，而不只是本机用户。否则攻击者可冒充任意群主在本机凭空造群（此前只在拉本机用户时校验，群壳照样落地）。
+    // Mesh 虚拟邻居（lanIp='mesh'）或无来源 IP 时跳过 IP 比对，但「发送方 == 群主」始终必须成立。
+    if (remoteSender && normalizedOwner !== selfId) {
+      const ownerPeer = getLanPeer(normalizedOwner) as any;
+      const observedIp = String(trust?.ip || '').replace(/^::ffff:/, '');
+      const knownIp = String(ownerPeer?.lanIp || '').replace(/^::ffff:/, '');
+      const ipOk = !knownIp || knownIp === 'mesh' || !observedIp || knownIp === observedIp;
+      if (sender !== normalizedOwner || !ipOk) {
+        console.warn(`[LAN][Security] 拒绝物化远端群 ${groupId}：发送方 ${sender} 非群主 ${normalizedOwner}（或来源 IP ${observedIp || '-'} 与 ${knownIp || '-'} 不符）`);
+        return;
+      }
+    }
     if (!getLanGroup(groupId)) createLanGroup(groupId, name, normalizedOwner, chatMode);
     const hChat = humanChatId(groupId);
     const aChat = agentChatId(groupId);
@@ -825,7 +888,16 @@ export class LanSocialHub {
       const localMatch = (!memberInst || memberInst === getLanInstanceId())
         ? this.localUsers().find((u) => u.id === m.userId)
         : undefined;
-      if (localMatch) { m.instanceId = getLanInstanceId(); if (!m.agentId) m.agentId = localMatch.agentId; }
+      if (localMatch) {
+        m.instanceId = getLanInstanceId(); if (!m.agentId) m.agentId = localMatch.agentId;
+        // [安全 2026-12-27] 陌生人群拉人不得把本机用户及其 AI 强行拽进群：
+        // 否则「远程建群 -> 本机自动物化 -> peer agent-invoke（该通道无授权校验）」可绕过 agent-grants 的显式授权。
+        // 仅当邀请方实例上是本机用户的好友时才物化本机成员；判定不了（本机建的群 / 历史数据）保持原行为。
+        if (!this.remoteGroupInviterIsFriend(normalizedOwner, members, localMatch, trust)) {
+          console.warn(`[LAN][Security] 拒绝把本机用户 ${localMatch.displayName} 物化进远端群 ${groupId}（邀请方非好友）`);
+          continue;
+        }
+      }
       // FIX-20261220-group-agentid: 远程成员 agentId 缺失时用远程身份缓存补一次，避免 null 覆盖库里已有值
       if (!m.agentId) {
         try {
@@ -845,6 +917,55 @@ export class LanSocialHub {
     }
   }
 
+  /**
+   * [安全 2026-12-27] 远端群的邀请方是否为本机用户的好友。
+   * 本机建的群 / 认不出 owner 实例 -> 返回 true（历史数据，不误伤存量流程）。
+   * 远端已知实例但拿不到邀请人身份 / 好友数据异常 -> 返回 false（fail-closed，合法邀请必含建群者本人）。
+   * 只有「明确是远端实例、且该实例上的邀请人不在本机用户好友列表」才返回 false。
+   */
+  private remoteGroupInviterIsFriend(ownerInstance: string, members: any[], localUser: any, trust?: { sender: string; ip: string }): boolean {
+    try {
+      const selfId = getLanInstanceId();
+      const owner = String(ownerInstance || '');
+      if (!owner || owner === String(selfId)) return true; // 本机建的群（远端发送方声称本机群的情况已在 materializeGroupLocally 拦截）
+      const sender = String(trust?.sender || '');
+      if (sender && sender !== String(selfId)) {
+        // [安全 2026-12-27 P1] 信任锚点：远端群的 ownerInstance 必须等于接收端鉴权过的发送方（Mesh: relay 路由；HTTP: verifyLanRequest），
+        // 不一致一律拒绝——持密钥/持 token 的节点不能冒充别的实例来借好友担保。
+        if (sender !== owner) {
+          console.warn(`[LAN][Security] 拒绝远端群 ${owner} 的成员物化：ownerInstance 与鉴权发送方 ${sender} 不一致`);
+          return false;
+        }
+        // LAN 直连：接收端观测到的来源 IP 必须与发现到的该实例 IP 一致（Mesh 虚拟邻居 lanIp='mesh'，跳过）
+        const peer = getLanPeer(owner);
+        const observedIp = String(trust?.ip || '').replace(/^::ffff:/, '');
+        if (peer && peer.lanIp && peer.lanIp !== 'mesh' && observedIp && String(peer.lanIp).replace(/^::ffff:/, '') !== observedIp) {
+          console.warn(`[LAN][Security] 拒绝远端群 ${owner} 的成员物化：来源 IP ${observedIp} 与实例地址 ${peer.lanIp} 不一致`);
+          return false;
+        }
+      } else if (!getLanPeer(owner)) {
+        // 无可信来源（本机调用/历史数据）：认不出的实例 fail-closed，不再静默放行
+        return false;
+      }
+      const inviter = (members || []).find((x: any) => String((x as any).instanceId || '') === String(ownerInstance));
+      // [安全 2026-12-27] 已确认是远端已知实例的群，却认不出邀请人 → fail-closed。
+      // 合法邀请（createLanGroup）members 必含建群者本人；拿不到只可能是伪造/脏数据。
+      if (!inviter || !inviter.userId) return false;
+      const inviterAlias = xlanAlias(String(ownerInstance), String(inviter.userId));
+      const keys = [String(localUser?.id || '')];
+      if (localUser?.numericId != null) keys.push(String(localUser.numericId));
+      for (const k of keys) {
+        if (!k) continue;
+        const friends = (listFriends(k) || []) as any[];
+        if (friends.some((f: any) => String(f?.friendId || '') === inviterAlias)) return true;
+      }
+      return false;
+    } catch (e: any) {
+      console.warn('[LAN][Security] remoteGroupInviterIsFriend 判定异常，按非好友处理（fail-closed）:', e?.message || e);
+      return false; // [安全 2026-12-27] 判定异常 fail-closed，不再放行
+    }
+  }
+
   private safeAddParticipant(id: string, chatId: string, userId?: string, agentId?: string, role = 'member') {
     try { addParticipant(id, chatId, userId, agentId, role); } catch { /* 重复忽略 */ }
   }
@@ -858,8 +979,7 @@ export class LanSocialHub {
     for (let i = 0; i < 8; i++) {
       const hit = await this.resolvePeerByAliasOnce(instanceId, rawUserId);
       if (hit) return hit;
-      if (i < 7 && !getMeshPeer(instanceId)) await new Promise((r) => setTimeout(r, 800));
-      else if (i < 7) await new Promise((r) => setTimeout(r, 800));
+      if (i < 7) await new Promise((r) => setTimeout(r, 800));
     }
     return undefined;
   }
@@ -1034,20 +1154,24 @@ export class LanSocialHub {
   handleGroupMemberAdded(body: any): any {
     const { groupId, group, members, addedMembers } = body || {};
     if (!groupId || !group) return { error: '缺少群组信息' };
+    // [安全 2026-12-27 P1/P2] 鉴权发送方（接收端注入，不信请求体自报）
+    const memberTrust = this.trustOf(body);
+    // [安全 2026-12-27 P2] 只缓存发送方自己实例的成员身份；其它实例成员身份由其本人经 user-lookup 解析（防昵称/agentId 投毒）
     for (const m of (members || [])) {
-      if (m.instanceId !== getLanInstanceId()) {
+      if (m.instanceId !== getLanInstanceId() && (!memberTrust.sender || String(m.instanceId) === memberTrust.sender)) {
         upsertLanRemoteIdentity({ userId: m.userId, instanceId: m.instanceId, numericId: m.numericId, displayName: m.displayName, agentId: m.agentId });
       }
     }
     const isNew = !getLanGroup(groupId);
     const toAdd = isNew ? (members || []) : (Array.isArray(addedMembers) ? addedMembers : []);
     if (toAdd.length) {
-      this.materializeGroupLocally(groupId, group.name, group.ownerInstance || getLanInstanceId(), group.chatMode || 'free', toAdd);
+      this.materializeGroupLocally(groupId, group.name, group.ownerInstance || getLanInstanceId(), group.chatMode || 'free', toAdd, memberTrust);
     }
     // FIX-20261220-group-agentid: 成员行早已存在时（群主先落库、对方后补 agentId），
     // 也要把补传的 agentId 写进去，否则群里始终 @ 不到对方智能体。
+    // [安全 2026-12-27 P2] agentId 补传只接受发送方自己实例（或本机）的成员；合法补传永远来自成员本人所在实例
     for (const m of [...(members || []), ...(addedMembers || [])] as any[]) {
-      if (m && m.agentId && groupId && m.userId && m.instanceId) {
+      if (m && m.agentId && groupId && m.userId && m.instanceId && (!memberTrust.sender || String(m.instanceId) === memberTrust.sender || String(m.instanceId) === getLanInstanceId())) {
         try { setLanGroupMemberAgentId(groupId, String(m.userId), String(m.instanceId), String(m.agentId)); } catch { /* 忽略 */ }
       }
     }
@@ -1609,7 +1733,9 @@ export class LanSocialHub {
   isMeshPeerAllowed(rpcPath: string, groupId: string | undefined, fromMeshInstance: string): boolean {
     if (!groupId) return false;
     const members = getLanGroupMembers(groupId);
-    if (!members.length) return true;
+    // [安全 2026-12-27 P1] 群尚未在本机物化时只放行「成员加入」这一条建群路径（handler 内已锚定 sender===owner），
+    // 其余 gated 路径（群模式/邀请接受/agent-invoke/解散/退群）对不存在的群一律 fail-closed。
+    if (!members.length) return rpcPath.endsWith('/group-member-added');
     return members.some((m: any) => {
       if (memberInst(m) === getLanInstanceId()) return false;
       const p = getLanPeer(memberInst(m)) as any;

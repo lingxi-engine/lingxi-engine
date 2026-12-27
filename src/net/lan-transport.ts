@@ -3,7 +3,8 @@
  *
  * 邻居之间通过 HTTP 直接互调（点对点，不经过中心平台）。
  * 复用 federation 的"直连 + 头部鉴权"模式，但面向局域网陌生人社交：
- *   - 使用 X-LingXi-LAN-Proto 识别灵犀流量；若配置 LAN_SECRET 则要求 HMAC 签名（未配置则仅校验协议头，开箱即用）；
+ *   - 使用 X-LingXi-LAN-Proto 识别灵犀流量；配置 LAN_SECRET 时要求 HMAC 签名（timestamp+nonce+path+body）；
+ *     未配置时 fail-closed 拒绝跨引擎请求（2026-12-20 加固），仅 LAN_ALLOW_INSECURE=1 时保留不验签直通；
  *   - LAN_SECRET 必须与其他引擎保持一致，否则跨引擎签名校验会失败。
  *
  * 真正的信任关系由上层好友/群组握手建立，传输层只负责把请求可靠地送达邻居。
@@ -21,7 +22,7 @@ const FROM_HEADER = 'x-lingxi-from';
 const SECRET_HEADER = 'x-lingxi-secret';
 const NONCE_HEADER = 'x-lingxi-nonce';
 
-/** 可选的局域网共享密钥（默认空 = 仅靠协议头识别，开箱即用） */
+/** 局域网共享密钥（默认空 = fail-closed 拒绝跨引擎请求，见 verifyLanRequest；LAN_ALLOW_INSECURE=1 可临时放开） */
 function getLanSecret(): string {
   return process.env.LAN_SECRET || '';
 }
