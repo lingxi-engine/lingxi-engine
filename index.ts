@@ -73,7 +73,7 @@ import * as zlib from 'zlib';
 import express from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions, upsertLanRemoteIdentity } from './src/storage/db.js';
+import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions, upsertLanRemoteIdentity, getFriendshipByPair, getLanGroup } from './src/storage/db.js';
 // FIX-BACKUP(2026-12-08): 备份实现位于 src/storage/backup.ts（此前从未被 import，
 // 导致 (db as any).exportBackup() 运行时必然 TypeError → /api/export/backup 100% 报 500，
 // 而 backup-roundtrip.test.ts 直接 import 该死文件，测试全绿、缺陷长期隐身）。
@@ -92,8 +92,9 @@ import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
 import { steerManager } from './src/core/steer.js';
 import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, findMeshUserByNumericId, type PeerMessage } from './src/core/instance-mesh.js';
-import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, announceLanNow, type LanUser } from './src/net/lan-discovery.js';
+import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, getMeshPeer, resolveMeshRouteToLanId, announceLanNow, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
+import { xlanAlias } from './src/net/lan-identity.js';
 
 /**
  * [安全 2026-12-27 P1] 16 条 /api/lan/peer/* 路由的统一鉴权入口。
@@ -109,6 +110,10 @@ function lanAuthed(req: any, res: any): boolean {
   const from = verifyLanRequest(req, res);
   if (from === null) return false;
   const body = ((req.body ??= {}) as any);
+  // [安全 2026-12-27 P1] HTTP 路径永远不是 Mesh relay：必须清掉请求体自带的 _meshFromInstance。
+  // 否则持 LAN_SECRET 的发送方可在 body 里伪造群主/成员的 meshRoute，让 trustOf()/handleAgentInvoke 走 Mesh 分支
+  // 反查出「被冒充实例」的 LAN ID，绕过 IP 锚点与 sender===owner 校验。Mesh 分发器（relay 路径）会先 delete 再注入，不受影响。
+  delete body._meshFromInstance;
   const normIp = (v: unknown) => { const t = String(v || '').replace(/^::ffff:/, ''); return t === '::1' ? '127.0.0.1' : t; };
   const ip = normIp(req.socket?.remoteAddress || req.connection?.remoteAddress || '');
   body._requestIp = ip;
@@ -4157,9 +4162,23 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     delete body._meshFromInstance;
     body._meshFromInstance = fromMeshInstance;
     // 注册对端 LAN↔Mesh 身份映射，供回执/群同步路由
-    const fromLanId = body?.from?.instanceId || body?.group?.ownerInstance || '';
+    const fromLanId = body?.from?.instanceId || body?.group?.ownerInstance || body?.fromInstance || '';
     if (fromLanId && fromMeshInstance) {
+      // [安全 2026-12-27 P1] 映射固定：已登记的 LAN↔Mesh 绑定拒绝冲突注册，
+      // 防恶意实例伪造 from.instanceId 劫持他人 LAN 身份（trustOf 反查的锚点）。
+      const prevByLan = getMeshPeer(fromLanId);
+      const prevByMesh = resolveMeshRouteToLanId(fromMeshInstance);
+      if ((prevByLan && prevByLan.meshRoute && prevByLan.meshRoute !== fromMeshInstance) || (prevByMesh && prevByMesh !== fromLanId)) {
+        console.warn('[LAN-RPC][Security] 拒绝冲突的 Mesh 身份映射:', fromLanId, '↔', fromMeshInstance);
+        return { error: '实例身份映射冲突，已拒绝' };
+      }
       registerMeshPeer({ lanInstanceId: fromLanId, meshInstanceId: fromMeshInstance });
+    }
+    // [安全 2026-12-27 P1] 消息/密钥类 RPC 的 fromInstance 绑定到鉴权映射，不信请求体自报
+    if (rpcPath === '/api/lan/peer/group-message' || rpcPath === '/api/lan/peer/private-message' || rpcPath === '/api/lan/peer/key-exchange') {
+      const boundLanId = resolveMeshRouteToLanId(fromMeshInstance);
+      if (!boundLanId) return { error: '无法解析发送方实例身份' };
+      body.fromInstance = boundLanId;
     }
     // P3 安全门禁：relay 只鉴权了实例身份，不鉴权业务关系。
     // 群组类 RPC 必须由该群的远程成员实例发起，否则拒绝（防跨公网越权改群/注消息）。
@@ -4197,20 +4216,36 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       case '/api/lan/peer/friend-remove': {
         const { userId, friendId } = body || {};
         if (!userId || !friendId) return { error: 'userId/friendId 必填' };
+        // [安全 2026-12-27 P1] 只允许删除已存在的好友关系；friendId 是发送方 raw ID，按鉴权来源命名空间化；
+        // notifyPeer=false 防 A↔B 回声循环
+        const frFrom = String(resolveMeshRouteToLanId(fromMeshInstance) || body.fromInstance || '');
+        const frAlias = frFrom ? xlanAlias(frFrom, String(friendId)) : String(friendId);
+        if (!getFriendshipByPair(String(userId), frAlias)) return { error: '好友关系不存在，已拒绝' };
         const fn = (lanSocial as any).removeFriend;
-        return fn ? await fn.call(lanSocial, userId, friendId) : { error: 'removeFriend 不可用' };
+        return fn ? await fn.call(lanSocial, String(userId), frAlias, false) : { error: 'removeFriend 不可用' };
       }
       case '/api/lan/peer/group-deleted': {
         const { groupId } = body || {};
         if (!groupId) return { error: 'groupId 必填' };
+        // [安全 2026-12-27 P1] 仅群主实例可通知删群；notifyPeer=false 防回声
+        const gdFrom = String(resolveMeshRouteToLanId(fromMeshInstance) || '');
+        const gdGroup = getLanGroup(String(groupId));
+        if (!gdGroup) return { error: '群组不存在' };
+        if (gdFrom && String(gdGroup.owner_instance || '') !== gdFrom) return { error: '只有群主实例可通知删除群组' };
         const fn = (lanSocial as any).deleteGroup;
-        return fn ? await fn.call(lanSocial, '', groupId) : { error: 'deleteGroup 不可用' };
+        return fn ? await fn.call(lanSocial, '', groupId, false) : { error: 'deleteGroup 不可用' };
       }
       case '/api/lan/peer/group-member-left': {
         const { groupId, userId } = body || {};
         if (!groupId || !userId) return { error: 'groupId/userId 必填' };
+        // [安全 2026-12-27 P1] 退群者必须是已登记成员（raw/别名双匹配）；notifyPeer=false 防回声
+        const glFrom = String(resolveMeshRouteToLanId(fromMeshInstance) || '');
+        const glMembers = getLanGroupMembers(String(groupId)) as any[];
+        const glAlias = glFrom ? xlanAlias(glFrom, String(userId)) : String(userId);
+        const glRow = glMembers.find((m) => String(m.user_id) === String(userId) || String(m.user_id) === glAlias);
+        if (!glRow) return { error: '该用户不是群成员，已拒绝' };
         const fn = (lanSocial as any).leaveGroup;
-        return fn ? await fn.call(lanSocial, userId, groupId) : { error: 'leaveGroup 不可用' };
+        return fn ? await fn.call(lanSocial, String(glRow.user_id), groupId, false) : { error: 'leaveGroup 不可用' };
       }
       default: return { error: `未知 LAN-RPC 路径: ${rpcPath}` };
     }
@@ -4959,8 +4994,13 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     if (!lanAuthed(req, res)) return;
     const { userId, friendId } = req.body || {};
     if (!userId || !friendId) return res.status(400).json({ error: 'userId/friendId 必填' });
+    // [安全 2026-12-27 P1] 只允许删除已存在的好友关系；friendId 是发送方 raw ID，按鉴权来源命名空间化；
+    // notifyPeer=false 防 A↔B 回声循环
+    const frFrom = String((req.body as any)._fromInstance || '');
+    const frAlias = frFrom && !frFrom.startsWith('ip:') ? xlanAlias(frFrom, String(friendId)) : String(friendId);
+    if (!getFriendshipByPair(String(userId), frAlias)) return res.status(403).json({ error: '好友关系不存在，已拒绝' });
     try {
-      const r = await lanSocial.removeFriend!(userId, friendId);
+      const r = await lanSocial.removeFriend!(String(userId), frAlias, false);
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
@@ -4969,8 +5009,15 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     if (!lanAuthed(req, res)) return;
     const { groupId } = req.body || {};
     if (!groupId) return res.status(400).json({ error: 'groupId 必填' });
+    // [安全 2026-12-27 P1] 仅群主实例可通知删群；notifyPeer=false 防回声
+    const gdFrom = String((req.body as any)._fromInstance || '');
+    const gdGroup = getLanGroup(String(groupId));
+    if (!gdGroup) return res.status(404).json({ error: '群组不存在' });
+    if (gdFrom && !gdFrom.startsWith('ip:') && String(gdGroup.owner_instance || '') !== gdFrom) {
+      return res.status(403).json({ error: '只有群主实例可通知删除群组' });
+    }
     try {
-      const r = await lanSocial.deleteGroup!('', groupId);
+      const r = await lanSocial.deleteGroup!('', groupId, false);
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });
@@ -4979,8 +5026,14 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     if (!lanAuthed(req, res)) return;
     const { groupId, userId } = req.body || {};
     if (!groupId || !userId) return res.status(400).json({ error: 'groupId/userId 必填' });
+    // [安全 2026-12-27 P1] 退群者必须是已登记成员（raw/别名双匹配）；notifyPeer=false 防回声
+    const glFrom = String((req.body as any)._fromInstance || '');
+    const glMembers = getLanGroupMembers(String(groupId)) as any[];
+    const glAlias = glFrom && !glFrom.startsWith('ip:') ? xlanAlias(glFrom, String(userId)) : String(userId);
+    const glRow = glMembers.find((m) => String(m.user_id) === String(userId) || String(m.user_id) === glAlias);
+    if (!glRow) return res.status(403).json({ error: '该用户不是群成员，已拒绝' });
     try {
-      const r = await lanSocial.leaveGroup!(userId, groupId);
+      const r = await lanSocial.leaveGroup!(String(glRow.user_id), groupId, false);
       res.json(r);
     } catch (err: any) { res.status(400).json({ error: err.message }); }
   });

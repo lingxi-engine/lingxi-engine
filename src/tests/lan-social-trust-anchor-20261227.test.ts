@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   selfInstance: 'lingxi-lan-bbbbbbbbbbbb',
   peers: new Map<string, any>(),
   sendToPeer: vi.fn(async (_peer: any, _path: string, _body: any) => ({ ok: true })),
+  meshRoutes: new Map<string, string>(),
 }));
 
 vi.mock('../net/lan-discovery.js', () => ({
@@ -37,7 +38,7 @@ vi.mock('../net/lan-discovery.js', () => ({
     }
     return undefined;
   },
-  resolveMeshRouteToLanId: () => undefined,
+  resolveMeshRouteToLanId: (r: string) => mocks.meshRoutes.get(r),
 }));
 vi.mock('../net/lan-transport.js', () => ({ sendToPeer: mocks.sendToPeer }));
 vi.mock('../security/e2ee.js', () => ({
@@ -79,6 +80,7 @@ beforeEach(async () => {
   );
   mocks.selfInstance = INST_B;
   mocks.peers.clear();
+  mocks.meshRoutes.clear();
   mocks.peers.set(INST_A, { instanceId: INST_A, lanIp: IP_A, users: [] });
   mocks.peers.set(INST_X, { instanceId: INST_X, lanIp: IP_X, users: [] });
   mocks.sendToPeer.mockClear();
@@ -150,5 +152,69 @@ describe('社交层信任锚点：群主身份只认接收端注入的发送方'
     expect(g).toBeTruthy();
     expect(g.owner_instance).toBe(INST_A);
     expect((getLanGroupMembers(GROUP_ID) as any[]).length).toBe(2);
+  });
+});
+
+describe('社交层信任锚点：纵深防御 — HTTP body 自带 _meshFromInstance 不得冒充已登记实例', () => {
+  // 背景（2026-12-27 P1 复审）：trustOf() 里 _meshFromInstance 的优先级高于 _fromInstance。
+  // 修复前 index.ts lanAuthed()（HTTP 入口）没有清掉请求体自带的 _meshFromInstance，
+  // 持 LAN_SECRET 的攻击者只需在 body 里塞群主的 meshRoute，就能让 trustOf 反查出群主的 LAN ID，
+  // 从而通过 sender===owner 校验 —— 等于冒充任意已登记实例建群/拉人/调 Agent。
+  // 修复分两层：lanAuthed() delete 掉该字段（源头）；trustOf() 双字段同时出现 → 'trust-conflict' fail-closed（纵深）。
+  const MESH_A = 'mesh-route-of-A';
+
+  it('6. HTTP body 同时带 _fromInstance(攻击者) 与 _meshFromInstance(群主路由) → trust-conflict，群不落地', () => {
+    mocks.meshRoutes.set(MESH_A, INST_A); // 攻击者知道（或猜到）群主的 meshRoute，且路由已登记
+    hub.handleGroupMemberAdded({
+      groupId: GROUP_ID,
+      group: { id: GROUP_ID, name: '被冒充的群', ownerInstance: INST_A, chatMode: 'free' },
+      members,
+      addedMembers: [members[1]],
+      _fromInstance: INST_X,        // 接收端查表得出的真实发送方：攻击者 X
+      _requestIp: IP_X,
+      _meshFromInstance: MESH_A,    // 攻击者在 body 里自带的字段（修复前 lanAuthed 不会清掉）
+    });
+    expect(getLanGroup(GROUP_ID)).toBeUndefined();
+    expect(getLanGroupMembers(GROUP_ID)).toEqual([]);
+    expect((hub as any).trustOf({ _fromInstance: INST_X, _meshFromInstance: MESH_A })).toEqual({ sender: 'trust-conflict', ip: '' });
+  });
+
+  it('6b. 仅凭 _meshFromInstance（无 _fromInstance）也不能凭空建「本机为群主」的群', () => {
+    mocks.meshRoutes.set(MESH_A, INST_A);
+    hub.handleGroupMemberAdded({
+      groupId: 'langroup-mesh-self-owner',
+      group: { id: 'langroup-mesh-self-owner', name: '冒充本机群', ownerInstance: INST_B, chatMode: 'free' },
+      members,
+      addedMembers: [members[1]],
+      _meshFromInstance: MESH_A,    // 发送方被解析为 A，但 A 声称群主是本机 → 本机无此群 → 必须拒绝
+    });
+    expect(getLanGroup('langroup-mesh-self-owner')).toBeUndefined();
+  });
+
+  it('7. 正样本：合法 Mesh relay（仅 _meshFromInstance，路由已登记为群主）→ 正常落地（不误伤）', () => {
+    mocks.meshRoutes.set(MESH_A, INST_A);
+    hub.handleGroupMemberAdded({
+      groupId: GROUP_ID,
+      group: { id: GROUP_ID, name: 'relay 合法群', ownerInstance: INST_A, chatMode: 'free' },
+      members,
+      addedMembers: [members[1]],
+      _meshFromInstance: MESH_A,    // relay 分发器注入的唯一可信字段；无 _fromInstance → 不触发 conflict
+    });
+    const g = getLanGroup(GROUP_ID) as any;
+    expect(g).toBeTruthy();
+    expect(g.owner_instance).toBe(INST_A);
+    expect((hub as any).trustOf({ _meshFromInstance: MESH_A })).toEqual({ sender: INST_A, ip: '' });
+  });
+
+  it('7b. 仅 _meshFromInstance 但路由未登记 → mesh: 占位（与任何 ownerInstance 不相等）→ 拒绝', () => {
+    hub.handleGroupMemberAdded({
+      groupId: 'langroup-mesh-unregistered',
+      group: { id: 'langroup-mesh-unregistered', name: '未登记路由', ownerInstance: INST_A, chatMode: 'free' },
+      members,
+      addedMembers: [members[1]],
+      _meshFromInstance: 'mesh-unknown-route',
+    });
+    expect(getLanGroup('langroup-mesh-unregistered')).toBeUndefined();
+    expect((hub as any).trustOf({ _meshFromInstance: 'mesh-unknown-route' })).toEqual({ sender: 'mesh:mesh-unknown-route', ip: '' });
   });
 });

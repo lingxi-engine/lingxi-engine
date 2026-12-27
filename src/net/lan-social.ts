@@ -827,6 +827,12 @@ export class LanSocialHub {
   private trustOf(body: any): { sender: string; ip: string } {
     try {
       const meshFrom = String((body as any)?._meshFromInstance || '');
+      const httpFrom = String((body as any)?._fromInstance || '');
+      // [安全 2026-12-27 P1 纵深防御] 两个来源字段同时出现 = 异常状态，一律 fail-closed：
+      // 合法 Mesh relay 路径（index.ts setLanRpcHandler）只注入 _meshFromInstance、不设 _fromInstance；
+      // 合法 HTTP 路径（index.ts lanAuthed）只注入 _fromInstance 并已 delete 掉请求体自带的 _meshFromInstance。
+      // 同时出现只可能是某个调用方绕过了 lanAuthed 清理、在 HTTP body 里自带 _meshFromInstance 冒充已登记实例。
+      if (meshFrom && httpFrom) return { sender: 'trust-conflict', ip: '' };
       if (meshFrom) {
         const lanId = resolveMeshRouteToLanId(meshFrom);
         if (lanId) return { sender: lanId, ip: '' };
@@ -1223,6 +1229,10 @@ export class LanSocialHub {
   async sendHumanMessage(senderUserId: string, groupId: string, content: string): Promise<any> {
     const group = getLanGroup(groupId);
     if (!group) throw new Error('群组不存在');
+    // [安全 2026-12-27 P2] 发送者必须是群成员（防本机任意用户向任意群注入消息）
+    if (!(getLanGroupMembers(groupId) as any[]).some((m) => String(m.user_id) === String(senderUserId))) {
+      throw new Error('你不是该群成员，无法发言');
+    }
     const chatId = humanChatId(groupId);
     const sender = this.localUsers().find((u) => u.id === senderUserId);
     const msgId = `lmsg-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -1257,13 +1267,26 @@ export class LanSocialHub {
     return { ok: true, msgId };
   }
 
-  /** 收到对方的公钥交换请求：保存其公钥并回传本机公钥 */
+  /** 收到对方的公钥交换请求：保存其公钥并回传本机公钥。
+   *  [安全 2026-12-27 P1] 公钥固定（pinning）：已登记公钥拒绝覆盖，防持 LAN_SECRET 的恶意邻居
+   *  覆盖公钥后冒充该实例解密/伪造消息；重新配对需显式清除本地记录。
+   *  来源绑定：fromInstance 必须等于接收端鉴权过的发送方（trustOf），不信请求体自报。 */
   handleKeyExchange(body: any): any {
     const { fromInstance, publicKey } = body || {};
     if (!fromInstance || !publicKey) return { error: 'missing fromInstance/publicKey' };
+    const kxTrust = this.trustOf(body);
+    if (kxTrust.sender && kxTrust.sender !== String(fromInstance)) {
+      console.warn(`[LAN][Security] 拒绝 key-exchange：fromInstance ${fromInstance} 与鉴权发送方 ${kxTrust.sender} 不一致`);
+      return { error: 'key-exchange 来源校验失败' };
+    }
     try {
       const db = getDB();
       if (db) {
+        const pinned = getPeerPublicKey(db, String(fromInstance));
+        if (pinned && pinned !== String(publicKey)) {
+          console.warn(`[LAN][Security] 拒绝覆盖 ${fromInstance} 的已固定公钥（重新配对需显式确认）`);
+          return { error: 'peer public key pinned; re-pair required' };
+        }
         setPeerPublicKey(db, String(fromInstance), String(publicKey));
         return { ok: true, publicKey: getIdentityPublicKeyB64(db) };
       }
@@ -1308,6 +1331,23 @@ export class LanSocialHub {
     const gFromInst = String((body as any).fromInstance || '');
     const gSelfInst = String(getLanInstanceId());
     const gRemoteSender = !!gFromInst && gFromInst !== gSelfInst;
+    // [安全 2026-12-27 P2] 用户级成员校验 + chatId↔groupId 绑定：实例级 HMAC/relay 门禁不证明用户身份，
+    // 发送者必须是该群已登记参与者；chatId 必须是该群双聊天之一，防借群消息通道向任意会话注入。
+    const gGid = String((body as any).groupId || '');
+    if (gGid) {
+      if (!getLanGroup(gGid)) return { error: '群组不存在' };
+      const gGidNorm = gGid.replace(/^langroup-/, '');
+      const gOkChats = [humanChatId(gGid), agentChatId(gGid), humanChatId(gGidNorm), agentChatId(gGidNorm)];
+      if (!gOkChats.includes(chatId)) return { error: 'chatId 与群组不匹配' };
+      const gMembers = getLanGroupMembers(gGid) as any[];
+      const gRawSid = String(msg.senderId || '');
+      const gSenderAlias = gRemoteSender && gRawSid && !isXlanAlias(gRawSid) ? xlanAlias(gFromInst, gRawSid) : gRawSid;
+      const gIsMember = gMembers.some((m) => String(m.user_id) === gRawSid || String(m.user_id) === gSenderAlias);
+      if (!gIsMember) {
+        console.warn(`[LAN][Security] 拒绝群消息：发送者 ${gSenderAlias} 不是群 ${gGid} 成员`);
+        return { error: '发送者不是该群成员' };
+      }
+    }
     if (gRemoteSender) {
       const rawSid = String(msg.senderId || '');
       if (rawSid && !isXlanAlias(rawSid)) msg.senderId = xlanAlias(gFromInst, rawSid);
@@ -1350,6 +1390,10 @@ export class LanSocialHub {
   async postAgentTopic(senderUserId: string, groupId: string, topic: string): Promise<any> {
     const group = getLanGroup(groupId);
     if (!group) throw new Error('群组不存在');
+    // [安全 2026-12-27 P2] 发起者必须是群成员（防本机任意用户触发任意群的 Agent 编排）
+    if (!(getLanGroupMembers(groupId) as any[]).some((m) => String(m.user_id) === String(senderUserId))) {
+      throw new Error('你不是该群成员，无法发起话题');
+    }
     const chatId = agentChatId(groupId);
     const mode = (group.chat_mode as string) || 'free';
     const sender = this.localUsers().find((u) => u.id === senderUserId);
@@ -1412,6 +1456,10 @@ export class LanSocialHub {
     try {
       const group = getLanGroup(groupId);
       if (!group) return { error: '群组不存在' };
+      // [安全 2026-12-27 P1] 本机调用者必须是群主（peer 通知路径 userId='' 已由路由层校验 owner_instance）
+      if (userId && String(group.owner_instance || '') === String(getLanInstanceId()) && String((group as any).owner_user_id || '') && String((group as any).owner_user_id) !== String(userId)) {
+        return { error: '只有群主可以删除群组' };
+      }
 
       // 获取群成员中的远程实例，通知它们群组被删除
       const members = getLanGroupMembers(groupId);
@@ -1447,7 +1495,11 @@ export class LanSocialHub {
       if (!group) return { error: '群组不存在' };
 
       // 通知群内其他远程实例
-      const members = getLanGroupMembers(groupId);
+      const members = getLanGroupMembers(groupId) as any[];
+      // [安全 2026-12-27 P1] 退群者必须是该群已登记成员（防 peer 通知踢任意用户/本机越权退群）
+      if (!members.some((m) => String(m.user_id) === String(userId))) {
+        return { error: '你不是该群成员' };
+      }
       const localUser = this.localUsers().find(u => u.id === userId);
       for (const m of members) {
         if (m.user_id === userId) continue;
@@ -1922,6 +1974,10 @@ export class LanSocialHub {
     // S7: snake_case 身份行 + 实例命名空间；四元组规范私聊 ID（双侧对称）
     const remote = getLanRemoteIdentity(friendUserId) as any;
     if (!remote) throw new Error('对方不是远程好友');
+    // [安全 2026-12-27 P2] 私聊仅限好友：身份缓存存在 ≠ 好友关系（防向任意远程用户发起私聊）
+    if (!(listFriends(senderUserId) as any[]).some((f) => String(f.friendId) === String(friendUserId))) {
+      throw new Error('对方不是你的好友，无法发送私聊消息');
+    }
     const remoteInstanceId = String(remote.instance_id || '');
     const parsed = parseXlanAlias(friendUserId);
     const remoteRawId = parsed ? parsed.rawUserId : friendUserId;
@@ -1971,6 +2027,15 @@ export class LanSocialHub {
     let localTo = String(toUserId || '');
     const toParsed = parseXlanAlias(localTo);
     if (toParsed && toParsed.instanceId === getLanInstanceId()) localTo = toParsed.rawUserId;
+    // [安全 2026-12-27 P2] 私聊消息必须来自收件人的好友，且收件人是本机真实用户；
+    // 实例级鉴权不证明用户关系，防任意邻居向本机用户注入私聊/凭空建会话。
+    if (!localTo || !this.localUsers().some((u) => String(u.id) === localTo)) {
+      return { error: '收件人不是本机用户' };
+    }
+    if (!(listFriends(localTo) as any[]).some((f) => String(f.friendId) === senderAlias)) {
+      console.warn(`[LAN][Security] 拒绝私聊消息：${senderAlias} 不是 ${localTo} 的好友`);
+      return { error: '发送者不是收件人好友' };
+    }
     try {
       if (msg.content && isE2EE(msg.content)) {
         const db = getDB();

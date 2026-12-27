@@ -324,7 +324,8 @@ describe('S7-5 跨引擎私聊收发', () => {
     expect(q.some(x => x.path === '/api/lan/peer/private-message')).toBe(true);
   });
 
-  it('handlePrivateMessage：发送方别名化落库 + 规范会话 + 去重', () => {
+  it('handlePrivateMessage：发送方别名化落库 + 规范会话 + 去重', async () => {
+    await becomeFriends(); // [安全 2026-12-27] 私聊门禁要求真实好友关系，夹具先走好友握手
     const body = {
       chatId: CANONICAL, fromInstance: INST_A, fromUserId: '10001', toUserId: '10001',
       msg: { id: 'm-xlan-1', content: '来自 A 的消息', ts: 1700000000000 },
@@ -343,7 +344,8 @@ describe('S7-5 跨引擎私聊收发', () => {
     expect((getDB().prepare('SELECT COUNT(*) c FROM messages WHERE id = ?').get('m-xlan-1') as any).c).toBe(1);
   });
 
-  it('handlePrivateMessage：toUserId 为指向本实例的别名时归一', () => {
+  it('handlePrivateMessage：toUserId 为指向本实例的别名时归一', async () => {
+    await becomeFriends(); // [安全 2026-12-27] 私聊门禁要求真实好友关系，夹具先走好友握手
     const r = hub.handlePrivateMessage({
       chatId: CANONICAL, fromInstance: INST_A, fromUserId: '10001',
       toUserId: xlanAlias(INST_B, '10001'),
