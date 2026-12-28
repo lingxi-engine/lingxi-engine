@@ -165,6 +165,17 @@ if ($verBytes.Length -ge 3 -and $verBytes[0] -eq 0xEF -and $verBytes[1] -eq 0xBB
 }
 W-OK "version.txt is BOM-less ($($verBytes.Length) bytes)"
 W-OK "version.txt generated (SHA256 $($sha.Substring(0,16))...)"
+# ---------- write back to the repo (since v2.0.57) ----------
+# WHY: the generated version.txt used to go to the live site only, never back to the repo, so the three
+# tracked copies (root, web/public, deploy/site) were refreshed by hand or by one-off bump scripts that
+# only touched line 1 - sha256/size/built stayed at the previous build and CI's version-consistency test
+# went red on v2.0.57. Root version.txt is the single source of truth: refresh it from the file we just
+# generated, then let scripts/sync-version-copies.mjs fan it out byte-for-byte.
+# Runs BEFORE upload on purpose: if it fails, nothing has been published yet (safe to abort).
+Copy-Item -LiteralPath $verFile -Destination (Join-Path $RepoRoot 'version.txt') -Force
+& node (Join-Path $RepoRoot 'scripts\sync-version-copies.mjs')
+if ($LASTEXITCODE -ne 0) { W-Fail "repo version.txt copies out of sync after write-back (nothing uploaded yet)" }
+W-OK "repo version.txt refreshed: root + web/public + deploy/site"
 
 # ---------- 5.5 install scripts (version drift root cause fix) ----------
 # install.sh used to hardcode VERSION="2.0.23" and lived only on the server,

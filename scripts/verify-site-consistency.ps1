@@ -15,9 +15,11 @@
 #   4. site/install.sh INSIDE the tarball == served /install.sh (SHA256)
 #   5. BUILD-INFO.json INSIDE the tarball version == site version
 #   6. package.json INSIDE the tarball version == site version
-#   7. /download.html advertises the site version, links to the versioned archive, and has no
+#   7. /download.html advertises the site version, links ONLY to the canonical
+#      /public/lingxi-engine.tar.gz (never a versioned lingxi-engine-vX.Y.Z.tar.gz name), and has no
 #      stale engine version strings (found live: page said 2.0.23 while the site served 2.0.28)
-#   8. /public/lingxi-engine-<ver>.tar.gz exists and is byte-identical to the release artifact
+#   8. if a versioned copy /public/lingxi-engine-<ver>.tar.gz is served at all, it is byte-identical
+#      to the release artifact (optional under the canonical-name contract: 404 is the expected state)
 #      (found live: v2.0.26/27/28 copies were missing, so the page's own link 404'd)
 #   9. /install.ps1 is served and still points at the generic tarball
 #
@@ -139,15 +141,23 @@ try {
         else { OK "no stale engine version strings on the download page" }
         if ($html -match '/public/version\.txt') { OK "download page reads /public/version.txt at runtime" }
         else { BAD "download page has no runtime version lookup - it will drift on every release" }
-        if ($html -match "lingxi-engine-v$([regex]::Escape($siteVer))\.tar\.gz") { OK "download page links to the versioned archive" }
-        else { BAD "download page does not link to lingxi-engine-v$siteVer.tar.gz" }
+        # 2026-12-28: contract flipped (locked by src/tests/version-consistency.test.ts): pages must link to the
+        # canonical /public/lingxi-engine.tar.gz (what install.sh downloads; always present on the server) and must
+        # NOT link to a versioned archive (the server never had lingxi-engine-vX.Y.Z.tar.gz -> 404, see v2.0.46).
+        if ($html -match 'id="dl-src"\s+href="/public/lingxi-engine\.tar\.gz"') { OK "download page links to the canonical /public/lingxi-engine.tar.gz" }
+        else { BAD "download page main button does not link to the canonical /public/lingxi-engine.tar.gz" }
+        if ($html -match '(?:href|src)=["''][^"'']*lingxi-engine-v\d+\.\d+\.\d+\.tar\.gz') { BAD "download page links to a versioned archive (lingxi-engine-vX.Y.Z.tar.gz 404s on the server)" }
+        else { OK "download page has no versioned-archive link" }
     } catch {
         BAD "cannot fetch /download.html: $($_.Exception.Message)"
     }
 
-    HEAD "8. versioned archive copy is reachable and identical to the release artifact"
+    HEAD "8. versioned archive copy (optional): if served, identical to the release artifact"
+    # 2026-12-28: under the canonical-name contract the versioned copy is optional - a 404 is the expected
+    # state (the server never had lingxi-engine-vX.Y.Z.tar.gz). Only a served-but-different copy is a real
+    # inconsistency (a stale versioned archive uploaded by hand). Step 2 already verifies the canonical tarball.
+    $verTar = Join-Path $tmp 'lingxi-engine-versioned.tar.gz'
     try {
-        $verTar = Join-Path $tmp 'lingxi-engine-versioned.tar.gz'
         (New-Object System.Net.WebClient).DownloadFile("$SiteUrl/public/lingxi-engine-v$siteVer.tar.gz", $verTar)
         $verSha = Get-Sha256 $verTar
         Write-Host "     /public/lingxi-engine-v$siteVer.tar.gz SHA256 $verSha"
@@ -155,7 +165,7 @@ try {
         elseif ($declared) { BAD "versioned archive copy differs from the release artifact ($verSha vs $declared)" }
         else { OK "versioned archive copy exists (no declared SHA to compare)" }
     } catch {
-        BAD "download page link would 404: /public/lingxi-engine-v$siteVer.tar.gz is not served"
+        OK "no versioned archive copy served (expected under the canonical-name contract; 404 is fine)"
     }
 
     HEAD "9. install.ps1 (Windows entry point) is served"
