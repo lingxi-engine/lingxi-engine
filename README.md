@@ -155,7 +155,7 @@ index.ts (4468 行)                    ← HTTP + WebSocket 主入口
 > 部署目录里的本地改动可能被覆盖回旧版——这是「工作区被拽回旧版本」的成因。
 > `.env` 会被检测并跳过，`data/` 不受影响。
 >
-> 📌 **升级地址以线上脚本里的 `$TarballUrl` 为唯一权威**（`site/install.ps1:32`）。当前官方入口是 `https://www.lingxi-engine.com/public/lingxi-engine.tar.gz`（实测 HTTP 200）。`http://<SERVER_IP>:8080/public/lingxi-engine.tar.gz` 只在你自己维护该服务器 `public/` 目录时才成立——`47.93.157.83:8080` 上的那份镜像实测停留在 **2.0.32**，而官网已是 **2.0.57**，别再指向它。线上只存在规范名 `lingxi-engine.tar.gz`（及与线上版本一致的 `lingxi-engine-v<ver>.tar.gz`）；带本地新版本号的版本化文件名（如 `lingxi-engine-v2.0.57.tar.gz`）在线上是 404。
+> 📌 **升级地址以线上脚本里的 `$TarballUrl` 为唯一权威**（`site/install.ps1:32`）。当前官方入口是 `https://www.lingxi-engine.com/public/lingxi-engine.tar.gz`（实测 HTTP 200）。`http://<SERVER_IP>:8080/public/lingxi-engine.tar.gz` 只在你自己维护该服务器 `public/` 目录时才成立——`47.93.157.83:8080` 上的那份镜像实测停留在 **2.0.32**，而官网已是 **2.0.57**，别再指向它。线上规范名是 `lingxi-engine.tar.gz`；同时存在一份与当前发布版**字节一致**的归档副本 `lingxi-engine-v<ver>.tar.gz`（2026-12-28 实测：`lingxi-engine-v2.0.57.tar.gz` HTTP 200，SHA256 与 `version.txt` 声明一致）。任何 `lingxi-` / `lingxi-<ver>` 短名的包都不存在（实测 404）——命令行里别省掉 `-engine`。
 
 ### 版本对齐检查
 
@@ -170,7 +170,7 @@ powershell -ExecutionPolicy Bypass -File scripts/publish-site.ps1 -CheckOnly
 [INFO] local version: 2.0.25 (commit 37c0eec)
 [INFO] live version: 2.0.23
 [WARN] VERSION DRIFT: local 2.0.25 vs live 2.0.23
-[WARN] -> users running irm http://<SERVER_IP>:8080/install.ps1 | iex will install the stale 2.0.23
+[WARN] -> users running irm https://www.lingxi-engine.com/install.ps1 | iex will install the stale 2.0.23
 ```
 
 ### 发布到官网
@@ -180,7 +180,7 @@ powershell -ExecutionPolicy Bypass -File scripts/publish-site.ps1 -CheckOnly
 powershell -ExecutionPolicy Bypass -File scripts/publish-site.ps1 -Method manual
 
 # 2) 有 SSH 访问：打包 + 上传 + 自动自检
-$env:LINGXI_DEPLOY_HOST = '<SERVER_IP>'
+$env:LINGXI_DEPLOY_HOST = '<你的public服务器>'
 $env:LINGXI_DEPLOY_USER = '<你的用户名>'
 $env:LINGXI_DEPLOY_PATH = '/var/www/lingxi/public'
 powershell -ExecutionPolicy Bypass -File scripts/publish-site.ps1 -Method scp
@@ -190,7 +190,7 @@ powershell -ExecutionPolicy Bypass -File scripts/publish-site.ps1 -Method scp
 
 | 变量 | 说明 |
 | --- | --- |
-| `LINGXI_DEPLOY_HOST` | 服务器地址（默认 `<SERVER_IP>`） |
+| `LINGXI_DEPLOY_HOST` | 拥有 `public/` 目录的服务器地址。**无默认值**，仅真实上传（`-Method scp/ftp`）时需要；`-CheckOnly` / `-Method manual` 不需要 |
 | `LINGXI_DEPLOY_USER` | SSH / FTP 用户名 |
 | `LINGXI_DEPLOY_PORT` | SSH 端口（默认 `22`） |
 | `LINGXI_DEPLOY_PATH` | 服务器上 `public/` 的绝对路径 |
