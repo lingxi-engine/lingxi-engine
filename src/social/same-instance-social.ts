@@ -131,7 +131,10 @@ export function createSameInstanceGroup(
   name: string,
   memberNumericIds: number[],
   allUsers: SocialUserRow[],
-): { ok: true; groupId: string; chatId: string; name: string; memberCount: number; mode: 'server' } | null {
+  // FIX-20261228-social-consent: 只有 directAddNids 里的数字 ID 才直接入群（用户显式开启「允许被拉群」）；
+  // 其余成员经 invitedMembers 返回，由调用方落「待接受」邀请。缺省为空 = 仅群主入群（fail-closed）。
+  opts: { directAddNids?: number[] } = {},
+): { ok: true; groupId: string; chatId: string; name: string; memberCount: number; mode: 'server'; invitedMembers: SocialUserRow[] } | null {
   const ownerNid = Number(ownerUser.numeric_id);
   if (!Number.isFinite(ownerNid)) return null;
   const wanted = new Set<number>([ownerNid]);
@@ -151,9 +154,14 @@ export function createSameInstanceGroup(
 
   const chatId = `team-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   try { deps.createChat(chatId, 'group', undefined, String(name || '群聊').slice(0, 60)); } catch { return null; }
+  const directSet = new Set<number>((opts.directAddNids || []).map(Number).filter((n) => Number.isFinite(n)));
+  const invitedMembers: SocialUserRow[] = [];
+  let joined = 0;
   for (const m of members) {
-    const role = Number(m.numeric_id) === ownerNid ? 'owner' : 'member';
-    try { deps.addParticipant(`p-${chatId}-${String(m.numeric_id)}`, chatId, String(m.id), undefined, role); } catch { /* ignore */ }
+    const isOwner = Number(m.numeric_id) === ownerNid;
+    if (!isOwner && !directSet.has(Number(m.numeric_id))) { invitedMembers.push(m); continue; }
+    const role = isOwner ? 'owner' : 'member';
+    try { deps.addParticipant(`p-${chatId}-${String(m.numeric_id)}`, chatId, String(m.id), undefined, role); joined++; } catch { /* ignore */ }
   }
-  return { ok: true, groupId: chatId, chatId, name: String(name || '群聊'), memberCount: members.length, mode: 'server' };
+  return { ok: true, groupId: chatId, chatId, name: String(name || '群聊'), memberCount: joined, mode: 'server', invitedMembers };
 }

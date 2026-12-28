@@ -5,72 +5,126 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="shortcut icon" href="/favicon.ico">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>灵犀引擎 - 本地优先的多模型 AI 协作工作台</title>
-<meta name="description" content="灵犀引擎是一个跑在本机的多模型 AI 工作台。本地优先，数据不出本机，开源免费。也可以一条命令部署到你自己的云服务器，随时随地访问。">
+<meta name="description" content="灵犀引擎是一个跑在本机的多模型 AI 工作台。本地优先，数据不出本机，社交隐私默认全关，开源免费。也可以一条命令部署到你自己的云服务器，随时随地访问。">
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
-:root { --dark: #0d1117; --gray: #161b22; --card: #21262d; --text: #c9d1d9; --muted: #8b949e; --accent: #58a6ff; --green: #3fb950; --border: #30363d; }
-body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: var(--dark); color: var(--text); line-height: 1.6; }
+:root {
+  --dark: #0d1117; --gray: #161b22; --card: #21262d; --text: #c9d1d9; --muted: #8b949e;
+  --accent: #58a6ff; --accent2: #a371f7; --green: #3fb950; --border: #30363d; --glow: rgba(88,166,255,.18);
+}
+html { scroll-behavior: smooth; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; background: var(--dark); color: var(--text); line-height: 1.6; -webkit-font-smoothing: antialiased; }
+body::before { content: ''; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background: radial-gradient(900px 420px at 15% -5%, var(--glow), transparent 60%), radial-gradient(700px 380px at 90% 10%, rgba(163,113,247,.12), transparent 60%); }
 a { text-decoration: none; color: inherit; }
-.container { max-width: 1200px; margin: 0 auto; padding: 0 24px; }
-.header { border-bottom: 1px solid var(--border); padding: 14px 0; position: sticky; top: 0; background: rgba(13,17,23,.95); backdrop-filter: blur(8px); z-index: 100; }
-.header .container { display: flex; justify-content: space-between; align-items: center; }
-.logo { font-size: 20px; font-weight: 700; color: var(--accent); display: flex; align-items: center; gap: 8px; }
-.logo span { color: var(--text); }
-.nav { display: flex; gap: 24px; align-items: center; }
-.nav a { color: var(--text); font-size: 14px; transition: color .2s; }
+.container { max-width: 1180px; margin: 0 auto; padding: 0 24px; position: relative; z-index: 1; }
+code, .mono { font-family: 'SF Mono', Consolas, 'Cascadia Code', monospace; }
+
+/* header */
+.header { border-bottom: 1px solid var(--border); padding: 14px 0; position: sticky; top: 0; background: rgba(13,17,23,.88); backdrop-filter: blur(10px); z-index: 100; }
+.header .container { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.logo { font-size: 20px; font-weight: 700; color: var(--accent); display: flex; align-items: center; gap: 10px; }
+.logo .mark { width: 30px; height: 30px; border-radius: 8px; display: inline-grid; place-items: center; background: linear-gradient(135deg, #1f6feb, #8957e5); color: #fff; font-size: 15px; font-weight: 800; box-shadow: 0 0 0 1px rgba(255,255,255,.08) inset, 0 6px 18px rgba(88,166,255,.25); }
+.logo span.v { color: var(--text); font-weight: 500; font-size: 13px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--gray); }
+.nav { display: flex; gap: 22px; align-items: center; font-size: 14px; }
+.nav a { color: var(--text); transition: color .2s; }
 .nav a:hover { color: var(--accent); }
-.nav .btn-primary { background: var(--accent); color: white !important; padding: 8px 16px; border-radius: 6px; }
+.nav .btn-primary { background: var(--accent); color: #fff !important; padding: 8px 16px; border-radius: 8px; font-weight: 600; }
 .nav .btn-primary:hover { background: #79b8ff; }
-.hero { padding: 80px 0 60px; text-align: center; }
-.hero .version { display: inline-block; background: #1f6feb22; color: #58a6ff; padding: 6px 14px; border-radius: 20px; font-size: 13px; font-weight: 600; margin-bottom: 20px; border: 1px solid #1f6feb44; }
-.hero h1 { font-size: 44px; font-weight: 800; line-height: 1.15; margin-bottom: 18px; background: linear-gradient(135deg, #fff 0%, #c9d1d9 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
-.hero .subtitle { font-size: 19px; color: var(--muted); max-width: 700px; margin: 0 auto 32px; line-height: 1.55; }
-.hero .actions { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
-.btn { display: inline-flex; align-items: center; gap: 8px; padding: 13px 26px; border-radius: 8px; font-size: 15px; font-weight: 600; transition: all .2s; }
-.btn-primary { background: var(--green); color: white; border: 1px solid var(--green); }
+
+/* hero */
+.hero { padding: 76px 0 56px; position: relative; }
+.hero .grid { display: grid; grid-template-columns: 1.05fr .95fr; gap: 48px; align-items: center; }
+.pill { display: inline-flex; align-items: center; gap: 8px; background: #1f6feb1a; color: var(--accent); padding: 6px 14px; border-radius: 999px; font-size: 13px; font-weight: 600; border: 1px solid #1f6feb44; margin-bottom: 22px; }
+.pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 4px rgba(63,185,80,.18); }
+.hero h1 { font-size: 46px; font-weight: 800; line-height: 1.12; letter-spacing: -.5px; margin-bottom: 18px; background: linear-gradient(135deg, #fff 0%, #c9d1d9 55%, #8b949e 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
+.hero h1 em { font-style: normal; background: linear-gradient(90deg, #58a6ff, #a371f7); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
+.hero .subtitle { font-size: 18px; color: var(--muted); line-height: 1.6; margin-bottom: 14px; }
+.hero .note { font-size: 13px; color: var(--muted); border-left: 2px solid var(--border); padding-left: 12px; margin: 6px 0 28px; }
+.hero .note strong { color: var(--text); }
+.actions { display: flex; gap: 12px; flex-wrap: wrap; }
+.btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 24px; border-radius: 10px; font-size: 15px; font-weight: 600; transition: all .2s; border: 1px solid transparent; }
+.btn-primary { background: var(--green); color: #fff; border-color: var(--green); box-shadow: 0 8px 24px rgba(63,185,80,.22); }
 .btn-primary:hover { background: #2f9e44; transform: translateY(-1px); }
-.btn-secondary { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+.btn-secondary { background: var(--card); color: var(--text); border-color: var(--border); }
 .btn-secondary:hover { border-color: var(--accent); color: var(--accent); }
-.features { padding: 60px 0; }
-.features .section-title { font-size: 26px; font-weight: 700; margin-bottom: 40px; text-align: center; }
-.features .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
-.features .card { background: var(--gray); border: 1px solid var(--border); border-radius: 12px; padding: 26px; transition: transform .2s, border-color .2s; }
-.features .card:hover { transform: translateY(-4px); border-color: var(--accent); }
-.features .card .icon { font-size: 28px; margin-bottom: 14px; }
-.features .card h3 { font-size: 17px; font-weight: 600; margin-bottom: 10px; }
-.features .card p { color: var(--muted); font-size: 14px; }
-/* ══ 云端自主部署区块 ══ */
-.deploy { padding: 60px 0; background: var(--gray); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
-.deploy .section-title { font-size: 26px; font-weight: 700; margin-bottom: 16px; text-align: center; }
-.deploy .lead { color: var(--muted); max-width: 780px; margin: 0 auto 36px; text-align: center; font-size: 15px; }
-.deploy .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
-.deploy .step { background: var(--dark); border: 1px solid var(--border); border-radius: 12px; padding: 24px; }
-.deploy .step .num { display: inline-flex; width: 28px; height: 28px; border-radius: 50%; background: #1f6feb33; color: var(--accent); font-weight: 700; align-items: center; justify-content: center; margin-bottom: 12px; border: 1px solid #1f6feb55; font-size: 14px; }
-.deploy .step h3 { font-size: 16px; font-weight: 600; margin-bottom: 8px; }
-.deploy .step p { color: var(--muted); font-size: 13.5px; }
-.deploy .cmd { display: block; background: #0a0e14; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-family: 'SF Mono', Consolas, monospace; font-size: 12px; color: #7ee787; word-break: break-all; margin: 10px 0; line-height: 1.5; }
-.deploy .more { text-align: center; margin-top: 32px; display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
-.deploy .note { text-align: center; color: var(--muted); font-size: 13px; margin-top: 20px; }
-.deploy .note a { color: var(--accent); }
+
+/* mock chat (pure CSS) */
+.mock { background: linear-gradient(180deg, #161b22, #0d1117); border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 30px 80px rgba(0,0,0,.45), 0 0 0 1px rgba(255,255,255,.03) inset; overflow: hidden; }
+.mock .bar { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+.mock .bar i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.mock .bar .mode { margin-left: auto; padding: 2px 10px; border-radius: 999px; background: #a371f71a; color: #a371f7; border: 1px solid #a371f744; font-weight: 600; }
+.mock .body { padding: 18px; display: grid; gap: 12px; }
+.msg { max-width: 88%; padding: 10px 14px; border-radius: 12px; font-size: 13.5px; line-height: 1.5; border: 1px solid var(--border); }
+.msg .who { font-size: 11px; font-weight: 700; margin-bottom: 4px; letter-spacing: .3px; }
+.msg.a { background: #1f6feb1a; border-color: #1f6feb44; }
+.msg.a .who { color: var(--accent); }
+.msg.b { background: #a371f71a; border-color: #a371f744; justify-self: end; }
+.msg.b .who { color: #a371f7; }
+.msg.c { background: #2386361a; border-color: #2ea04355; }
+.msg.c .who { color: var(--green); }
+.mock .foot { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+.mock .foot .lock { margin-left: auto; color: var(--green); font-weight: 600; }
+
+/* what's new */
+.whatsnew { padding: 0 0 10px; }
+.whatsnew .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.chip { display: flex; gap: 12px; align-items: flex-start; background: var(--gray); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; font-size: 13.5px; color: var(--muted); }
+.chip b { color: var(--text); display: block; font-size: 14px; margin-bottom: 2px; }
+.chip .ic { font-size: 20px; line-height: 1; }
+
+/* features */
+.features { padding: 64px 0 40px; }
+.section-title { font-size: 28px; font-weight: 700; text-align: center; letter-spacing: -.3px; }
+.section-sub { text-align: center; color: var(--muted); margin: 8px auto 40px; max-width: 640px; font-size: 15px; }
+.features .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+.card { background: var(--gray); border: 1px solid var(--border); border-radius: 14px; padding: 26px; transition: transform .2s, border-color .2s, box-shadow .2s; }
+.card:hover { transform: translateY(-4px); border-color: var(--accent); box-shadow: 0 16px 40px rgba(0,0,0,.35); }
+.card .icon { width: 44px; height: 44px; border-radius: 10px; display: grid; place-items: center; font-size: 22px; background: #0d1117; border: 1px solid var(--border); margin-bottom: 16px; }
+.card h3 { font-size: 17px; font-weight: 600; margin-bottom: 8px; }
+.card p { color: var(--muted); font-size: 14px; }
+.card .tag { display: inline-block; margin-top: 12px; font-size: 11px; font-weight: 700; color: var(--green); background: #2386361a; border: 1px solid #2ea04355; padding: 2px 8px; border-radius: 999px; }
+
+/* deploy */
+.deploy { padding: 64px 0; background: linear-gradient(180deg, #11161d, #0d1117); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.deploy .lead { color: var(--muted); max-width: 780px; margin: 8px auto 36px; text-align: center; font-size: 15px; }
+.steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+.step { background: var(--dark); border: 1px solid var(--border); border-radius: 14px; padding: 24px; position: relative; }
+.step .num { display: inline-grid; width: 30px; height: 30px; border-radius: 50%; background: #1f6feb33; color: var(--accent); font-weight: 700; place-items: center; margin-bottom: 12px; border: 1px solid #1f6feb55; font-size: 14px; }
+.step h3 { font-size: 16px; font-weight: 600; margin-bottom: 8px; }
+.step p { color: var(--muted); font-size: 13.5px; }
+.cmd { position: relative; display: block; background: #0a0e14; border: 1px solid var(--border); border-radius: 10px; padding: 12px 44px 12px 14px; font-family: 'SF Mono', Consolas, monospace; font-size: 12px; color: #7ee787; word-break: break-all; margin: 10px 0; line-height: 1.5; }
+.copy { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: transparent; border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 3px 8px; font-size: 11px; cursor: pointer; }
+.copy:hover { color: var(--accent); border-color: var(--accent); }
+.more { text-align: center; margin-top: 32px; display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+.note { text-align: center; color: var(--muted); font-size: 13px; margin-top: 20px; }
+.note a { color: var(--accent); }
+
+/* cta */
 .cta { padding: 80px 0; text-align: center; }
-.cta h2 { font-size: 32px; font-weight: 700; margin-bottom: 14px; }
+.cta h2 { font-size: 34px; font-weight: 700; margin-bottom: 14px; letter-spacing: -.4px; }
 .cta p { color: var(--muted); font-size: 16px; margin-bottom: 28px; }
-.cta .actions { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
-.footer { border-top: 1px solid var(--border); padding: 40px 0; }
-.footer .container { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 24px; }
+.cta .actions { justify-content: center; }
+
+/* footer */
+.footer { border-top: 1px solid var(--border); padding: 44px 0 32px; }
+.footer .container { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 28px; }
 .footer .col h4 { font-size: 14px; font-weight: 600; margin-bottom: 14px; color: var(--text); }
 .footer .col a { display: block; color: var(--muted); font-size: 13px; margin-bottom: 8px; transition: color .2s; }
 .footer .col a:hover { color: var(--accent); }
+.footer .col p { color: var(--muted); font-size: 13px; max-width: 360px; }
 .footer .bottom { border-top: 1px solid var(--border); margin-top: 32px; padding-top: 24px; color: var(--muted); font-size: 13px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; width: 100%; }
-@media (max-width: 900px) {
-  .header .container { flex-wrap: wrap; gap: 10px; }
-  .nav { gap: 14px; flex-wrap: wrap; }
-  .hero { padding: 52px 0 44px; }
-  .hero h1 { font-size: 32px; }
-  .hero .subtitle { font-size: 16px; }
-  .features .grid, .deploy .steps { grid-template-columns: 1fr; }
+
+@media (max-width: 960px) {
+  .hero .grid { grid-template-columns: 1fr; gap: 36px; }
+  .hero { padding: 48px 0 40px; }
+  .hero h1 { font-size: 34px; }
+  .whatsnew .row, .features .grid, .steps { grid-template-columns: 1fr; }
+  .header .container { flex-wrap: wrap; }
+  .nav { gap: 14px; flex-wrap: wrap; font-size: 13px; }
   .cta h2 { font-size: 26px; }
 }
 </style>
@@ -78,7 +132,7 @@ a { text-decoration: none; color: inherit; }
 <body>
 <div class="header">
   <div class="container">
-    <a href="/" class="logo">灵犀引擎<span>v2.0.56</span></a>
+    <a href="/" class="logo"><span class="mark">灵</span>灵犀引擎<span class="v">v2.0.57</span></a>
     <nav class="nav">
       <a href="/#features">核心能力</a>
       <a href="/download.html">下载</a>
@@ -89,22 +143,48 @@ a { text-decoration: none; color: inherit; }
     </nav>
   </div>
 </div>
+
 <section class="hero">
   <div class="container">
-    <span class="version">当前版本 v2.0.56 · 2026-12-22</span>
-    <h1>把多家大模型<br>装进你自己的机器</h1>
-    <p class="subtitle">灵犀引擎是一个本地优先的多模型 AI 工作台。接上你自己的模型 API Key，让多个 AI 在同一个会话里讨论、辩论、分工干活。装在自己电脑，或部署到你自己的云服务器，都可以。</p>
-    <p class="subtitle" style="font-size:13px;color:var(--muted);margin-top:10px">数据归属说明：无论是<strong>本地版</strong>（装在自己电脑）还是<strong>自部署版</strong>（装在你自己的云服务器），对话、文件、索引全部留在你自己的设备上，不上传。官网只提供下载与介绍，不托管你的数据。</p>
-    <div class="actions">
-      <a href="/download.html" class="btn btn-primary">立即下载</a>
-      <a href="/#deploy" class="btn btn-secondary">☁️ 云端自主部署</a>
-      <a href="https://github.com/lingxi-engine/lingxi-engine" class="btn btn-secondary">⭐ 查看源码</a>
+    <div class="grid">
+      <div>
+        <span class="pill"><span class="dot"></span>v2.0.57 · 2026-12-28 · 社交隐私默认全关</span>
+        <h1>把多家大模型<br><em>装进你自己的机器</em></h1>
+        <p class="subtitle">灵犀引擎是一个本地优先的多模型 AI 工作台。接上你自己的模型 API Key，让多个 AI 在同一个会话里讨论、辩论、分工干活。装在自己电脑，或部署到你自己的云服务器，都可以。</p>
+        <p class="note">数据归属说明：无论是<strong>本地版</strong>（装在自己电脑）还是<strong>自部署版</strong>（装在你自己的云服务器），对话、文件、索引全部留在你自己的设备上，不上传。官网只提供下载与介绍，不托管你的数据。</p>
+        <div class="actions">
+          <a href="/download.html" class="btn btn-primary">立即下载</a>
+          <a href="/#deploy" class="btn btn-secondary">☁️ 云端自主部署</a>
+          <a href="https://github.com/lingxi-engine/lingxi-engine" class="btn btn-secondary">⭐ 查看源码</a>
+        </div>
+      </div>
+      <div class="mock" aria-hidden="true">
+        <div class="bar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i>&nbsp;灵犀引擎 · 本机 localhost:3456<span class="mode">辩论模式</span></div>
+        <div class="body">
+          <div class="msg a"><div class="who">GLM · 立方</div>这个方案的问题在授权层是 fail-open：缺上下文就放行，等于把默认拒绝写成了默认信任。</div>
+          <div class="msg b"><div class="who">DeepSeek · 扁鹊</div>不同意。真正的硬伤是本机主人豁免——它让「好友 + 授权才能用」的模型在同一个实例上整体失效。</div>
+          <div class="msg c"><div class="who">主持 · 灵犀</div>两方都指向同一处：删掉豁免、邀请改为同意制、隐私默认全关。v2.0.57 已落地。</div>
+        </div>
+        <div class="foot">🔒 端到端留在本机<span class="lock">数据不出机器</span></div>
+      </div>
     </div>
   </div>
 </section>
+
+<section class="whatsnew">
+  <div class="container">
+    <div class="row">
+      <div class="chip"><span class="ic">🔒</span><div><b>隐私设置默认全关</b>好友申请需确认、被拉群需本人同意，不再默认放行</div></div>
+      <div class="chip"><span class="ic">🤝</span><div><b>邀请一律同意制</b>建群只含创建者；接受后双落库、幂等；拒绝不落任何数据</div></div>
+      <div class="chip"><span class="ic">🧾</span><div><b>LAN 签名绑定实例</b>X-LingXi-From 参与验签，改头冒充其它引擎必失败</div></div>
+    </div>
+  </div>
+</section>
+
 <section class="features" id="features">
   <div class="container">
     <h2 class="section-title">核心能力</h2>
+    <p class="section-sub">一个工作台，聚合多家模型；数据、社交、工具执行都在你自己的机器上完成。</p>
     <div class="grid">
       <div class="card">
         <div class="icon">🧩</div>
@@ -115,6 +195,7 @@ a { text-decoration: none; color: inherit; }
         <div class="icon">🔒</div>
         <h3>本地优先</h3>
         <p>引擎装在你自己的电脑上运行，对话、文件、索引全在本地。只有你主动发起的那次请求会离开机器。</p>
+        <span class="tag">数据不出本机</span>
       </div>
       <div class="card">
         <div class="icon">🛠️</div>
@@ -124,7 +205,8 @@ a { text-decoration: none; color: inherit; }
       <div class="card">
         <div class="icon">👥</div>
         <h3>多 AI 群聊协作</h3>
-        <p>自由、路由、辩论、链式、圆桌、投票、头脑风暴 —— 七种协作模式，让模型互相辩论或投票出结论。</p>
+        <p>自由、路由、辩论、链式、圆桌、投票、头脑风暴 —— 七种协作模式，让模型互相辩论或投票出结论。成员邀请需本人同意。</p>
+        <span class="tag">v2.0.57 同意制</span>
       </div>
       <div class="card">
         <div class="icon">📁</div>
@@ -139,6 +221,7 @@ a { text-decoration: none; color: inherit; }
     </div>
   </div>
 </section>
+
 <section class="deploy" id="deploy">
   <div class="container">
     <h2 class="section-title">☁️ 部署到你自己的云服务器</h2>
@@ -153,7 +236,7 @@ a { text-decoration: none; color: inherit; }
         <span class="num">2</span>
         <h3>一条命令安装</h3>
         <p>SSH 登录服务器后执行：</p>
-        <code class="cmd">curl -fsSL https://www.lingxi-engine.com/install.sh | bash</code>
+        <code class="cmd" id="cmd1">curl -fsSL https://www.lingxi-engine.com/install.sh | bash<button class="copy" type="button" data-copy="curl -fsSL https://www.lingxi-engine.com/install.sh | bash">复制</button></code>
         <p>自动安装 Node.js 与全部依赖，部署到 /opt 目录并由 PM2 托管、开机自启。</p>
       </div>
       <div class="step">
@@ -169,21 +252,24 @@ a { text-decoration: none; color: inherit; }
     <p class="note">安装脚本开源可审计：<a href="/install.sh">install.sh</a> · 完整手动步骤见<a href="/download.html#deploy-linux">下载页</a></p>
   </div>
 </section>
+
 <section class="cta">
   <div class="container">
     <h2>把 AI 装进自己手里</h2>
-    <p>一条命令安装，五分钟跑通第一个会话。数据留在你自己的设备上。</p>
+    <p>一条命令安装，五分钟跑通第一个会话。数据留在你自己的设备上，社交访问由你说了算。</p>
     <div class="actions">
       <a href="/download.html" class="btn btn-primary">立即下载</a>
       <a href="/#deploy" class="btn btn-secondary">云端部署指南</a>
+      <a href="/changelog.html" class="btn btn-secondary">v2.0.57 更新日志</a>
     </div>
   </div>
 </section>
+
 <footer class="footer">
   <div class="container">
     <div class="col">
       <h4>灵犀引擎</h4>
-      <p style="color:var(--muted);font-size:13px;">本地优先的多模型 AI 协作工作台。聚合多家大模型，支持 Agent 工具执行与多 AI 群聊协作，数据留在你自己的设备上。</p>
+      <p>本地优先的多模型 AI 协作工作台。聚合多家大模型，支持 Agent 工具执行与多 AI 群聊协作，数据留在你自己的设备上。</p>
     </div>
     <div class="col">
       <h4>产品</h4>
@@ -201,11 +287,17 @@ a { text-decoration: none; color: inherit; }
       <a href="https://github.com/lingxi-engine/lingxi-engine">GitHub</a>
     </div>
     <div class="bottom">
-      <span>© v2.0.56 灵犀引擎 · 免费开源</span>
-      <span>构建于 2026-12-22</span>
+      <span>当前版本 v2.0.57 · © v2.0.57 灵犀引擎 · 免费开源</span>
+      <span>构建于 2026-12-28</span>
     </div>
   </div>
 </footer>
-<script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js')}</script>
+<script>
+if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js'); }
+document.querySelectorAll('.copy').forEach(function (b) { b.addEventListener('click', function () {
+  var t = b.getAttribute('data-copy');
+  if (navigator.clipboard) { navigator.clipboard.writeText(t).then(function () { b.textContent = '已复制'; setTimeout(function () { b.textContent = '复制'; }, 1500); }); }
+}); });
+</script>
 </body>
 </html>

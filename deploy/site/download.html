@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>下载部署 · 灵犀引擎 v2.0.56</title>
+<title>下载部署 · 灵犀引擎 v2.0.57</title>
 <style>
   :root{--bg:#0b0f1a;--card:#151d2e;--card2:#1a2338;--line:#24304a;--text:#e6eaf2;--muted:#8b96ad;--brand:#7c5cfc;--brand2:#4a9eff;--green:#4ade80;--amber:#fbbf24}
   *{margin:0;padding:0;box-sizing:border-box}
@@ -64,7 +64,7 @@
 <body>
 <div class="wrap">
   <a class="back" href="/">← 返回首页</a>
-  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.56</span></h1>
+  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.57</span></h1>
   <p class="sub">本地优先的 AI 助手平台 · Windows / Linux / macOS 三端一行命令部署 · 手机遥控同一账号</p>
 
   <div class="detect" id="detectBar"><span class="dot"></span><span id="detectText">正在识别你的操作系统…</span></div>
@@ -219,7 +219,7 @@
   <div class="card">
     <h2>🐍 源码包（全平台通用）</h2>
     <p>完整源码，解压后 npm install 即可运行，适用于所有平台、二次开发与离线部署。</p>
-    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.56</span></a>
+    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.57</span></a>
     <a class="btn btn-ghost" href="/public/lingxi-engine.tar.gz" download>⬇ 最新版（通用名）</a>
   </div>
 
@@ -262,7 +262,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
 
       <h3>安装后验证</h3>
       <pre id="health-pre">curl http://localhost:3456/api/health
-# 期望返回 {"ok":true,"version":"2.0.56","agents":11,...}</pre>
+# 期望返回 {"ok":true,"version":"2.0.57","agents":11,...}</pre>
 
       <h3>手动部署（不用脚本）</h3>
       <p>完整手动步骤（Node 安装 → tarball 解压 → .env 配置 → npm install → PM2/systemd 托管）参考 <span class="ic">install.sh</span> 内的安装逻辑；Linux 桌面还可选 deb / AppImage 安装包（构建脚本在仓库 <span class="ic">linux_packaging/</span> 目录）。</p>
@@ -307,6 +307,12 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
       A：能。按 Linux 方式安装，Windows 浏览器直接访问 localhost:3456 即可。</p>
     </div>
   </details>
+
+<!-- v2.0.57：社交隐私默认全关 + 好友/群邀请同意制 + LAN 签名绑定发送方实例 ID -->
+<section class="card" id="v252">
+<h2>🛡️ v2.0.57 变更：社交授权加固 —— 隐私默认全关，好友申请 / 群邀请一律同意制</h2>
+<p>新增用户隐私设置（<code>allowStrangerFriend</code> / <code>allowGroupPull</code>，<b>默认全关</b>）：好友申请不再自动通过；建群只含创建者；被拉群需本人接受邀请后才入群（成员表 + participants 双落库、幂等）；接受 / 拒绝仅受邀者本人可操作，<code>ownerInstance</code> 与鉴权发送方不一致直接拒绝且不落库。LAN 直连签名纳入发送方实例 ID（<code>X-LingXi-From</code>），改头冒充其它引擎必验签失败。社交面板新增「待确认邀请」列表。<b>群主身份现已真正落库</b>（建群写入 <code>owner_user_id</code>、创建者成员标 <code>owner</code>）：删群 / 改群模式认不出群主一律拒绝，不再因字段为空而放行；兜底比对必须同时匹配 <code>owner_instance</code>，防止两台引擎用户号撞号（首个用户都是 10001）冒领远端群主身份；启动时幂等回填存量群群主，只补空值、绝不覆盖已有群主。详见 <a href="/changelog.html">更新日志</a>。</p>
+</section>
 
   <!-- v2.0.56：群聊 auto 自动协作模式 -->
   <!-- v2.0.56：群组管理功能 + 多AI auto + 官网账号中心 -->
@@ -629,7 +635,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </p>
   </section>
 
-<div class="foot">灵犀引擎 <span class="ver">v2.0.56</span> · <a href="/">返回首页</a></div>
+<div class="foot">灵犀引擎 <span class="ver">v2.0.57</span> · <a href="/">返回首页</a></div>
 </div>
 
 <script>

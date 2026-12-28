@@ -27,6 +27,24 @@ h1{font-size:32px;margin:40px 0 20px}
 <h1>更新日志</h1>
 
 <div class="version">
+<h2>v2.0.57</h2>
+<div class="date">2026-12-28</div>
+<ul>
+<li>社交隐私设置默认全关（fail-closed）：新增 user_privacy_settings 表与 GET/POST /api/lan/privacy-settings（allowStrangerFriend / allowGroupPull），无记录 = 需好友验证 + 需群邀请确认</li>
+<li>好友申请不再默认自动通过：仅当接收方显式开启「允许陌生好友申请」才自动接受，否则进入待确认</li>
+<li>群邀请改为同意制：建群只写入创建者；被邀请方只有在显式开启「允许被拉群」时直接入群，否则落「待接受」邀请（与跨实例群邀请同一套流程），接受后成员表 + participants 双落库（幂等），拒绝不落任何数据</li>
+<li>邀请接受/拒绝加用户级门禁：只有受邀者本人可操作；ownerInstance 与鉴权发送方不一致直接拒绝且不落库；本机无匹配受邀用户时明确报错（不再兜底 admin）</li>
+<li>LAN 直连签名纳入发送方实例 ID（X-LingXi-From 参与 POST/GET 验签）：拿到合法签名后改头冒充其它引擎必验签失败</li>
+<li>社交面板新增「待确认邀请」列表（✅ 接受 / ❌ 拒绝），多语言文案同步补齐</li>
+<li>新增 lan-social-group-invite-recipient-20261227（7 条）、same-instance-group-consent（10 条）回归测试；新增 docs/social-architecture-audit-20261227.md 社交层架构审计报告</li>
+        <li>群主身份落库（本轮越权链根因）：createGroup 现在写入 owner_user_id 并把创建者成员 role 标为 owner；此前该字段恒空、成员一律 member，「是否群主」永远判不出来，上一批加的群主门禁大面积空转</li>
+        <li>删群 / 改群模式门禁改为失败关闭：认不出群主一律拒绝，不再「owner_user_id 为空就放行」；兜底比对必须同时匹配 owner_instance，杜绝跨引擎撞号（两台引擎首个用户都叫 10001）冒领远端群主身份</li>
+        <li>启动时幂等回填存量群群主：已标 owner 的成员优先，否则取最早入群的本机成员；只补空值，绝不覆盖已有群主；无本机成员的群不动</li>
+        <li>新增 lan-group-owner-identity-20261228（11 条）回归；全量复核 110 文件 / 1364 测试全过，tsc 0 错、eslint 0 error、API 契约与 README 一致性门禁全绿</li>
+</ul>
+</div>
+
+<div class="version">
 <h2>v2.0.56</h2>
 <div class="date">2026-12-25</div>
 <ul>

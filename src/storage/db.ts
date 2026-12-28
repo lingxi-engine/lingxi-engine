@@ -855,6 +855,14 @@ function _dbInit(db: Database.Database) {
       updated_at INTEGER NOT NULL
     );
 
+    -- FIX-20261228-social-consent: 用户社交隐私设置（默认全关 = 好友需验证、入群需邀请接受）
+    CREATE TABLE IF NOT EXISTS user_privacy_settings (
+      user_id TEXT PRIMARY KEY,
+      allow_stranger_friend INTEGER NOT NULL DEFAULT 0,
+      allow_group_pull INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
+
     CREATE TABLE IF NOT EXISTS lan_groups (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -1330,8 +1338,12 @@ export function addParticipant(id: string, chatId: string, userId?: string, agen
   };
   const uid = clean(userId), aid = clean(agentId);
   if (!uid && !aid) return;
+  // FIX-20261228-social-consent: 幂等加入 —— 同一 (chat,id) 重复 addParticipant 不再抛 UNIQUE，
+  // 否则调用方同一个 try 块里「补 participants + 补群成员表」会被前半步的异常整段跳过，
+  // 表现为「接受了邀请却没进群」。冲突时保留原行（不重置 joined_at、不降级已有 role）。
   cachedPrepare(
-    `INSERT INTO participants (id, chat_id, user_id, agent_id, role, joined_at) VALUES (?, ?, ?, ?, ?, ?)`
+    `INSERT INTO participants (id, chat_id, user_id, agent_id, role, joined_at) VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO NOTHING`
   ).run(id, chatId, uid, aid, role, Date.now());
   markDirty();
 }
@@ -1783,13 +1795,23 @@ export function createLanGroup(
   groupId: string,
   name: string,
   ownerInstance: string,
-  chatMode: string = 'free'
+  chatMode: string = 'free',
+  ownerUserId: string = ''
 ) {
   if (!_db) return;
   const now = Date.now();
+  // [安全 2026-12-28 P1] owner_user_id 以前恒写空串，导致所有依赖「调用者是否群主」的门禁
+  // （删群 / 改群模式）在本机建的群上静默空转（fail-open）。建群时必须把群主 userId 落库。
   cachedPrepare(
     `INSERT INTO lan_groups (id, name, owner_instance, owner_user_id, chat_mode, member_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(groupId, name, ownerInstance, '', chatMode, 0, now);
+  ).run(groupId, name, ownerInstance, String(ownerUserId || ''), chatMode, 0, now);
+  markDirty();
+}
+
+/** [安全 2026-12-28] 回填群主 userId：仅当库里为空时写入，不覆盖已有群主（存量群修复用） */
+export function setLanGroupOwnerUserId(groupId: string, ownerUserId: string) {
+  if (!_db || !groupId || !ownerUserId) return;
+  cachedPrepare(`UPDATE lan_groups SET owner_user_id = ? WHERE id = ? AND (owner_user_id IS NULL OR owner_user_id = '')`).run(String(ownerUserId), groupId);
   markDirty();
 }
 
@@ -1958,6 +1980,65 @@ export function updateLanGroupInviteStatus(inviteId: string, status: string) {
   if (!_db) return;
   cachedPrepare(`UPDATE lan_group_invites SET status = ?, updated_at = ? WHERE id = ?`).run(status, Date.now(), inviteId);
   markDirty();
+}
+
+// ===== 用户社交隐私设置 (FIX-20261228-social-consent) =====
+export interface UserPrivacySettings {
+  userId: string;
+  /** 是否允许陌生好友申请自动通过（false = 需接收方手动验证） */
+  allowStrangerFriend: boolean;
+  /** 是否允许被他人直接拉进群（false = 需邀请 + 本人接受） */
+  allowGroupPull: boolean;
+  updatedAt: number;
+}
+
+/** 隐私键归一化：数字 ID / 用户名统一落到 users.id，避免两套身份键查不中 */
+function privacyKey(userId: string): string {
+  const raw = String(userId ?? '').trim();
+  if (!raw) return raw;
+  try {
+    // getUser 已兼容 users.id 与 numeric_id 两种写法
+    const u = getUser(raw) as { id?: string | number } | undefined;
+    if (u && u.id) return String(u.id);
+    // 用户名写法（前端「数字 ID / 邮箱 / 用户名」三入口之一）也归一到 users.id，
+    // 否则同一个人按用户名写、按 ID 读会查不中 → 隐私开关看似失效。
+    const byName = cachedPrepare(`SELECT id FROM users WHERE username = ?`).get(raw) as { id?: string | number } | undefined;
+    if (byName && byName.id) return String(byName.id);
+  } catch { /* ignore */ }
+  return raw;
+}
+
+/** 读取隐私设置；无记录 = 默认全关（fail-closed：需验证 / 需邀请） */
+export function getUserPrivacySettings(userId: string): UserPrivacySettings {
+  const key = privacyKey(userId);
+  const fallback: UserPrivacySettings = { userId: key, allowStrangerFriend: false, allowGroupPull: false, updatedAt: 0 };
+  if (!_db || !userId) return fallback;
+  try {
+    const row = cachedPrepare(`SELECT * FROM user_privacy_settings WHERE user_id = ?`).get(key) as
+      { allow_stranger_friend?: number | boolean; allow_group_pull?: number | boolean; updated_at?: number } | undefined;
+    if (!row) return fallback;
+    return { userId: key, allowStrangerFriend: !!row.allow_stranger_friend, allowGroupPull: !!row.allow_group_pull, updatedAt: Number(row.updated_at) || 0 };
+  } catch { return fallback; }
+}
+
+/** 更新隐私设置（部分更新）；返回最新完整设置 */
+export function setUserPrivacySettings(userId: string, patch: { allowStrangerFriend?: boolean; allowGroupPull?: boolean }): UserPrivacySettings {
+  const key = privacyKey(userId);
+  const cur = getUserPrivacySettings(key);
+  const next: UserPrivacySettings = {
+    userId: key,
+    allowStrangerFriend: typeof patch.allowStrangerFriend === 'boolean' ? patch.allowStrangerFriend : cur.allowStrangerFriend,
+    allowGroupPull: typeof patch.allowGroupPull === 'boolean' ? patch.allowGroupPull : cur.allowGroupPull,
+    updatedAt: Date.now(),
+  };
+  if (_db && userId) {
+    cachedPrepare(
+      `INSERT INTO user_privacy_settings (user_id, allow_stranger_friend, allow_group_pull, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET allow_stranger_friend = excluded.allow_stranger_friend, allow_group_pull = excluded.allow_group_pull, updated_at = excluded.updated_at`
+    ).run(key, next.allowStrangerFriend ? 1 : 0, next.allowGroupPull ? 1 : 0, next.updatedAt);
+    markDirty();
+  }
+  return next;
 }
 
 export function getLanGroupInviteByGroup(groupId: string, invitedUserId?: string) {

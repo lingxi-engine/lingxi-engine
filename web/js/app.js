@@ -4713,7 +4713,12 @@ function lanRefresh() {
       platformApi('/api/lan/friends?userId=' + encodeURIComponent(lanMeId || clientId), 'GET'),
     ]).then(([rq, fr]) => lanRenderFriends((rq && rq.incoming) || [], (fr && fr.friends) || []));
   } else {
-    api('/api/lan/groups', 'GET').then(d => lanRenderGroups((d && d.groups) || []));
+    // 群组 tab：同时拉「待确认群邀请」（需登录；未登录或失败则按空列表处理）
+    const invitesP = authToken
+      ? api('/api/lan/group-invites?userId=' + encodeURIComponent(lanMyId()), 'GET').then(d => (d && d.invites) || []).catch(() => [])
+      : Promise.resolve([]);
+    Promise.all([api('/api/lan/groups', 'GET').then(d => (d && d.groups) || []), invitesP])
+      .then(([groups, invites]) => lanRenderGroups(groups, invites));
   }
 }
 
@@ -4795,10 +4800,23 @@ function lanRenderFriends(incoming, friends) {
   list.innerHTML = html;
 }
 
-function lanRenderGroups(groups) {
+function lanRenderGroups(groups, invites) {
   const list = document.getElementById('lanList');
-  if (!groups.length) { list.innerHTML = '<div class="empty">' + t('social.noGroups') + '<br><span style="font-size:11px">' + t('social.noGroupsHint') + '</span></div>'; return; }
+  invites = invites || [];
   let html = '';
+  // 顶部：待确认的群邀请（接收方确认，不再自动入群）
+  if (invites.length) {
+    html += '<div style="font-size:11px;color:var(--text3);margin:0 0 6px">' + t('social.pendingInvites') + ' (' + invites.length + ')</div>';
+    for (const inv of invites) {
+      html += '<div style="background:var(--bg);border:1px solid var(--accent);border-radius:8px;padding:10px;margin-bottom:6px">' +
+        '<div style="font-size:12px">👥 ' + esc(t('social.groupInvitePending', { inviter: inv.inviterName || '?', group: inv.groupName || '' })) + '</div>' +
+        '<div style="display:flex;gap:6px;margin-top:8px">' +
+        '<button class="btn-sm" style="background:var(--accent);color:#fff" onclick="lanAcceptInvite(\'' + esc(inv.inviteId) + '\')">✅ ' + t('social.inviteAccept') + '</button>' +
+        '<button class="btn-sm" onclick="lanRejectInvite(\'' + esc(inv.inviteId) + '\')">' + t('social.inviteReject') + '</button>' +
+        '</div></div>';
+    }
+  }
+  if (!groups.length && !invites.length) { list.innerHTML = '<div class="empty">' + t('social.noGroups') + '<br><span style="font-size:11px">' + t('social.noGroupsHint') + '</span></div>'; return; }
   for (const g of groups) {
     const active = lanCurrentGroup && lanCurrentGroup.id === g.id;
     html += '<div onclick="lanOpenGroup(\'' + g.id + '\')" style="cursor:pointer;background:' + (active ? 'var(--bg3)' : 'var(--bg)') + ';border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:6px">' +
@@ -4806,6 +4824,27 @@ function lanRenderGroups(groups) {
       '<div style="font-size:11px;color:var(--text3);margin-top:2px">' + t('social.memberMode', {n: g.memberCount || 0, mode: esc(g.chatMode || 'free')}) + '</div></div>';
   }
   list.innerHTML = html;
+}
+
+// ── 20261227: 群邀请「接收方」确认（接受 / 拒绝）──
+// 后端 /api/lan/group-invite/accept 会本地建群 + 回传创建者引擎；reject 仅更新状态。
+async function lanAcceptInvite(inviteId) {
+  if (!authToken) { toast(t('social.loginToView')); return; }
+  try {
+    const r = await api('/api/lan/group-invite/accept', 'POST', { inviteId: String(inviteId), userId: lanMyId() });
+    if (r && r.ok) { toast(t('social.inviteAccepted', { name: r.name || '' })); if (r.groupId) lanOpenGroup(r.groupId); }
+    else toast('⚠' + ((r && r.error) || t('err.operationFail')));
+  } catch (e) { toast('⚠' + e.message); }
+  lanRefresh();
+}
+async function lanRejectInvite(inviteId) {
+  if (!authToken) { toast(t('social.loginToView')); return; }
+  try {
+    const r = await api('/api/lan/group-invite/reject', 'POST', { inviteId: String(inviteId), userId: lanMyId() });
+    if (r && r.ok) toast(t('social.inviteRejected'));
+    else toast('⚠' + ((r && r.error) || t('err.operationFail')));
+  } catch (e) { toast('⚠' + e.message); }
+  lanRefresh();
 }
 
 // ── P1: 拉好友入群（选择目标群组弹窗） ──
@@ -5170,7 +5209,7 @@ function lanRestoreGroupTab() {
 async function lanSetGroupMode(mode) {
   if (!lanCurrentGroup) return;
   try {
-    const r = await api('/api/lan/group-mode', 'POST', { groupId: lanCurrentGroup.id, mode });
+    const r = await api('/api/lan/group-mode', 'POST', { groupId: lanCurrentGroup.id, mode, userId: lanMyId() }); // [安全 2026-12-28 P1] 带上调用者身份：服务端按群主鉴权
     if (r && r.ok) toast(t('social.agentMode', {mode: mode}));
     else toast('⚠' + (r.error || t('err.setFail')));
   } catch (e) { toast('⚠' + e.message); }
@@ -5319,6 +5358,18 @@ function handleLanMessage(msg) {
     loadFriends().catch(()=>{});     // 刷新主界面好友列。
     loadRequests().catch(()=>{});   // 刷新主界面请求列。
     if (lanTab === 'friends') lanRefresh();
+  } else if (type === 'lan.group.invite.pending') {
+    // 收到群邀请：不再自动入群，提示用户到「群组」tab 的待确认列表里接受/拒绝
+    toast('👥 ' + t('social.groupInvitePending', { inviter: msg.inviterName || '?', group: msg.groupName || '' }));
+    if (lanTab === 'groups') lanRefresh();
+  } else if (type === 'lan.group.invite.accepted') {
+    // 本机用户已接受（带 groupName）/ 对方已接受我的邀请（带 joinedUserId）
+    if (msg.groupName) toast(t('social.inviteAccepted', { name: msg.groupName }));
+    else toast(t('social.inviteAcceptedBy', { name: msg.joinedUserId ? '#' + msg.joinedUserId : '' }));
+    if (lanTab === 'groups') lanRefresh();
+    if (lanCurrentGroup && msg.groupId === lanCurrentGroup.id) lanOpenGroup(lanCurrentGroup.id);
+  } else if (type === 'lan.group.invite.rejected') {
+    if (lanTab === 'groups') lanRefresh();
   } else if (type === 'lan.group.invited') {
     toast(t('social.groupInvited', {name: msg.name || ''}));
     if (lanTab === 'groups') lanRefresh();

@@ -73,7 +73,7 @@ import * as zlib from 'zlib';
 import express from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions, upsertLanRemoteIdentity, getFriendshipByPair, getLanGroup } from './src/storage/db.js';
+import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions, upsertLanRemoteIdentity, getFriendshipByPair, getLanGroup, getUserPrivacySettings, setUserPrivacySettings, saveLanGroupInvite, getLanGroupInviteByGroup } from './src/storage/db.js';
 // FIX-BACKUP(2026-12-08): 备份实现位于 src/storage/backup.ts（此前从未被 import，
 // 导致 (db as any).exportBackup() 运行时必然 TypeError → /api/export/backup 100% 报 500，
 // 而 backup-roundtrip.test.ts 直接 import 该死文件，测试全绿、缺陷长期隐身）。
@@ -109,7 +109,7 @@ import { xlanAlias } from './src/net/lan-identity.js';
 function lanAuthed(req: any, res: any): boolean {
   const from = verifyLanRequest(req, res);
   if (from === null) return false;
-  const body = ((req.body ??= {}) as any);
+  const body = (req.body ??= {});
   // [安全 2026-12-27 P1] HTTP 路径永远不是 Mesh relay：必须清掉请求体自带的 _meshFromInstance。
   // 否则持 LAN_SECRET 的发送方可在 body 里伪造群主/成员的 meshRoute，让 trustOf()/handleAgentInvoke 走 Mesh 分支
   // 反查出「被冒充实例」的 LAN ID，绕过 IP 锚点与 sender===owner 校验。Mesh 分发器（relay 路径）会先 delete 再注入，不受影响。
@@ -119,7 +119,7 @@ function lanAuthed(req: any, res: any): boolean {
   body._requestIp = ip;
   const headerFrom = String(from || '');
   const candidates = ip
-    ? (getLanPeers() as any[]).filter((p) => normIp(p?.lanIp) === ip)
+    ? getLanPeers().filter((p) => normIp(p?.lanIp) === ip)
     : [];
   const picked = candidates.find((p) => String(p?.instanceId || '') === headerFrom) || (candidates.length === 1 ? candidates[0] : null);
   body._fromInstance = picked ? String(picked.instanceId) : `ip:${ip || 'unknown'}`;
@@ -4272,6 +4272,14 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     if (isBootstrap) return bodyUserId || String(u.sub);
     return String(u.sub || u.numeric_id || '');
   };
+  // [安全 2026-12-28 P1] 本机操作者通道（免登录/ADMIN_TOKEN/平台管理员）：本机 DB 的所有者，可管理本机全部群组；
+  // 普通登录用户（JWT sub）一律不是 operator，必须按群成员/群主身份鉴权。
+  const lanIsOperator = (req: any): boolean => {
+    const u = (req as any).user;
+    if (!u) return false;
+    const sid = String(u.sid || '');
+    return sid === 'admin-auto' || sid === 'platform-admin' || sid === 'admin-token' || u.sub === 'admin';
+  };
 
   // v2.0.50 #2 官网社交中心：从请求里取官网 token（body 里的 hubToken 优先，其次 Authorization 头）缺省回落 .env 绑定值
   const hubUserTokenFromReq = (req: any): string => {
@@ -4534,6 +4542,26 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   });
 
   // ── 前端用：好友 ──
+  // ===== FIX-20261228-social-consent: 社交隐私设置（好友验证 / 入群邀请同意）=====
+  // 身份只认登录态 lanUserId(req)，不接受 body/query 自报 userId，防止改他人设置。
+  app.get('/api/lan/privacy-settings', requireAuth, (req, res) => {
+    const userId = lanUserId(req);
+    if (!userId) return res.status(401).json({ error: '未登录' });
+    const s = getUserPrivacySettings(String(userId));
+    res.json({ ok: true, settings: { allowStrangerFriend: s.allowStrangerFriend, allowGroupPull: s.allowGroupPull } });
+  });
+
+  app.post('/api/lan/privacy-settings', requireAuth, (req, res) => {
+    const userId = lanUserId(req);
+    if (!userId) return res.status(401).json({ error: '未登录' });
+    const { allowStrangerFriend, allowGroupPull } = req.body || {};
+    const patch: { allowStrangerFriend?: boolean; allowGroupPull?: boolean } = {};
+    if (typeof allowStrangerFriend === 'boolean') patch.allowStrangerFriend = allowStrangerFriend;
+    if (typeof allowGroupPull === 'boolean') patch.allowGroupPull = allowGroupPull;
+    const s = setUserPrivacySettings(String(userId), patch);
+    res.json({ ok: true, settings: { allowStrangerFriend: s.allowStrangerFriend, allowGroupPull: s.allowGroupPull } });
+  });
+
   app.post('/api/lan/friend-request', requireAuth, async (req, res) => {
     try {
       // v2.0.11: 优先使用 body 中的 fromUserId（前端传的是本地用户ID），
@@ -4628,7 +4656,11 @@ app.use('/uploads', (req: any, res: any, next: any) => {
             createChat: (id, type, ws, nm) => db.createChat(id, type, ws, nm),
             addParticipant: (id, chatId, userId, agentId, role) => db.addParticipant(id, chatId, userId, agentId, role),
             getFriendshipByPair: (a, b) => db.getFriendshipByPair(a, b),
-          }, me as any, resolved.target, message || '', { autoAccept: true });
+          }, me as any, resolved.target, message || '', {
+            // FIX-20261228-social-consent: 不再默认自动接受 —— 仅当接收方显式开启「允许陌生好友申请」才自动通过；
+            // 否则保持 pending，由接收方在「新朋友」里手动验证（防骚扰/冒充强加好友）。
+            autoAccept: getUserPrivacySettings(String(resolved.target.id)).allowStrangerFriend,
+          });
           if (!r.ok) return res.status(400).json({ error: r.error });
           // 通知被加的一方（在线时立刻在「新朋友」里看到）
           try {
@@ -4692,7 +4724,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   });
 
   app.get('/api/lan/friend-requests', requireAuth, async (req, res) => {
-    const userId = (req.query.userId as string) || lanUserId(req) || '';
+    const userId = lanUserId(req, req.query.userId as string) || '';
     // v2.0.50 #2 官网社交中心：好友请求以官网为准
     if (accountHubEnabled()) {
       try {
@@ -4766,10 +4798,15 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       // 成员用数字 ID 定点查（idx_users_numeric_id），不做 listUsers() 全表扫描。
       try {
         const nids = Array.from(new Set([Number(owner.numeric_id), ...nidList.filter((n) => Number.isFinite(n))]));
-        const found = nids.map((n) => (db.searchUsers(String(n), 5) as any[]).find((u: any) => Number(u.numeric_id) === n))
+        const found = nids.map((n) => (db.searchUsers(String(n), 5) as any[]).find((u) => Number(u.numeric_id) === n))
           .filter(Boolean)
-          .map((u: any) => db.getUser(u.id) || u);
+          .map((u) => db.getUser(u.id) || u);
         if (!hasAlias && found.length === nids.length && found.length > 0) {
+          // FIX-20261228-social-consent: 只有显式开启「允许被拉群」的用户才直接入群；
+          // 其余成员落「待接受」邀请，本人接受后才进群（防未经同意被拉群）。
+          const directAddNids = found
+            .filter((m) => String(m.id) !== String(owner.id) && getUserPrivacySettings(String(m.id)).allowGroupPull)
+            .map((m) => Number(m.numeric_id));
           const g = createSameInstanceGroup(
             {
               createChat: (id, type, ws, nm) => db.createChat(id, type, ws, nm),
@@ -4780,6 +4817,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
             String(name),
             nidList,
             found as any[],
+            { directAddNids },
           );
           if (g) {
             // 2026-12-22 FIX：同实例建群只写了 chats/participants，没写 lan_groups/lan_group_members →
@@ -4788,7 +4826,9 @@ app.use('/uploads', (req: any, res: any, next: any) => {
             // 这里把群落回 lan_groups 表，并补上本实例成员行。该群不是 LAN 群，不会触发跨实例同步。
             try {
               createLanGroup(String(g.chatId), String(g.name), getLanInstanceId(), chatMode || 'free');
-              for (const m of found as any[]) {
+              // FIX-20261228-social-consent: 成员表只写群主 + 允许直拉的用户；受邀者接受邀请后才入群
+              const directRows = found.filter((m) => String(m.id) === String(owner.id) || directAddNids.includes(Number(m.numeric_id)));
+              for (const m of directRows) {
                 addLanGroupMember(
                   String(g.chatId),
                   String(m.id),
@@ -4800,8 +4840,38 @@ app.use('/uploads', (req: any, res: any, next: any) => {
                 );
               }
             } catch (le: any) { console.warn('[group-create] 同实例群写入 lan_groups 失败:', le?.message || le); }
+            // FIX-20261228-social-consent: 为未允许直拉的成员落「待接受」邀请（与跨实例群邀请同一套流程）
+            const pendingInvites: any[] = [];
+            for (const m of g.invitedMembers) {
+              try {
+                const existing = getLanGroupInviteByGroup(String(g.chatId), String(m.id));
+                if (existing && existing.status === 'pending') {
+                  pendingInvites.push({ userId: String(m.id), numericId: Number(m.numeric_id), displayName: String(m.display_name || m.id), inviteId: existing.id });
+                  continue;
+                }
+                const inviteId = `invite-${g.chatId}-${m.id}-${Date.now()}`;
+                saveLanGroupInvite({
+                  id: inviteId,
+                  groupId: String(g.chatId),
+                  groupName: String(g.name),
+                  ownerInstance: getLanInstanceId(),
+                  ownerUserId: String(owner.id),
+                  invitedUserId: String(m.id),
+                  invitedUserNumericId: Number(m.numeric_id) || 0,
+                  inviterName: String(owner.display_name || owner.id),
+                  groupDef: {
+                    group: { id: g.chatId, name: g.name, ownerInstance: getLanInstanceId(), chatMode: chatMode || 'free' },
+                    members: [{ instanceId: getLanInstanceId(), userId: String(owner.id), numericId: Number(owner.numeric_id), displayName: String(owner.display_name || owner.id), role: 'owner' }],
+                  },
+                });
+                pendingInvites.push({ userId: String(m.id), numericId: Number(m.numeric_id), displayName: String(m.display_name || m.id), inviteId });
+                broadcast({ type: 'lan.group.invite.pending', chatId: LAN_SOCIAL_CHANNEL, inviteId, groupId: g.chatId, groupName: g.name, inviterName: String(owner.display_name || owner.id), invitedUserId: String(m.id), timestamp: Date.now() });
+              } catch (ie) { console.warn('[group-create] 落群邀请失败:', (ie as Error)?.message || ie); }
+            }
             try { broadcast({ type: 'lan.group.created', chatId: LAN_SOCIAL_CHANNEL, groupId: g.chatId, name: g.name, timestamp: Date.now() }); } catch { /* ignore */ }
-            return res.json({ ...g, chatMode: chatMode || 'free' });
+            // 注意：不回传 invitedMembers 原始用户行（含邮箱等敏感列），只回安全摘要
+            const { invitedMembers: _invitedRows, ...gPub } = g;
+            return res.json({ ...gPub, chatMode: chatMode || 'free', invitedCount: pendingInvites.length, pendingInvites });
           }
         }
       } catch (e: any) {
@@ -4819,9 +4889,52 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       const { groupId, memberNumericIds, memberIds } = req.body || {};
       const byUserId = lanUserId(req, req.body?.userId);
       if (!byUserId || !groupId) return res.status(401).json({ error: '未登录或身份无效' });
-      const r = await lanSocial.inviteToGroup(groupId, byUserId, [...(Array.isArray(memberIds) ? memberIds.map((x: any) => String(x)) : []), ...(Array.isArray(memberNumericIds) ? memberNumericIds.map(Number) : [])]);
-      res.json(r);
-    } catch (err: any) { res.status(400).json({ error: err.message }); }
+      // [安全 2026-12-28 P1] 邀请人必须是群成员（防任一登录用户把任意人拉进任意群 / 落待接受邀请）；本机 operator 例外
+      if (!lanIsOperator(req) && !lanSocial.isGroupMember(String(groupId), byUserId)) return res.status(403).json({ error: '你不是该群成员，无法邀请' });
+      const allRefs: Array<string | number> = [...(Array.isArray(memberIds) ? memberIds.map((x) => String(x)) : []), ...(Array.isArray(memberNumericIds) ? memberNumericIds.map(Number) : [])];
+      // FIX-20261228-social-consent: 本实例用户未开启「允许被拉群」→ 不直接入群，改落「待接受」邀请；
+      // 跨实例别名/远程数字 ID 仍走 lanSocial.inviteToGroup（对端引擎自有邀请确认流程）。
+      const directRefs: Array<string | number> = [];
+      const localInvitees: any[] = [];
+      const grp = getLanGroup(String(groupId));
+      const existingMembers = (getLanGroupMembers(String(groupId)) as any[]) || [];
+      const memberKeys = new Set(existingMembers.map((m) => `${String(m.instance_id || '')}|${String(m.user_id || '')}`));
+      for (const raw of allRefs) {
+        const nid = Number(raw);
+        const lu = Number.isFinite(nid) && nid > 0 ? (db.searchUsers(String(nid), 5) as any[]).find((u) => Number(u.numeric_id) === nid) : undefined;
+        if (lu && grp && !memberKeys.has(`${getLanInstanceId()}|${String(lu.id)}`) && !getUserPrivacySettings(String(lu.id)).allowGroupPull) {
+          localInvitees.push(lu);
+        } else {
+          directRefs.push(raw);
+        }
+      }
+      let r: any = { ok: true, added: 0 };
+      if (directRefs.length) r = await lanSocial.inviteToGroup(groupId, byUserId, directRefs);
+      const pendingInvites: any[] = [];
+      if (grp) {
+        const inviter = db.getUser(byUserId);
+        for (const lu of localInvitees) {
+          try {
+            const existing = getLanGroupInviteByGroup(String(groupId), String(lu.id));
+            if (existing && existing.status === 'pending') { pendingInvites.push({ userId: String(lu.id), inviteId: existing.id }); continue; }
+            const inviteId = `invite-${groupId}-${lu.id}-${Date.now()}`;
+            saveLanGroupInvite({
+              id: inviteId, groupId: String(groupId), groupName: String(grp.name || groupId),
+              ownerInstance: String(grp.owner_instance || getLanInstanceId()),
+              // [安全 2026-12-28 P1] 不得把「邀请人」当成群主写进邀请：存量群 owner_user_id 可能为空，
+              // 兜底只认成员表里群主实例上 role='owner' 的那一行，认不出就留空（信任锚点用 ownerInstance）。
+              ownerUserId: String(grp.owner_user_id || existingMembers.find((m) => String(m.role || '') === 'owner' && String(m.instance_id || '') === String(grp.owner_instance || ''))?.user_id || ''),
+              invitedUserId: String(lu.id), invitedUserNumericId: Number(lu.numeric_id) || 0,
+              inviterName: String(inviter?.display_name || byUserId),
+              groupDef: { group: { id: groupId, name: grp.name, ownerInstance: grp.owner_instance, chatMode: grp.chat_mode }, members: [] },
+            });
+            pendingInvites.push({ userId: String(lu.id), inviteId });
+            broadcast({ type: 'lan.group.invite.pending', chatId: LAN_SOCIAL_CHANNEL, inviteId, groupId, groupName: String(grp.name || groupId), inviterName: String(inviter?.display_name || byUserId), invitedUserId: String(lu.id), timestamp: Date.now() });
+          } catch (ie) { console.warn('[group-invite-member] 落本地群邀请失败:', (ie as Error)?.message || ie); }
+        }
+      }
+      res.json({ ...r, pendingInvites, invitedCount: pendingInvites.length });
+    } catch (err) { const e = err as { status?: number; message?: string }; res.status(e.status || 400).json({ error: e.message }); }
   });
 
   // P1: 邻居引擎群成员新增同步回调
@@ -4831,13 +4944,18 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     if (r && r.error) res.status(400).json(r); else res.json(r);
   });
 
-  app.get('/api/lan/groups', requireAuth, (_req, res) => {
-    res.json({ ok: true, groups: lanSocial.listGroups() });
+  // [安全 2026-12-28 P1] 群列表/详情/模式 全部按调用者身份鉴权：operator 看全部；普通用户仅限自己所在的群，模式仅群主可改
+  app.get('/api/lan/groups', requireAuth, (req, res) => {
+    const uid = lanUserId(req, String(req.query.userId || ''));
+    if (!uid) return res.status(401).json({ error: '未登录或身份无效' });
+    res.json({ ok: true, groups: lanSocial.listGroups(uid, lanIsOperator(req)) });
   });
 
   app.get('/api/lan/group', requireAuth, (req, res) => {
     const groupId = (req.query.groupId as string) || '';
-    const g = lanSocial.getGroup(groupId);
+    const uid = lanUserId(req, String(req.query.userId || ''));
+    if (!uid) return res.status(401).json({ error: '未登录或身份无效' });
+    const g = lanSocial.getGroup(groupId, uid, lanIsOperator(req));
     if (!g) return res.status(404).json({ error: '群组不存在' });
     res.json({ ok: true, group: g });
   });
@@ -4845,9 +4963,11 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   app.post('/api/lan/group-mode', requireAuth, async (req, res) => {
     try {
       const { groupId, mode } = req.body || {};
-      const r = await lanSocial.setGroupMode(groupId, mode);
+      const uid = lanUserId(req, req.body?.userId);
+      if (!uid) return res.status(401).json({ error: '未登录或身份无效' });
+      const r = await lanSocial.setGroupMode(groupId, mode, uid, lanIsOperator(req));
       res.json(r);
-    } catch (err: any) { res.status(400).json({ error: err.message }); }
+    } catch (err) { const e = err as { status?: number; message?: string }; res.status(e.status || 400).json({ error: e.message }); }
   });
 
   // 群人类聊天发消息
@@ -4996,7 +5116,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     if (!userId || !friendId) return res.status(400).json({ error: 'userId/friendId 必填' });
     // [安全 2026-12-27 P1] 只允许删除已存在的好友关系；friendId 是发送方 raw ID，按鉴权来源命名空间化；
     // notifyPeer=false 防 A↔B 回声循环
-    const frFrom = String((req.body as any)._fromInstance || '');
+    const frFrom = String(req.body._fromInstance || '');
     const frAlias = frFrom && !frFrom.startsWith('ip:') ? xlanAlias(frFrom, String(friendId)) : String(friendId);
     if (!getFriendshipByPair(String(userId), frAlias)) return res.status(403).json({ error: '好友关系不存在，已拒绝' });
     try {
@@ -5010,7 +5130,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     const { groupId } = req.body || {};
     if (!groupId) return res.status(400).json({ error: 'groupId 必填' });
     // [安全 2026-12-27 P1] 仅群主实例可通知删群；notifyPeer=false 防回声
-    const gdFrom = String((req.body as any)._fromInstance || '');
+    const gdFrom = String(req.body._fromInstance || '');
     const gdGroup = getLanGroup(String(groupId));
     if (!gdGroup) return res.status(404).json({ error: '群组不存在' });
     if (gdFrom && !gdFrom.startsWith('ip:') && String(gdGroup.owner_instance || '') !== gdFrom) {
@@ -5027,7 +5147,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     const { groupId, userId } = req.body || {};
     if (!groupId || !userId) return res.status(400).json({ error: 'groupId/userId 必填' });
     // [安全 2026-12-27 P1] 退群者必须是已登记成员（raw/别名双匹配）；notifyPeer=false 防回声
-    const glFrom = String((req.body as any)._fromInstance || '');
+    const glFrom = String(req.body._fromInstance || '');
     const glMembers = getLanGroupMembers(String(groupId)) as any[];
     const glAlias = glFrom && !glFrom.startsWith('ip:') ? xlanAlias(glFrom, String(userId)) : String(userId);
     const glRow = glMembers.find((m) => String(m.user_id) === String(userId) || String(m.user_id) === glAlias);

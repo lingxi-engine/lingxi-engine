@@ -108,7 +108,7 @@ describe('B. verifyLanRequest 跨引擎鉴权（好友请求闸）', () => {
     const timestamp = Date.now().toString();
     const nonce = randomBytes(16).toString('hex');
     const sig = createHmac('sha256', secret)
-      .update(timestamp + ':' + nonce + ':' + PATH + ':' + JSON.stringify(BODY))
+      .update(timestamp + ':' + nonce + ':' + PATH + ':' + JSON.stringify(BODY) + ':' + from)
       .digest('hex');
     return {
       'x-lingxi-lan-proto': '1',
@@ -170,5 +170,17 @@ describe('B. verifyLanRequest 跨引擎鉴权（好友请求闸）', () => {
     expect(from).toBeNull();
     expect(res.code).toBe(403);
     expect(res.body.error).toBe('非灵犀局域网协议请求');
+  });
+
+  it('B5 伪造发送方实例：按 engine-A 签名后把 X-LingXi-From 改成 engine-B → 403（FIX-20261228-lan-sig-from）', () => {
+    process.env.LAN_SECRET = 'same-shared-key';
+    const headers = signedHeaders('same-shared-key', 'engine-A');
+    headers['x-lingxi-from'] = 'engine-B'; // 签名后篡改发送方实例
+    const req: any = { headers, method: 'POST', path: PATH, body: BODY };
+    const res = fakeRes();
+    const from = verifyLanRequest(req, res);
+    expect(from).toBeNull();
+    expect(res.code).toBe(403);
+    expect(res.body.error).toBe('局域网签名校验失败');
   });
 });

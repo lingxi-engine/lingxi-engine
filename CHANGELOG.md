@@ -2,6 +2,22 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.57] - 2026-12-28
+
+- 🔒 社交隐私设置默认全关（fail-closed）：新增 `user_privacy_settings` 表与 `GET/POST /api/lan/privacy-settings`（`allowStrangerFriend` / `allowGroupPull`），无记录 = 需好友验证 + 需群邀请确认
+- 🤝 好友申请不再默认自动通过：仅当接收方显式开启「允许陌生好友申请」才自动接受，否则进入待确认
+- 👥 群邀请改为同意制：建群只写入创建者；被邀请方只有在显式开启「允许被拉群」时直接入群，否则落「待接受」邀请（与跨实例群邀请同一套流程），接受后成员表 + participants 双落库（幂等，重复接受不再抛 UNIQUE），拒绝不落任何数据
+- 🛡️ 邀请接受/拒绝加用户级门禁：只有受邀者本人可操作；`ownerInstance` 与鉴权发送方不一致直接拒绝且不落库；本机无匹配受邀用户时明确报错（不再兜底 admin）
+- 🧾 LAN 直连签名纳入发送方实例 ID（`X-LingXi-From` 参与 POST/GET 验签）：拿到合法签名后改头冒充其它引擎必验签失败
+- 🖥️ 社交面板新增「待确认邀请」列表（✅ 接受 / ❌ 拒绝），多语言文案同步补齐
+- 🧪 新增 `lan-social-group-invite-recipient-20261227.test.ts`（7 条）、`same-instance-group-consent.test.ts`（10 条），并更新 group-ui-actions / lan-secret-fix / same-instance-social 回归
+- 📄 新增 `docs/social-architecture-audit-20261227.md`（社交层架构审计：fail-open → fail-closed 信任锚点、问题清单与修复落地记录）
+- 🔒 群主身份落库（本轮越权链根因）：`createGroup` 现在写入 `owner_user_id` 并把创建者成员 `role` 标为 `owner`；此前该字段恒空、成员一律 `member`，「是否群主」永远判不出来
+- 🛡️ 删群 / 改群模式门禁改为失败关闭：认不出群主一律拒绝，不再「`owner_user_id` 为空就放行」；`owner_user_id` 兜底比对必须同时匹配 `owner_instance`，杜绝跨引擎撞号（两台引擎首个用户都叫 10001）冒领远端群主身份
+- 🧰 启动时幂等回填存量群群主：已标 `owner` 的成员优先，否则取最早入群的本机成员；只补空值，绝不覆盖已有群主；无本机成员的群不动
+- 🧪 新增 `lan-group-owner-identity-20261228.test.ts`（11 条）：建群即确立群主、非群主删群/改模式被拒、字段清空不再 fail-open、回填幂等、重复物化不降级群主、远端群主失败关闭
+- 🧰 CI 单体行数棘轮一次性重钉（书面说明见审计报告 §8.1）：`index.ts` 5351→5549、`web/js/app.js` 5778→5829、`src/storage/db.ts` 2189→2270；此前 cap 在 HEAD 就已被超出、该 job 长期红灯。全量门禁复核：tsc 0 错 / eslint 0 error / warning 棘轮 3127≤基线 / API 契约无缺失 / 未接线模块全登记 / README 31 项全过 / **110 文件 1364 测试全过**
+
 ## [2.0.56] - 2026-12-25
 
 - 🤝 跨机加好友不再需要手工配 `LAN_SECRET`：对端回 403「缺 LAN_SECRET/签名」且本机 Mesh 在线时，自动改走 Mesh 中继重试一次（relay 侧仍用 `MESH_TOKEN` 校验实例身份，安全模型不变）

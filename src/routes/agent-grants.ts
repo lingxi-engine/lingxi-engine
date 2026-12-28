@@ -579,7 +579,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
         `SELECT DISTINCT user_id FROM participants
           WHERE chat_id=? AND user_id IS NOT NULL AND user_id != '' AND user_id != ?`,
         [chatId, ownerId]
-      ).map((r: any) => String(r.user_id));
+      ).map((r: { user_id?: unknown }) => String(r.user_id));
     } catch { return []; }
   };
 
@@ -588,7 +588,7 @@ export function registerAgentGrantsRoutes(app: Express, deps: AgentGrantsDeps): 
     try {
       // [安全 2026-12-27] userId 绑定 JWT 持有者（与 /api/chats/:id/available-members S5 同款）：
       // 禁止 ?userId= 枚举他人的好友列表与授权状态。本机免登录（admin-auto/admin-token）放行。
-      const jwtU: any = (req as any).user;
+      const jwtU = (req as { user?: Record<string, unknown> }).user;
       const jwtUid = String(jwtU?.sub || jwtU?.id || '');
       const jwtNid = String(jwtU?.numeric_id || '');
       const sid = String(jwtU?.sid || '');

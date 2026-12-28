@@ -110,7 +110,8 @@ export async function sendToPeer<T = any>(
       const timestamp = Date.now().toString();
       const nonce = randomBytes(16).toString('hex');
       const payload = JSON.stringify(body);
-      const sig = createHmac('sha256', secret).update(`${timestamp}:${nonce}:${path}:${payload}`).digest('hex');
+      // FIX-20261228-lan-sig-from: 发送方实例 ID 纳入签名 —— 否则拿到合法签名后可任意改 X-LingXi-From 冒充其它引擎
+      const sig = createHmac('sha256', secret).update(`${timestamp}:${nonce}:${path}:${payload}:${getLanInstanceId()}`).digest('hex');
       headers[SECRET_HEADER] = sig;
       headers['x-lingxi-ts'] = timestamp;
       headers[NONCE_HEADER] = nonce;
@@ -193,7 +194,8 @@ export async function getFromPeer<T = any>(
     const { createHmac, randomBytes } = await import('crypto');
     const timestamp = Date.now().toString();
     const nonce = randomBytes(16).toString('hex');
-    const sig = createHmac('sha256', secret).update(`${timestamp}:${nonce}:${path}:`).digest('hex');
+    // FIX-20261228-lan-sig-from: GET 同样把发送方实例 ID 纳入签名（body 为空串）
+    const sig = createHmac('sha256', secret).update(`${timestamp}:${nonce}:${path}::${getLanInstanceId()}`).digest('hex');
     headers[SECRET_HEADER] = sig;
     headers['x-lingxi-ts'] = timestamp;
     headers[NONCE_HEADER] = nonce;
@@ -264,8 +266,9 @@ export function verifyLanRequest(req: any, res: any): string | null {
     // v5-P1-D 修复: GET 请求无 body，发送方签空串，接收方必须同样签空串（JSON.stringify({}) 会得到 '{}' 导致签名不匹配）
     const body = req.method === 'GET' ? '' : (typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
     const reqPath = req.path || req.url || '';
-    // ESM 修复(2026-09-14): createHmac 改用文件顶部 import
-    const expectedSig = createHmac('sha256', secret).update(`${timestamp}:${nonce}:${reqPath}:${body}`).digest('hex');
+    // FIX-20261228-lan-sig-from: X-LingXi-From 参与验签 —— 发送方实例 ID 是签名载荷的一部分，改头冒充其它引擎必验签失败
+    const fromId = String(req.headers[FROM_HEADER] || '');
+    const expectedSig = createHmac('sha256', secret).update(`${timestamp}:${nonce}:${reqPath}:${body}:${fromId}`).digest('hex');
     if (!timingSafeTokenEqual(String(provided), expectedSig)) {
       res.status(403).json({ error: '局域网签名校验失败' });
       return null;

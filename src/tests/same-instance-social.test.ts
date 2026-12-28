@@ -77,9 +77,9 @@ describe('pairAndCreateRoom', () => {
 });
 
 describe('createSameInstanceGroup', () => {
-  it('成员全是本实例用户 → 服务端建群，owner+member 都落库', () => {
+  it('成员全是本实例用户且允许被拉群 → 服务端建群，owner+member 都落库', () => {
     const { deps, calls } = makeDeps();
-    const g = createSameInstanceGroup(deps as any, users[0], '测试群', [10002, 10003], users as any);
+    const g = createSameInstanceGroup(deps as any, users[0], '测试群', [10002, 10003], users as any, { directAddNids: [10002, 10003] });
     expect(g).not.toBeNull();
     expect(g!.memberCount).toBe(3);
     expect(g!.mode).toBe('server');
@@ -96,7 +96,16 @@ describe('createSameInstanceGroup', () => {
 
   it('建群去重：重复数字 ID 只加一次', () => {
     const { deps } = makeDeps();
-    const g = createSameInstanceGroup(deps as any, users[0], '重复', [10002, 10002, 10001], users as any);
+    const g = createSameInstanceGroup(deps as any, users[0], '重复', [10002, 10002, 10001], users as any, { directAddNids: [10002, 10002, 10001] });
     expect(g!.memberCount).toBe(2);
+  });
+
+  it('FIX-20261228-social-consent: 默认仅群主入群，其余成员进邀请名单（需本人同意）', () => {
+    const { deps, calls } = makeDeps();
+    const g = createSameInstanceGroup(deps as any, users[0], '邀请群', [10002, 10003], users as any);
+    expect(g!.memberCount).toBe(1);
+    expect(g!.invitedMembers.map((m) => m.id)).toEqual(['p2', 'p3']);
+    expect(calls.filter((c) => c.startsWith('part ')).length).toBe(1);
+    expect(calls.some((c) => c.includes('p1 owner'))).toBe(true);
   });
 });
