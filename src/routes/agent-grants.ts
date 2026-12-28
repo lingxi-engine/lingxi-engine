@@ -306,6 +306,40 @@ async function fetchRemoteGrantStatus(agentId: string, myLocalUserId: string): P
   return val;
 }
 
+/**
+ * [修复 2026-12-28 friend-scope] 从 1:1 私聊反查「对端用户」，供 friend 范围授权校验补齐 peerUserId。
+ *
+ * 背景：grantCovers 对 scope=friend 要求 ctx.peerUserId === owner（fail-closed，语义保持不变），
+ * 但真实调用方（ws runResponses / friends-chats 的 joinWithMembers 与 availableMembers）只带 chatId，
+ * 于是「好友已同意的 1:1 授权」在真实链路上一律 out_of_scope（静默误拒）。
+ *
+ * 规则：仅 chats.type='private' 且库内人类参与者恰为「grantee + 另一人」时返回对端；其余一律 undefined。
+ * 对端取自库内 participants/chats，不是调用方断言，因此不放宽 grantCovers 的 fail-closed 语义。
+ */
+export function peerUserIdOfPrivateChat(chatId: string, granteeId: string): string | undefined {
+  try {
+    const cid = String(chatId || '');
+    const me = String(granteeId || '');
+    if (!cid || !me) return undefined;
+    const chat = one('SELECT type FROM chats WHERE id=? LIMIT 1', [cid]);
+    if (!chat || String(chat.type || 'private') !== 'private') return undefined;
+    const rows = q('SELECT DISTINCT user_id FROM participants WHERE chat_id=? AND user_id IS NOT NULL', [cid]);
+    const ids = rows.map((r: any) => String(r.user_id || '')).filter(Boolean);
+    if (ids.length !== 2) return undefined;
+    const others = ids.filter((id) => id !== me);
+    return others.length === 1 ? others[0] : undefined;
+  } catch {
+    return undefined; // 查不到 → 保持缺参 → grantCovers fail-closed
+  }
+}
+
+/** 授权上下文补齐：缺 peerUserId 但有 chatId 时，用库内 1:1 私聊参与者反查对端（显式传入的 peerUserId 优先，不被覆盖） */
+function withResolvedPeer(ctx: GrantCtx, granteeId: string): GrantCtx {
+  if (ctx.peerUserId || !ctx.chatId) return ctx;
+  const peer = peerUserIdOfPrivateChat(String(ctx.chatId), String(granteeId));
+  return peer ? { ...ctx, peerUserId: peer } : ctx;
+}
+
 /** 授权记录是否覆盖给定上下文 */
 function grantCovers(g: any, ctx: GrantCtx): boolean {
   // [安全 2026-12-27] fail-closed：缺少对应上下文时一律不覆盖，杜绝「无 chatId/peerUserId 即放行」。
@@ -379,7 +413,10 @@ export function canUseAgent(
   }
 
   // 范围匹配
-  const hits = accepted.filter(g => grantCovers(g, ctx));
+  // [修复 2026-12-28 friend-scope] 真实调用方（ws runResponses / friends-chats）只带 chatId：
+  // 对 1:1 私聊从库内参与者反查对端补齐 peerUserId；群聊 / 查不到 / 非私聊 → 保持缺参 → fail-closed。
+  const effCtx = withResolvedPeer(ctx, granteeId);
+  const hits = accepted.filter(g => grantCovers(g, effCtx));
   if (hits.length === 0) return { allowed: false, reason: 'out_of_scope' };
 
   // v1.2 技能/工具维度：任一「未限定技能」的授权放行；否则必须命中白名单
@@ -422,7 +459,7 @@ export async function canUseAgentRemote(
       owner_id: owner.user_id,
       skills: Array.isArray(rs.skills) ? rs.skills : [],
     };
-    if (!grantCovers(g, ctx)) return { allowed: false, reason: 'out_of_scope', grant: rs };
+    if (!grantCovers(g, withResolvedPeer(ctx, granteeId))) return { allowed: false, reason: 'out_of_scope', grant: rs };
     if (ctx.tool) {
       const sk = parseSkillList(g.skills);
       if (sk.length && !sk.includes(String(ctx.tool))) return { allowed: false, reason: 'tool_not_granted', grant: rs };

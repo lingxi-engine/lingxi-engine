@@ -932,7 +932,7 @@ export class LanSocialHub {
         // [安全 2026-12-27] 陌生人群拉人不得把本机用户及其 AI 强行拽进群：
         // 否则「远程建群 -> 本机自动物化 -> peer agent-invoke（该通道无授权校验）」可绕过 agent-grants 的显式授权。
         // 仅当邀请方实例上是本机用户的好友时才物化本机成员；判定不了（本机建的群 / 历史数据）保持原行为。
-        if (!this.remoteGroupInviterIsFriend(normalizedOwner, members, localMatch, trust)) {
+        if (!this.remoteGroupInviterIsFriend(normalizedOwner, members, localMatch, trust, groupId)) {
           console.warn(`[LAN][Security] 拒绝把本机用户 ${localMatch.displayName} 物化进远端群 ${groupId}（邀请方非好友）`);
           continue;
         }
@@ -968,7 +968,7 @@ export class LanSocialHub {
    * 远端已知实例但拿不到邀请人身份 / 好友数据异常 -> 返回 false（fail-closed，合法邀请必含建群者本人）。
    * 只有「明确是远端实例、且该实例上的邀请人不在本机用户好友列表」才返回 false。
    */
-  private remoteGroupInviterIsFriend(ownerInstance: string, members: any[], localUser: any, trust?: { sender: string; ip: string }): boolean {
+  private remoteGroupInviterIsFriend(ownerInstance: string, members: any[], localUser: any, trust?: { sender: string; ip: string }, groupId?: string): boolean {
     try {
       const selfId = getLanInstanceId();
       const owner = String(ownerInstance || '');
@@ -992,9 +992,24 @@ export class LanSocialHub {
         // 无可信来源（本机调用/历史数据）：认不出的实例 fail-closed，不再静默放行
         return false;
       }
-      const inviter = (members || []).find((x) => String((x as any).instanceId || '') === String(ownerInstance));
+      let inviter: any = (members || []).find((x) => String((x as any).instanceId || '') === String(ownerInstance));
+      // [修复 2026-12-28 增量拉人] 传入名单可能是「增量名单」（inviteToGroup 的 added / group-member-added 的 addedMembers），
+      // 其中不含群主本人——但群主身份已由本机落库的群壳 / 成员表持有。回退读取已落库的群主身份：
+      //   - 群壳 owner_user_id 只在「发送方 == 群主实例」的可信路径写入（见 materializeGroupLocally 的信任锚点）；
+      //   - 成员表 role=owner 行同样只标在群主实例本人那一行（isOwnerRow 要求 instanceId === normalizedOwner）。
+      // 因此回退不放宽信任：仍要求群主实例是已知远端实例、且鉴权发送方（若有）== 群主；查不到群主身份 → 依旧 fail-closed。
+      if ((!inviter || !inviter.userId) && groupId) {
+        const persisted = getLanGroup(groupId) as any;
+        if (persisted && String(persisted.owner_instance || '') === String(ownerInstance) && persisted.owner_user_id) {
+          inviter = { instanceId: String(ownerInstance), userId: String(persisted.owner_user_id) };
+        } else {
+          const ownerRow = (getLanGroupMembers(groupId) as any[]).find((x) =>
+            String(x.instance_id || '') === String(ownerInstance) && String(x.role || '') === 'owner' && x.user_id);
+          if (ownerRow) inviter = { instanceId: String(ownerInstance), userId: String(ownerRow.user_id) };
+        }
+      }
       // [安全 2026-12-27] 已确认是远端已知实例的群，却认不出邀请人 → fail-closed。
-      // 合法邀请（createLanGroup）members 必含建群者本人；拿不到只可能是伪造/脏数据。
+      // 合法邀请（createLanGroup）members 必含建群者本人；增量名单走上面的已落库群主回退；都拿不到只可能是伪造/脏数据。
       if (!inviter || !inviter.userId) return false;
       const inviterAlias = xlanAlias(String(ownerInstance), String(inviter.userId));
       const keys = [String(localUser?.id || '')];
