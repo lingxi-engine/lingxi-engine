@@ -17,7 +17,7 @@
 #   6. package.json INSIDE the tarball version == site version
 #   7. /download.html advertises the site version, links ONLY to the canonical
 #      /public/lingxi-engine.tar.gz (never a versioned lingxi-engine-vX.Y.Z.tar.gz name), and has no
-#      stale engine version strings (found live: page said 2.0.23 while the site served 2.0.28)
+#      stale engine version BADGE (title / <span class="ver">) - changelog history is not scanned
 #   8. if a versioned copy /public/lingxi-engine-<ver>.tar.gz is served at all, it is byte-identical
 #      to the release artifact (optional under the canonical-name contract: 404 is the expected state)
 #      (found live: v2.0.26/27/28 copies were missing, so the page's own link 404'd)
@@ -27,7 +27,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-site-consistency.ps1
 #   powershell ... -File scripts/verify-site-consistency.ps1 -ExpectedVersion 2.0.28
 param(
-    [string]$SiteUrl = 'http://203.0.113.7:8080',
+    [string]$SiteUrl = $(if ($env:LINGXI_SITE_URL) { $env:LINGXI_SITE_URL.TrimEnd('/') } else { 'https://www.lingxi-engine.com' }),
     [string]$ExpectedVersion = ''
 )
 
@@ -42,7 +42,7 @@ function HEAD($m) { Write-Host ""; Write-Host $m -ForegroundColor Cyan }
 function Get-Sha256($path) { (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLower() }
 function Get-TarFile($tar, $entry) {
     $out = Join-Path $env:TEMP ('vsc-' + [guid]::NewGuid().ToString('N') + '.tmp')
-    & tar -xzf $tar -O $entry 2>$null | Set-Content -Path $out -Encoding Byte -ErrorAction SilentlyContinue
+    & tar --force-local -xzf $tar -O $entry 2>$null | Set-Content -Path $out -Encoding Byte -ErrorAction SilentlyContinue
     if (-not (Test-Path $out)) { return $null }
     return $out
 }
@@ -60,7 +60,8 @@ try {
     Write-Host "     site version = '$siteVer'"
     Write-Host "     $siteBuilt"
     $declared = $null
-    if ($siteBuilt -match 'SHA256\s+([0-9A-Fa-f]{64})') { $declared = $matches[1].ToLower() }
+    $verAll = ($verLines -join ' ')
+    if ($verAll -match 'sha256\s*:?\s*([0-9A-Fa-f]{64})') { $declared = $matches[1].ToLower() }
     if ($declared) { OK "version.txt declares tarball SHA256 $($declared.Substring(0,16))..." }
     else { BAD "version.txt has no SHA256 field to verify against" }
     if ($ExpectedVersion) {
@@ -79,7 +80,7 @@ try {
 
     HEAD "3. version.txt INSIDE the tarball vs site version.txt"
     $tarVerFile = Join-Path $tmp 'in-pack-version.txt'
-    & cmd /c "tar -xzf `"$tar`" -O ./lingxi-engine/version.txt > `"$tarVerFile`"" 2>$null
+    & cmd /c "tar --force-local -xzf `"$tar`" -O ./lingxi-engine/version.txt > `"$tarVerFile`"" 2>$null
     if (-not (Test-Path $tarVerFile)) { BAD "version.txt missing from tarball" }
     else {
         $inVer = (Get-Content $tarVerFile -First 1).Trim()
@@ -90,7 +91,7 @@ try {
 
     HEAD "4. site/install.sh INSIDE the tarball vs served /install.sh"
     $tarShFile = Join-Path $tmp 'in-pack-install.sh'
-    & cmd /c "tar -xzf `"$tar`" -O ./lingxi-engine/site/install.sh > `"$tarShFile`"" 2>$null
+    & cmd /c "tar --force-local -xzf `"$tar`" -O ./lingxi-engine/site/install.sh > `"$tarShFile`"" 2>$null
     $servedSh = Join-Path $tmp 'served-install.sh'
     (New-Object System.Net.WebClient).DownloadFile("$SiteUrl/install.sh", $servedSh)
     if (-not (Test-Path $tarShFile)) { BAD "site/install.sh missing from tarball" }
@@ -107,7 +108,7 @@ try {
 
     HEAD "5. BUILD-INFO.json INSIDE the tarball vs site version"
     $biFile = Join-Path $tmp 'in-pack-buildinfo.json'
-    & cmd /c "tar -xzf `"$tar`" -O ./lingxi-engine/BUILD-INFO.json > `"$biFile`"" 2>$null
+    & cmd /c "tar --force-local -xzf `"$tar`" -O ./lingxi-engine/BUILD-INFO.json > `"$biFile`"" 2>$null
     if (-not (Test-Path $biFile)) { BAD "BUILD-INFO.json missing from tarball" }
     else {
         $bi = Get-Content $biFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -118,7 +119,7 @@ try {
 
     HEAD "6. package.json INSIDE the tarball vs site version"
     $pkgFile = Join-Path $tmp 'in-pack-package.json'
-    & cmd /c "tar -xzf `"$tar`" -O ./lingxi-engine/package.json > `"$pkgFile`"" 2>$null
+    & cmd /c "tar --force-local -xzf `"$tar`" -O ./lingxi-engine/package.json > `"$pkgFile`"" 2>$null
     if (-not (Test-Path $pkgFile)) { BAD "package.json missing from tarball" }
     else {
         $pkg = Get-Content $pkgFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -131,14 +132,25 @@ try {
     try {
         (New-Object System.Net.WebClient).DownloadFile("$SiteUrl/download.html", $page)
         $html = Get-Content $page -Raw -Encoding UTF8
+        # 2026-12-28: scan the PROMINENT version spots only (title + <span class="ver">). The page keeps a
+        # full changelog/history section plus code comments that legitimately name every past release
+        # (v2.0.30 - v2.0.56 on the v2.0.57 page); scanning the whole document produced a false FAIL.
+        $advVers = @()
+        foreach ($m in [regex]::Matches($html, '<span class="ver">\s*v?(\d+\.\d+\.\d+)')) { $advVers += $m.Groups[1].Value }
+        if ($html -match '(?s)<title>(.*?)</title>') {
+            foreach ($m in [regex]::Matches($Matches[1], 'v(\d+\.\d+\.\d+)')) { $advVers += $m.Groups[1].Value }
+        }
+        $advVers = $advVers | Sort-Object -Unique
+        Write-Host "     version badges (title + <span class=`"ver`">): $($advVers -join ',')"
         $pageVers = [regex]::Matches($html, 'v(\d+\.\d+\.\d+)') |
                     ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-        Write-Host "     versions mentioned on the page: $($pageVers -join ', ')"
-        if ($pageVers -contains $siteVer) { OK "download page advertises $siteVer" }
-        else { BAD "download page never mentions $siteVer (stale page - nobody uploads it?)" }
-        $stale = $pageVers | Where-Object { $_ -ne $siteVer -and $_ -notmatch '^1\.' }
-        if ($stale) { BAD "download page also advertises older engine versions: $($stale -join ', ')" }
-        else { OK "no stale engine version strings on the download page" }
+        Write-Host "     versions mentioned anywhere (incl. changelog history): $($pageVers -join ',')"
+        if ($advVers -contains $siteVer) { OK "download page advertises $siteVer" }
+        else { BAD "download page never advertises $siteVer (stale page - nobody uploads it?)" }
+        # only engine versions count; the mobile App carries its own 1.x version numbers
+        $stale = $advVers | Where-Object { $_ -ne $siteVer -and $_ -notmatch '^1\.' }
+        if ($stale) { BAD "download page badge still advertises $($stale -join ', ') (engine is $siteVer)" }
+        else { OK "no stale engine version badge on the download page" }
         if ($html -match '/public/version\.txt') { OK "download page reads /public/version.txt at runtime" }
         else { BAD "download page has no runtime version lookup - it will drift on every release" }
         # 2026-12-28: contract flipped (locked by src/tests/version-consistency.test.ts): pages must link to the

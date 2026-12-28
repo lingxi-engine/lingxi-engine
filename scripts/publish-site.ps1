@@ -1,8 +1,8 @@
 ﻿# publish-site.ps1 - package and publish LingXi Engine to the official site server
 #
 # WHY THIS SCRIPT EXISTS:
-#   http://203.0.113.7:8080/install.ps1 is the only distribution entry point.
-#   It hardcodes the download URL http://203.0.113.7:8080/public/lingxi-engine.tar.gz
+#   https://www.lingxi-engine.com/install.ps1 is the primary distribution entry point.
+#   It ships $TarballUrl = https://www.lingxi-engine.com/public/lingxi-engine.tar.gz
 #   Before this script, pack-release.ps1 only produced a LOCAL tarball and the
 #   public/ copy was uploaded by hand, which caused version drift
 #   (local 2.0.25 vs server 2.0.23): users running irm install.ps1 | iex always
@@ -20,7 +20,7 @@
 #   -Method manual  : package only, prints a manual upload checklist (no creds needed)
 #
 # Credentials are read from environment variables only - never hardcoded:
-#   LINGXI_DEPLOY_HOST   server host (default 203.0.113.7)
+#   LINGXI_DEPLOY_HOST   server host of the box that owns public/ (required for real uploads)
 #   LINGXI_DEPLOY_USER   SSH/FTP username
 #   LINGXI_DEPLOY_PORT   SSH port (default 22)
 #   LINGXI_DEPLOY_PATH   absolute path of public/ on the server
@@ -46,7 +46,11 @@ if (-not (Test-Path (Join-Path $RepoRoot 'index.ts'))) {
     $RepoRoot = (Get-Location).Path
 }
 
-$SiteUrl      = 'http://203.0.113.7:8080'
+$SiteUrl      = if ($env:LINGXI_SITE_URL) { $env:LINGXI_SITE_URL.TrimEnd('/') } else { 'https://www.lingxi-engine.com' }
+# MIRROR NOTE: 203.0.113.7 is an RFC 5737 documentation address and never resolves.
+#   The legacy mirror http://47.93.157.83:8080 was verified on 2026-12-28 to be stuck at
+#   2.0.32 while the official domain already served 2.0.57, so it is no longer the default.
+#   Override with $env:LINGXI_SITE_URL to check or publish against a self-hosted mirror.
 $InstallUrl   = "$SiteUrl/install.ps1"
 $RemoteVerUrl = "$SiteUrl/public/version.txt"
 
