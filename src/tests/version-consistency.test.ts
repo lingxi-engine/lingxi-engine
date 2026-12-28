@@ -90,6 +90,18 @@ describe('官网页面显示当前版本', () => {
     mustContain('web/changelog.html', `<h2>${V}</h2>`, '更新日志页缺少当前版本小节');
   });
 
+  it('安装页：页脚版本号（此前写成 v2.0.5，漏改且无断言覆盖）', () => {
+    mustContain('web/install.html', `返回主页</a> · ${V}`, '安装页页脚版本号未更新');
+  });
+
+  it('官网首页 official.html：头部 logo 与版权行的版本号全部同步', () => {
+    const hits = read('web/official.html').match(/<span class="ver">[^<]*<\/span>/g) ?? [];
+    expect(hits.length, `official.html 应至少有 2 处版本号（logo + 版权行），实际 ${hits.length} 处`).toBeGreaterThanOrEqual(2);
+    for (const h of hits) {
+      expect(h, 'official.html 版本号未更新').toBe(`<span class="ver">${V}</span>`);
+    }
+  });
+
   it('web/ 与 deploy/site/ 的同名页面保持一致（只改一份就会出现两个版本）', () => {
     for (const name of ['download.html', 'changelog.html']) {
       expect(read(`deploy/site/${name}`), `deploy/site/${name} 与 web/${name} 内容不一致`).toBe(read(`web/${name}`));
