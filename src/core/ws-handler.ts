@@ -1,5 +1,5 @@
 import type { WebSocket } from "ws";
-import { canUseAgent, canUseAgentRemote } from '../routes/agent-grants.js';
+import { canUseAgent, canUseAgentRemote, grantDeniedMessage } from '../routes/agent-grants.js';
 import { dispatchDebateSummary, dispatchRoundtableNext, dispatchVoteSummary, dispatchBrainstormNext } from "./chat-modes.js";
 import { Orchestrator, ORCHESTRATOR_DEFAULT_TIMEOUT_MS, type TaskNode } from "./orchestrator.js";
 import type { MessageRouter } from "./router.js";
@@ -1074,9 +1074,7 @@ async function runResponses(
           agentId: resp?.agentId,
           agentName: nameOf(String(resp?.agentId || '')),
           reason: chk.reason,
-          message: chk.reason === 'pending_approval'
-            ? '\u8be5 AI \u7684\u6388\u6743\u7533\u8bf7\u6b63\u5728\u7b49\u5f85\u4e3b\u4eba\u540c\u610f'
-            : '\u8be5 AI \u5c1a\u672a\u6388\u6743\u7ed9\u4f60\u4f7f\u7528',
+          message: grantDeniedMessage(chk.reason),
         });
       } catch { /* broadcast failure must not affect enforcement */ }
       continue;

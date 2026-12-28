@@ -18,7 +18,7 @@ import type { Express, RequestHandler } from 'express';
 import { getDB } from '../storage/db.js';
 import { getLanInstanceId, getLanPeer } from '../net/lan-discovery.js';
 import { sendToPeer } from '../net/lan-transport.js';
-import { xlanAlias } from '../net/lan-identity.js';
+import { xlanAlias, isXlanAlias } from '../net/lan-identity.js';
 
 export interface AgentGrantsDeps {
   requireAuth: RequestHandler;
@@ -195,6 +195,8 @@ export function grantDeniedMessage(reason: string): string {
     case 'agent_not_found': return '该 AI 不存在或已删除';
     case 'remote_offline': return '对方电脑当前离线（局域网里没找到它），等它上线再试';
     case 'expired': return '授权已过期，请重新申请授权';
+    case 'tool_not_granted': return '该 AI 的授权不包含这项技能，请让主人重新授权时勾选该技能';
+    case 'no_identity': return '无法识别你的身份，请重新登录后再试';
     default: return '该 AI 尚未授权给你使用，请先申请授权';
   }
 }
@@ -211,10 +213,28 @@ function myAliasOn(peerInstanceId: string, myLocalUserId: string): string {
   return inst ? xlanAlias(inst, myLocalUserId) : xlanAlias(peerInstanceId, myLocalUserId);
 }
 
-/** 某个远程 AI 的主人身份（只在跨实例好友场景有值） */
+/**
+ * 某个远程 AI 的主人身份（只在跨实例好友场景有值）。
+ * [修复 2026-12-28 owner 口径] lan_remote_identities 里同一个人可能有两行：
+ *   - 别名行 user_id = xlan:<inst>:<uid>（好友路径写入；friendships 与跨引擎私聊参与者都用它）
+ *   - 裸行   user_id = <uid>（群成员同步路径写入）
+ * 此前 `LIMIT 1` 无排序，命中裸行时 owner.user_id 与 friendships / participants 里的别名对不上，
+ * friend 范围会误判 out_of_scope、申请会被误拒「只能向好友申请」（静默误拒）。现在：
+ *   1) 优先取别名行（同优先级按 updated_at 最新）；
+ *   2) 命中裸行时把返回值的 user_id 归一化为别名（不写库，不改 instance_id / agent_id，路由不受影响）。
+ */
 function findRemoteAgentOwner(agentId: string): any | null {
   try {
-    return one('SELECT * FROM lan_remote_identities WHERE agent_id = ? LIMIT 1', [String(agentId)]);
+    const row = one(
+      `SELECT * FROM lan_remote_identities WHERE agent_id = ?
+        ORDER BY CASE WHEN user_id LIKE 'xlan:%' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`,
+      [String(agentId)]
+    );
+    if (!row) return null;
+    const uid = String(row.user_id || '');
+    const inst = String(row.instance_id || '');
+    if (uid && inst && !isXlanAlias(uid)) return { ...row, user_id: xlanAlias(inst, uid) };
+    return row;
   } catch { return null; }
 }
 
@@ -324,7 +344,7 @@ export function peerUserIdOfPrivateChat(chatId: string, granteeId: string): stri
     const chat = one('SELECT type FROM chats WHERE id=? LIMIT 1', [cid]);
     if (!chat || String(chat.type || 'private') !== 'private') return undefined;
     const rows = q('SELECT DISTINCT user_id FROM participants WHERE chat_id=? AND user_id IS NOT NULL', [cid]);
-    const ids = rows.map((r: any) => String(r.user_id || '')).filter(Boolean);
+    const ids = rows.map((r: { user_id?: unknown }) => String(r.user_id || '')).filter(Boolean);
     if (ids.length !== 2) return undefined;
     const others = ids.filter((id) => id !== me);
     return others.length === 1 ? others[0] : undefined;

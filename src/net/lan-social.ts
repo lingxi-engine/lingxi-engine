@@ -992,18 +992,19 @@ export class LanSocialHub {
         // 无可信来源（本机调用/历史数据）：认不出的实例 fail-closed，不再静默放行
         return false;
       }
-      let inviter: any = (members || []).find((x) => String((x as any).instanceId || '') === String(ownerInstance));
+      let inviter: { instanceId?: string; userId?: string } | undefined =
+        (members || []).find((x) => String((x as any).instanceId || '') === String(ownerInstance));
       // [修复 2026-12-28 增量拉人] 传入名单可能是「增量名单」（inviteToGroup 的 added / group-member-added 的 addedMembers），
       // 其中不含群主本人——但群主身份已由本机落库的群壳 / 成员表持有。回退读取已落库的群主身份：
       //   - 群壳 owner_user_id 只在「发送方 == 群主实例」的可信路径写入（见 materializeGroupLocally 的信任锚点）；
       //   - 成员表 role=owner 行同样只标在群主实例本人那一行（isOwnerRow 要求 instanceId === normalizedOwner）。
       // 因此回退不放宽信任：仍要求群主实例是已知远端实例、且鉴权发送方（若有）== 群主；查不到群主身份 → 依旧 fail-closed。
       if ((!inviter || !inviter.userId) && groupId) {
-        const persisted = getLanGroup(groupId) as any;
+        const persisted = getLanGroup(groupId) as { owner_instance?: string; owner_user_id?: string } | undefined;
         if (persisted && String(persisted.owner_instance || '') === String(ownerInstance) && persisted.owner_user_id) {
           inviter = { instanceId: String(ownerInstance), userId: String(persisted.owner_user_id) };
         } else {
-          const ownerRow = (getLanGroupMembers(groupId) as any[]).find((x) =>
+          const ownerRow = (getLanGroupMembers(groupId) as { instance_id?: string; role?: string; user_id?: string }[]).find((x) =>
             String(x.instance_id || '') === String(ownerInstance) && String(x.role || '') === 'owner' && x.user_id);
           if (ownerRow) inviter = { instanceId: String(ownerInstance), userId: String(ownerRow.user_id) };
         }
