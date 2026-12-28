@@ -144,16 +144,18 @@ index.ts (4468 行)                    ← HTTP + WebSocket 主入口
 
 ## 🔄 升级与发布
 
-### 两条升级路径，机制完全不同
+### 三条路径，机制完全不同
 
 | 路径 | 实际行为 | 适用场景 |
 | --- | --- | --- |
-| **管理后台点「🔄 一键升级到最新版」** | `POST /api/update`。权限：管理员，或本机访问（`UPDATE_ALLOW_LOCAL` 非 `0`；`index.ts:5359`），或单用户实例（`users` 表 ≤1 行）；否则 403。有 `.git` → `git pull --ff-only` → `npm install` → 重启。**没有 `.git` 时不会报错，而是自动走 tar 分支**：从 `UPDATE_URL`（默认 `https://www.lingxi-engine.com/public/lingxi-engine.tar.gz`）下载整包 → 解压 → 版本比较（不高于本地则返回 `upToDate:true`）→ 备份到 `_backup_preupdate_<ts>` → 只覆盖 `copyList` 里的代码（**不碰 `data/`、`.env`、`node_modules`**）→ `npm install` → 重启。 | git clone 部署、tar 包部署通用 |
-| **`irm https://www.lingxi-engine.com/install.ps1 \| iex`** | 从 `https://www.lingxi-engine.com/public/lingxi-engine.tar.gz` 下载安装包（自建镜像用 `$env:LINGXI_TARBALL_URL` 覆盖），`robocopy /E /IS /IT` 覆盖到 `%USERPROFILE%\lingxi-engine`，`npm install`，结束 3456 端口进程后重启 | tar 包部署 / 全新安装 |
+| **后台「🔄 一键升级到最新版」→ git 分支** | `POST /api/update`。权限：管理员，或本机访问（`UPDATE_ALLOW_LOCAL` 非 `0`，且无 `X-Forwarded-For`、`req.ip` 为 `127.0.0.1`/`::1`；`index.ts:5360-5372`），或单用户实例（`users` 表 ≤1 行）；三者皆不满足才 403（拦截在任何 `execSync`/`fetch` 之前，无副作用）。部署目录有 `.git` 时：`git pull --ff-only` → `npm install` → 约 1.2s 后重启（win32 走 `scripts/restart-engine.ps1`，*nix 走 `pm2 restart lingxi`）。`npm install` 失败返回 500 `npm_failed` 且**不重启**。 | git clone 部署（`origin` 必须指向远端或可用镜像；`origin` 是本地路径时拉不到新版本） |
+| **后台「🔄 一键升级到最新版」→ tar 分支** | 没有 `.git` 时**不会报错**：从 `UPDATE_URL`（默认 `https://www.lingxi-engine.com/public/lingxi-engine.tar.gz`）下载整包 → 体积 + gzip 魔数校验 → 解压 → 版本比较（不高于本地则返回 `{ok:true, upToDate:true}`，无副作用）→ 备份到 `_backup_preupdate_<ts>` → **只按白名单覆盖代码**（`src` `web` `skills` `scripts` `mobile-app` `docs` `deploy` `tests` + `package.json` / `package-lock.json` / `index.ts` / `version.txt` / `tsconfig.json` / `README.md` / `LICENSE` / `BUILD-INFO.json`）→ `npm install` → 重启。**不碰 `data/`、`.env`、`node_modules`** | tar 包部署的日常升级 |
+| **`irm https://www.lingxi-engine.com/install.ps1 \| iex`** | 下载 `https://www.lingxi-engine.com/public/lingxi-engine.tar.gz`（自建镜像用 `$env:LINGXI_TARBALL_URL` 覆盖，须在**同一会话前置赋值**，`irm…\|iex` 那一行里设不了）→ ≥1MB + gzip 魔数校验 → tar 解压 → `robocopy /E /IS /IT` 覆盖到 `%USERPROFILE%\lingxi-engine`（**无 `/PURGE`**）→ `npm install`（先 npmmirror，失败切官方，另补 `@esbuild/win32-*`）→ 重建 `data/` `uploads/` `workspace/` 并**强制写入 `data\sandbox-config.json = {"enabled":false}`** → `.env` 存在则不动、不存在才生成（自动 `JWT_SECRET` / `ADMIN_TOKEN`）→ 重写 `start-lingxi.cmd` 与桌面快捷方式 → 结束 pm2 / 3456 端口 / `lingxi-engine` 相关进程 → 启动 | tar 包部署 / 全新安装 |
 
-> ⚠️ **install.ps1 是镜像覆盖，不是 merge。** 它会用包内文件盖掉目标目录同名文件（不删除多余文件）。
+> ⚠️ **install.ps1 是镜像覆盖，不是 merge，也不是「升级」。** `robocopy /E /IS /IT` 会用包内同名文件盖掉目标目录（`/IS` 连「时间、大小都相同」的文件也会重写），只是不删除多余文件。
 > 部署目录里的本地改动可能被覆盖回旧版——这是「工作区被拽回旧版本」的成因。
-> `.env` 会被检测并跳过，`data/` 不受影响。
+> `.env` 之所以不受影响，根本原因是**打包容斥 `.env`**（`scripts/pack-release.ps1` 的 `Remove-EnvFiles` + 包后校验「no real .env files」），**`robocopy` 本身并不排除它**；安装脚本第 5 节只在 `.env` 缺失时才生成。
+> `data/` 里的数据文件不会被包内文件覆盖（打包容斥 `data/`），但 **`data\sandbox-config.json` 每次安装都会被强制重置为 `{"enabled":false}`**，`start-lingxi.cmd` 也会被重写。
 >
 > 📌 **升级地址以线上脚本里的 `$TarballUrl` 为唯一权威**（`site/install.ps1:32`）。当前官方入口是 `https://www.lingxi-engine.com/public/lingxi-engine.tar.gz`（实测 HTTP 200）。`http://<SERVER_IP>:8080/public/lingxi-engine.tar.gz` 只在你自己维护该服务器 `public/` 目录时才成立——`47.93.157.83:8080` 上的那份镜像实测停留在 **2.0.32**，而官网已是 **2.0.57**，别再指向它。线上规范名是 `lingxi-engine.tar.gz`；同时存在一份与当前发布版**字节一致**的归档副本 `lingxi-engine-v<ver>.tar.gz`（2026-12-28 实测：`lingxi-engine-v2.0.57.tar.gz` HTTP 200，SHA256 与 `version.txt` 声明一致）。任何 `lingxi-` / `lingxi-<ver>` 短名的包都不存在（实测 404）——命令行里别省掉 `-engine`。
 
