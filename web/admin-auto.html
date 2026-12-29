@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>灵犀引擎 - 管理后台（自动登录）</title>
+<script>
+/* 自动登录中转页（admin-auto.html）
+ * 支持两种写法：
+ *   admin-auto.html?token=xxxx    （推荐，桌面快捷方式用这个）
+ *   admin-auto.html#token=xxxx    （hash 版，不进服务器日志）
+ * 流程：读 token → 写 localStorage.adminToken → 抹掉地址栏参数 → 跳 /admin.html
+ * 本页面本身不含任何密钥。
+ */
+(function () {
+  var token = '';
+  try {
+    var s = location.search || '';
+    var hs = s.match(/[?&]token=([^&]*)/);
+    if (hs && hs[1]) token = decodeURIComponent(hs[1]);
+  } catch (e) {}
+  if (!token) {
+    try {
+      var h = location.hash || '';
+      var hm = h.match(/[#&?]token=([^&]*)/);
+      if (hm && hm[1]) token = decodeURIComponent(hm[1]);
+    } catch (e) {}
+  }
+  try { if (token) localStorage.setItem('adminToken', token); } catch (e) {}
+  try { history.replaceState(null, '', location.pathname); } catch (e) {}
+  location.replace('/admin.html');
+})();
+</script>
+</head>
+<body style="background:#0d1117;color:#c9d1d9;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
+  <div>正在进入管理后台…</div>
+</body>
+</html>

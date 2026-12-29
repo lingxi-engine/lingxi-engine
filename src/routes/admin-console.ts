@@ -65,6 +65,11 @@ export function registerAdminConsoleRoutes(app: Express, ctx: AdminConsoleContex
     } catch { return 0; }
   };
 
+  // 20261229 修复：ban/unban 此前不校验用户是否存在，打错 ID 也返回「已封禁」。
+  const userExists = (id: string): boolean => {
+    try { return !!getDB().prepare('SELECT 1 AS x FROM users WHERE id = ?').get(id); } catch { return false; }
+  };
+
   app.get('/api/admin/dashboard', (_req, res) => {
     try {
       // 注意：users 表含 password_hash，必须显式选列，不能 SELECT *
@@ -101,6 +106,9 @@ export function registerAdminConsoleRoutes(app: Express, ctx: AdminConsoleContex
   app.post('/api/admin/users/:id/ban', (req, res) => {
     try {
       const userId = String(req.params.id);
+      if (!userExists(userId)) {
+        return res.status(404).json({ ok: false, error: '用户不存在：' + userId });
+      }
       const d = getDB();
       d.run("UPDATE users SET status = 'banned', updated_at = ? WHERE id = ?", [Date.now(), userId]);
       try { d.run('UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', [Date.now(), userId]); } catch { /* 表结构升级中则忽略 */ }
@@ -124,6 +132,9 @@ export function registerAdminConsoleRoutes(app: Express, ctx: AdminConsoleContex
   app.post('/api/admin/users/:id/unban', (req, res) => {
     try {
       const userId = String(req.params.id);
+      if (!userExists(userId)) {
+        return res.status(404).json({ ok: false, error: '用户不存在：' + userId });
+      }
       getDB().run("UPDATE users SET status = 'offline', updated_at = ? WHERE id = ?", [Date.now(), userId]);
       recordAudit({ action: 'user.unban', actor: 'admin-token', target: userId, ip: actorFromReq(req).ip });
       res.json({ ok: true, message: '已解封' });
