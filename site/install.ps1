@@ -92,24 +92,103 @@ if ($needNode) {
 }
 
 # --- 2. Download ---
+# The cross-border link to the download server can be LOSSY (25% packet loss observed
+# in the wild during evening peak). A single TCP stream then collapses to a few KB/s
+# and a plain 300s Invoke-WebRequest times out on a 2MB file. Strategy:
+#   a) Local-file escape hatch: $env:LINGXI_TARBALL_URL may point to an already
+#      downloaded tarball (browser / download manager / USB copy) - skip the network.
+#   b) curl.exe with RESUME (-C -) in a retry loop: every attempt keeps the bytes
+#      already fetched, so even a 5KB/s link finishes eventually.
+#   c) Invoke-WebRequest fallback when curl.exe is missing (Windows older than 10 1809).
 W-Info "Downloading LingXi Engine..."
 $tb = Join-Path $env:TEMP "lingxi-engine.tar.gz"
-try {
-    Invoke-WebRequest -Uri $TarballUrl -OutFile $tb -UseBasicParsing -TimeoutSec 300
-} catch {
-    try { Invoke-WebRequest -Uri $TarballUrl -OutFile $tb -UseBasicParsing -TimeoutSec 300 }
-    catch { W-Fail "Cannot download $TarballUrl ($($_.Exception.Message)). Check your network/proxy. If the server returned 502/503, wait a minute and retry." }
+
+function Test-GzipMagic($path) {
+    try {
+        $fs = [System.IO.File]::OpenRead($path)
+        $b1 = $fs.ReadByte(); $b2 = $fs.ReadByte(); $fs.Close()
+        return ($b1 -eq 0x1F -and $b2 -eq 0x8B)
+    } catch { return $false }
 }
-# Guard against HTML error pages saved as .tar.gz (proxy interception, 502 bodies, etc.)
-if (-not (Test-Path $tb) -or (Get-Item $tb).Length -lt 1MB) {
-    W-Fail "Downloaded file is missing or suspiciously small - the server likely returned an error page. Retry in a few minutes."
+function Test-Tarball($path) {
+    if (-not (Test-Path $path)) { return $false }
+    if ((Get-Item $path).Length -lt 1MB) { return $false }
+    return (Test-GzipMagic $path)
 }
-$fsCheck = [System.IO.File]::OpenRead($tb)
-$magic1 = $fsCheck.ReadByte(); $magic2 = $fsCheck.ReadByte()
-$fsCheck.Close()
-if ($magic1 -ne 0x1F -or $magic2 -ne 0x8B) {
-    Remove-Item $tb -Force -EA SilentlyContinue
-    W-Fail "Downloaded file is not a gzip archive (HTML error page?). URL: $TarballUrl"
+function Test-TarballReadable($path) {
+    # Full integrity check: list every member. A truncated download still has valid
+    # gzip magic and can exceed the 1MB sanity floor, so size+magic alone is NOT
+    # proof of completeness. tar -tzf walks the whole stream and fails on truncation.
+    $tarExe = "$env:SystemRoot\System32\tar.exe"
+    if (-not (Test-Path $tarExe)) { return $true }
+    $prevEAP2 = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $tarExe -tzf $path 2>&1 | Out-Null
+    $rc = $LASTEXITCODE
+    $ErrorActionPreference = $prevEAP2
+    return ($rc -eq 0)
+}
+
+$dlOK = $false
+# (a) local file override - LINGXI_TARBALL_URL can be a URL or a local file path
+if ($TarballUrl -notmatch '^https?://' -and (Test-Path $TarballUrl -PathType Leaf)) {
+    Copy-Item $TarballUrl $tb -Force
+    if ((Test-Tarball $tb) -and (Test-TarballReadable $tb)) {
+        $dlOK = $true
+        W-OK "Using local tarball: $TarballUrl"
+    } else {
+        W-Warn "LINGXI_TARBALL_URL points to a local file but it is not a complete, valid tarball (truncated, corrupt or too small). Downloading instead."
+    }
+}
+# (b) curl.exe with resume + retry
+if (-not $dlOK) {
+    $curlExe = "$env:SystemRoot\System32\curl.exe"
+    if (Test-Path $curlExe) {
+        # A stale HTML error page from an older install attempt would poison resume - drop it.
+        # A partial gzip (magic OK, size < full) is a valid resume candidate - keep it.
+        if ((Test-Path $tb) -and -not (Test-GzipMagic $tb)) { Remove-Item $tb -Force -EA SilentlyContinue }
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        for ($attempt = 1; $attempt -le 12 -and -not $dlOK; $attempt++) {
+            $have = 0
+            if (Test-Path $tb) { $have = (Get-Item $tb).Length }
+            W-Info ("Download attempt {0}/12 (resuming from {1:N0} bytes)..." -f $attempt, $have)
+            # --speed-limit/--speed-time: abort a stalled stream (<512B/s for 45s) and retry.
+            # --max-time: cap each attempt; -C - keeps partial bytes for the next attempt.
+            & $curlExe -sS -L -C - --connect-timeout 20 --max-time 240 --speed-limit 512 --speed-time 45 -o $tb $TarballUrl 2>&1 | Out-Null
+            $curlCode = $LASTEXITCODE
+            # exit 0 = curl received the full response body. Any other code (28 timeout,
+            # 18 partial, 56 recv-error...) means INCOMPLETE - keep the bytes and resume.
+            if ($curlCode -eq 0 -and (Test-Tarball $tb)) {
+                if (Test-TarballReadable $tb) {
+                    $dlOK = $true
+                } else {
+                    W-Warn "Transfer finished but the archive is corrupt - restarting from scratch."
+                    Remove-Item $tb -Force -EA SilentlyContinue
+                }
+            } else {
+                # 33/36 = server refused byte ranges: start over from scratch next attempt.
+                if ($curlCode -eq 33 -or $curlCode -eq 36) { Remove-Item $tb -Force -EA SilentlyContinue }
+                # An HTML error page served with HTTP 200 (captive portal / proxy) would
+                # poison the next resume - drop anything without gzip magic.
+                if ((Test-Path $tb) -and -not (Test-GzipMagic $tb)) { Remove-Item $tb -Force -EA SilentlyContinue }
+                Start-Sleep -Seconds 2
+            }
+        }
+        $ErrorActionPreference = $prevEAP
+    } else {
+        # (c) no curl.exe (pre-1809 Windows): IWR with a longer timeout, two tries
+        W-Warn "curl.exe not found (Windows 10 1809+ recommended). Falling back to Invoke-WebRequest..."
+        try {
+            Invoke-WebRequest -Uri $TarballUrl -OutFile $tb -UseBasicParsing -TimeoutSec 600
+        } catch {
+            try { Invoke-WebRequest -Uri $TarballUrl -OutFile $tb -UseBasicParsing -TimeoutSec 600 } catch {}
+        }
+        if ((Test-Tarball $tb) -and (Test-TarballReadable $tb)) { $dlOK = $true }
+    }
+}
+if (-not $dlOK) {
+    W-Fail 'Cannot download the engine tarball after 12 resumed attempts. The link to the download server is probably lossy right now. Two options: (1) retry in a few minutes (off-peak is much faster); (2) download https://www.lingxi-engine.com/public/lingxi-engine.tar.gz in your browser or a download manager (they resume better), save it anywhere, then run the installer with $env:LINGXI_TARBALL_URL set to that local file path - the installer will skip the network download entirely.'
 }
 $sz = [math]::Round((Get-Item $tb).Length/1KB)
 W-OK "Downloaded ($sz KB)"

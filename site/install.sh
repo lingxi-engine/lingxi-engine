@@ -37,7 +37,7 @@ fi
 # 版本号从 version.txt 动态读取（与仓库/git tag 单一源头，杜绝显示漂移）
 VERSION="unknown"
 BASE_URL="${LINGXI_BASE_URL:-https://www.lingxi-engine.com}"
-TARBALL_URL="$BASE_URL/public/lingxi-engine.tar.gz"
+TARBALL_URL="${LINGXI_TARBALL_URL:-$BASE_URL/public/lingxi-engine.tar.gz}"
 INSTALL_DIR="$HOME/lingxi-engine"
 PORT=3456
 PLIST_LABEL="com.lingxi.engine"
@@ -292,7 +292,44 @@ EXTRACT_TMP="/tmp/lingxi-extract-$$"
 if [ "$DRY_RUN" = "1" ]; then
     echo "  [dry-run] curl $TARBALL_URL -> /tmp 并解压到 $INSTALL_DIR"
 else
-    curl -fsSL -o /tmp/lingxi-engine.tar.gz "$TARBALL_URL"
+    # 跨境链路可能严重丢包（实测晚高峰 25% 丢包），单条 TCP 流会塌缩到几 KB/s，
+    # 裸 curl 一次下不完 2MB 包。改用断点续传(-C -)+重试循环：每次失败保留已下载字节。
+    # 逃生门: LINGXI_TARBALL_URL 可指向本地已下载好的 tar.gz（浏览器/下载器/ U 盘拷贝）。
+    TB_TMP=/tmp/lingxi-engine.tar.gz
+    if [ -n "${LINGXI_TARBALL_URL:-}" ] && [ -f "${LINGXI_TARBALL_URL}" ]; then
+        cp "${LINGXI_TARBALL_URL}" "$TB_TMP"
+        ok "使用本地安装包: ${LINGXI_TARBALL_URL}"
+    else
+        DL_OK=0
+        for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            HAVE=0
+            if [ -f "$TB_TMP" ]; then HAVE=$(wc -c < "$TB_TMP"); fi
+            say "下载尝试 $attempt/12（从 $HAVE 字节续传）..."
+            if curl -fL -C - --connect-timeout 20 --max-time 240 --speed-limit 512 --speed-time 45 -o "$TB_TMP" "$TARBALL_URL"; then
+                DL_OK=1
+                break
+            else
+                RC=$?
+            fi
+            # 33/36 = 服务器拒绝 Range 续传：删掉重来
+            if [ "$RC" = "33" ] || [ "$RC" = "36" ]; then rm -f "$TB_TMP"; fi
+            sleep 2
+        done
+        if [ "$DL_OK" != "1" ]; then
+            die "下载失败（已续传重试 12 次）。链路当前可能严重丢包：稍后重试，或用浏览器下载 $TARBALL_URL 后设置 LINGXI_TARBALL_URL=/路径/lingxi-engine.tar.gz 再运行本脚本"
+        fi
+    fi
+    # 防 HTML 错误页伪装成 tar.gz（代理拦截 / 502 页面）
+    TB_SIZE=$(wc -c < "$TB_TMP")
+    if [ "$TB_SIZE" -lt 1000000 ]; then
+        die "下载文件过小（$TB_SIZE 字节），疑似错误页。请稍后重试"
+    fi
+    # 完整性校验：截断的包 gzip 魔数仍有效、大小也可能 >1MB，仅查大小不够。
+    # tar -tzf 走完整流，截断即失败（与 install.ps1 的 Test-TarballReadable 同级）。
+    if ! tar -tzf "$TB_TMP" >/dev/null 2>&1; then
+        rm -f "$TB_TMP"
+        die "安装包不完整或已损坏（tar 完整性校验失败）。已清理缓存，请重新运行本脚本；若使用本地安装包，请确认文件已完整下载"
+    fi
     mkdir -p "$EXTRACT_TMP"
     tar -xzf /tmp/lingxi-engine.tar.gz -C "$EXTRACT_TMP"
     rm -f /tmp/lingxi-engine.tar.gz
