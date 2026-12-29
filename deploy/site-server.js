@@ -1,4 +1,5 @@
 const http = require('http');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 
@@ -94,25 +95,29 @@ function proxyToEnginePfx(req, res, pfx) {
   req.pipe(proxy);
 }
 
-function proxyWsToEngine(req, socket, head) {
-  const options = {
-    hostname: '127.0.0.1',
-    port: ENGINE_PORT,
-    path: req.url,
-    method: 'GET',
-    headers: { ...req.headers, host: '127.0.0.1:' + ENGINE_PORT },
-  };
-  const proxy = http.request(options);
-  proxy.on('upgrade', (proxyRes, proxySocket) => {
-    socket.write('HTTP/1.1 101 Switching Protocols\r\n' +
-      Object.entries(proxyRes.headers).map(([k,v]) => k + ': ' + v).join('\r\n') + '\r\n\r\n');
-    if (head.length) proxySocket.write(head);
-    proxySocket.pipe(socket);
-    socket.pipe(proxySocket);
+function proxyWsToEngine(req, socket, head, fwdPath) {
+  // 用裸 TCP 透传握手：状态码/响应头/尾随字节原样转发，不做二次解析
+  const up = net.connect(ENGINE_PORT, '127.0.0.1', () => {
+    let raw = 'GET ' + (fwdPath || req.url) + ' HTTP/1.1\r\n';
+    const rh = req.rawHeaders || [];
+    for (let i = 0; i < rh.length; i += 2) {
+      const k = rh[i];
+      if (String(k).toLowerCase() === 'host') continue;
+      raw += k + ': ' + rh[i + 1] + '\r\n';
+    }
+    raw += 'Host: 127.0.0.1:' + ENGINE_PORT + '\r\n\r\n';
+    up.write(raw);
+    if (head && head.length) up.write(head);
+    up.pipe(socket);
+    socket.pipe(up);
   });
-  proxy.on('error', () => { socket.destroy(); });
-  proxy.end();
+  // 双向错误收敛，避免未捕获 error 打挂进程
+  up.on('error', () => socket.destroy());
+  socket.on('error', () => up.destroy());
+  socket.on('close', () => up.destroy());
+  up.on('close', () => socket.destroy());
 }
+
 const server = http.createServer((req, res) => {
   // 2026-09-12: malformed URI (bare % etc.) must not crash - fall back to raw path
   let urlPath;
@@ -252,15 +257,16 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(filePath).pipe(res);
 });
 
-// ===== WebSocket 代理已关闭 — 引擎不对外开放 =====
-server.on('upgrade', (req, socket, head) => {
-  socket.destroy();
-});
+// ===== WebSocket 升级：默认一律拒绝（引擎不对外开放，fail-closed） =====
+// 只有显式设置 ALLOW_WS_PROXY=1 才允许 /ws（及移动端前缀 /m/ws）转发到引擎。
+// 注意：这里必须是「一个」监听器 —— 以前有两个，第一个无条件 socket.destroy()，
+// 导致第二个 /ws 代理永远轮不到（官网 wsConnections 恒为 0 的原因）。
+const ALLOW_WS_PROXY = process.env.ALLOW_WS_PROXY === '1';
 
-server.on("upgrade", (req, socket, head) => {
-  if (req.url && req.url.startsWith("/ws")) {
-    return proxyWsToEngine(req, socket, head);
-  }
+server.on('upgrade', (req, socket, head) => {
+  if (!ALLOW_WS_PROXY || !req.url) return socket.destroy();
+  if (req.url.startsWith('/ws')) return proxyWsToEngine(req, socket, head, req.url);
+  if (req.url.startsWith('/m/ws')) return proxyWsToEngine(req, socket, head, req.url.slice(2));
   socket.destroy();
 });
 
