@@ -151,12 +151,12 @@ W-OK "artifact: $tarball ($sizeKB KB)"
 
 # ---------- 5. generate version.txt (same format as live) ----------
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-$sha = (Get-FileHash -Algorithm SHA256 $tarball).Hash
+$sha = (Get-FileHash -Algorithm SHA256 $tarball).Hash.ToLower()
 $tarballBytes = (Get-Item $tarball).Length
 $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 # 四行格式，与线上既有 version.txt 一致；安装脚本只读首行（head -n1），
 # 其余三行供人工/脚本核对下载包完整性。
-$verBody = "$LocalVersion`n sha256: $sha`n size: $tarballBytes`n built: $stamp"
+$verBody = "$LocalVersion`nsha256: $sha`nsize: $tarballBytes`nbuilt: $stamp"
 $verFile = Join-Path $OutDir 'version.txt'
 # v2.0.26 FIX: [System.Text.Encoding]::UTF8 emits a BOM (EF BB BF), which made the
 # remote version.txt read back as "<BOM>2.0.25". String.Trim() does NOT strip U+FEFF,
