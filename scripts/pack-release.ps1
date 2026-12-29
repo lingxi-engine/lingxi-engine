@@ -93,7 +93,7 @@ function Remove-JunkFiles($path) {
 
     # 2026-12-23: 管理后台页面不得进发布包（用户要求：官网后台不公开）
     Get-ChildItem $path -Recurse -Force -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -in @('admin.html','platform-admin.html') } |
+        Where-Object { $_.Name -in @('admin.html','platform-admin.html','admin-auto.html') } |
         ForEach-Object {
             Write-Host "  [EXCLUDE] admin-page -> $($_.FullName)" -ForegroundColor DarkGray
             Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
