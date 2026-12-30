@@ -2317,11 +2317,14 @@ async function sendRequest(to, _presetMsg, _instanceId) {
     const fromUserId = lanMeId || clientId;
     // v2.0.11: 。authToken 时优先走 platformApi，失败回退本地 api
     let d;
+    // 2026-12-30 FIX: toNumericId 支持数字ID/邮箱/用户名（后端统一解析）；Number() 会把非数字变 NaN→null→400
+    const toRef = /^\d+$/.test(uid) ? Number(uid) : uid;
+    const _frBody = { fromUserId, toNumericId: toRef, message, instanceId: _instanceId || undefined };
     if (authToken) {
-      d = await platformApi('/api/lan/friend-request', 'POST', { fromUserId, toNumericId: Number(to), message, instanceId: _instanceId || undefined });
-      if (!d || d.ok === false) { d = await api('/api/lan/friend-request', 'POST', { fromUserId, toNumericId: Number(to), message, instanceId: _instanceId || undefined }); }
+      try { d = await platformApi('/api/lan/friend-request', 'POST', _frBody); } catch (_pe) { d = null; }
+      if (!d || d.ok === false) { d = await api('/api/lan/friend-request', 'POST', _frBody); }
     } else {
-      d = await api('/api/lan/friend-request', 'POST', { fromUserId, toNumericId: Number(to), message, instanceId: _instanceId || undefined });
+      d = await api('/api/lan/friend-request', 'POST', _frBody);
     }
     if (d.error) { toast(_errMsg(d, '发送失败')); return false; }
     // 2026-12-12 FIX：同实例 autoAccept 时后端直接返回 status='accepted'（已是好友）。
@@ -2344,14 +2347,14 @@ async function loadFriends() {
   try {
     let d;
     if (authToken) {
-      d = await platformApi('/api/lan/friends?userId=' + encodeURIComponent(lanMeId || clientId), 'GET');
+      try { d = await platformApi('/api/lan/friends?userId=' + encodeURIComponent(lanMeId || clientId), 'GET'); } catch (_pe) { d = null; }
       // v2.0.11: platformApi 失败时回退到本。API
       if (!d || d.ok === false) {
         // 平台失败只回退本地接口，不清 token
-        d = await api('/api/friends/list?userId=' + encodeURIComponent(clientId));
+        d = await api('/api/friends/list?userId=' + encodeURIComponent(lanMeId || clientId));
       }
     } else {
-      d = await api('/api/friends/list?userId=' + encodeURIComponent(clientId));
+      d = await api('/api/friends/list?userId=' + encodeURIComponent(lanMeId || clientId));
     }
     // 去重（同一好友可能有多条记录）
     const seen = new Set();
@@ -2433,7 +2436,7 @@ async function loadRequests() {
   try {
     let d;
     if (authToken) {
-      d = await platformApi('/api/lan/friend-requests?userId=' + encodeURIComponent(lanMeId || clientId), 'GET');
+      try { d = await platformApi('/api/lan/friend-requests?userId=' + encodeURIComponent(lanMeId || clientId), 'GET'); } catch (_pe) { d = null; }
       // v2.0.11: platformApi 失败。01/token无效/空响应）时回退到本。API
       // 修复：回退查询必须。lanMeId（本机真。DB 用户 ID），clientId 。friendships.to_user_id 不匹配会导致收不到请。
       if (!d || d.ok === false) {
@@ -2537,15 +2540,20 @@ function renderRequests() {
 async function respondReq(rid, action) {
   try {
     let d;
+    const _rrBody = { requestId: rid, action, userId: lanMeId || clientId };
     if (authToken) {
-      d = await platformApi('/api/lan/friend-respond', 'POST', { requestId: rid, action, userId: lanMeId || clientId });
-      // v2.0.11: platformApi 失败时回退本地 API
-      if (!d || d.ok === false) { d = await api('/api/friends/respond', 'POST', { requestId: rid, action }); }
-      if (d.error) { toast(d.error); return; }
-    } else {
-      d = await api('/api/friends/respond', 'POST', { requestId: rid, action });
-      if (d.error) { toast(d.error); return; }
+      try { d = await platformApi('/api/lan/friend-respond', 'POST', _rrBody); } catch (_pe) { d = null; }
     }
+    // 2026-12-30 FIX: 先回退本地 lan 路由（请求存在 lanSocial），再回退 DB 路由；错误用 _errMsg 提取
+    if (!d || d.ok === false) {
+      try { d = await api('/api/lan/friend-respond', 'POST', _rrBody); } catch (_le) { d = null; }
+    }
+    if (!d || (d.ok === false && d.status !== 'accepted')) {
+      d = await api('/api/friends/respond', 'POST', { requestId: rid, action });
+    }
+    // 已 accepted（重复点击/对方已同意）按成功处理，刷新列表
+    if (d && d.status === 'accepted') { toast(t('friends.accepted')); loadFriends(); loadRequests(); return; }
+    if (!d || d.ok === false || d.error) { toast(_errMsg(d, t('err.operationFail'))); loadRequests(); return; }
     toast(action==='accept'?t('friends.accepted'):t('friends.rejected'));
     loadFriends(); loadRequests();
   } catch(e) { toast(t('err.operationFail')); }
@@ -2556,12 +2564,12 @@ async function withdrawRequest(rid) {
     // F2 修复：本地模式也真正调撤回 API；平台无此路由时回退本地 /api/friends/request/:id
     let d;
     if (authToken) {
-      d = await platformApi('/api/lan/friend-request/' + rid, 'DELETE');
+      try { d = await platformApi('/api/lan/friend-request/' + rid, 'DELETE'); } catch (_pe) { d = null; }
       if (!d || d.ok === false) { d = await api('/api/friends/request/' + rid, 'DELETE'); }
     } else {
       d = await api('/api/friends/request/' + rid, 'DELETE');
     }
-    if (d && d.error) { toast(d.error); return; }
+    if (d && d.error) { toast(_errMsg(d, t('err.operationFail'))); return; }
     toast(t('friends.withdrawn')); loadRequests();
   } catch(e) { toast(t('err.operationFail')); }
 }
@@ -3738,6 +3746,12 @@ async function sendAuthEmailCode() {
     let r;
     try { r = await platformApi('/api/auth/send-code', 'POST', { email, purpose: 'register' }); if (!r || r.error) throw new Error('platform miss'); }
     catch (pe) { r = await api('/api/auth/send-code', 'POST', { email, purpose: 'register' }); }
+    // 2026-12-30 FIX: api() 非 2xx 返回响应体不抛错；429/SMTP 失败不能显示"已发送"并锁按钮
+    if (!r || r.ok === false || r.error) {
+      const _ra = (r && (r.retryAfter || (r.error && r.error.retryAfter))) || 0;
+      msgEl.textContent = '⚠' + _errMsg(r, '发送失败，请稍后重试') + (_ra ? '（' + _ra + 's 后可重试）' : '');
+      return;
+    }
     if (r.devCode) {
       document.getElementById('authEmailCode').value = String(r.devCode);
       msgEl.textContent = '本地模式：验证码已自动填入';

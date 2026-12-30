@@ -271,14 +271,24 @@ async function main() {
       const { email, password, display_name } = req.body || {};
       if (!email || !password) return res.status(400).json({ error: '需要 email 和 password' });
       if (String(password).length < 6) return res.status(400).json({ error: '密码至少 6 位' });
-      const userId = `user-${Date.now()}`;
-      db.createUser(userId, display_name || email.split('@')[0], email);
-      // 修复：注册时写入 bcrypt 密码哈希，与主引擎 /api/auth/register 一致
+      if (Buffer.byteLength(String(password), 'utf8') > 72) return res.status(400).json({ error: '密码过长（最多 72 字节）' });
+      // 2026-12-30 FIX: 邮箱规范化 + 查重，与主引擎一致
+      const normEmail = String(email).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normEmail)) return res.status(400).json({ error: '请输入有效的邮箱地址' });
+      if (db.getUserByEmail(normEmail)) return res.status(409).json({ error: '该邮箱已注册' });
+      // 2026-12-30 FIX: 随机后缀防同毫秒 ID 碰撞
+      const userId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      // 先哈希后建号：哈希失败不会留下无密码账号
+      const hash = await bcrypt.hash(String(password), 12);
+      db.createUser(userId, display_name || normEmail.split('@')[0], normEmail);
       try {
-        const hash = await bcrypt.hash(String(password), 12); // 2026-12-05: async hash
         (getDB() as any).run('UPDATE users SET password_hash = ? WHERE id = ?', [hash, userId]);
-      } catch (e) { console.error('[Mobile] 写入密码哈希失败:', (e as Error).message); }
-      const token = auth.signAccessToken({ sub: userId, numeric_id: 0, sid: `mobile-${Date.now()}` });
+      } catch (e) {
+        try { (getDB() as any).run('DELETE FROM users WHERE id = ?', [userId]); } catch {}
+        throw e;
+      }
+      const created: any = db.getUser(userId);
+      const token = auth.signAccessToken({ sub: userId, numeric_id: (created && created.numeric_id) || 0, sid: `mobile-${Date.now()}` });
       res.json({ ok: true, userId, token });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -287,7 +297,7 @@ async function main() {
     try {
       const { email, password } = req.body || {};
       if (!email || !password) return res.status(400).json({ error: '需要 email 和 password' });
-      const user: any = db.getUserByEmail(email);
+      const user: any = db.getUserByEmail(String(email).trim().toLowerCase());
       // 修复：必须校验密码（此前任何密码都能签发 token）
       const pwHash = (user && (user as any).password_hash) || '';
       let pwOk = false;
@@ -309,7 +319,12 @@ async function main() {
   // ── 核心 API 路由（复用主引擎逻辑的精简版）──
   // 聊天
   app.get('/api/chats', requireAuth, (req: any, res) => {
-    const chats = db.listChats();
+    // 2026-12-30 FIX: 只返回当前用户参与的会话（参与者为空视为公共，兼容旧数据）
+    const userId = req.user?.id || 'user-mobile-admin';
+    const chats = db.listChats().filter((c: any) => {
+      const ps = db.getChatParticipants(c.id);
+      return !ps.length || ps.some((p: any) => p.user_id === userId);
+    });
     res.json({ ok: true, chats });
   });
 
@@ -322,7 +337,11 @@ async function main() {
     res.json({ ok: true, chatId });
   });
 
-  app.get('/api/chats/:id/messages', requireAuth, (req, res) => {
+  app.get('/api/chats/:id/messages', requireAuth, (req: any, res) => {
+    // 2026-12-30 FIX: 参与者校验，防止猜 chatId 越权读取他人会话（IDOR）
+    const userId = req.user?.id || 'user-mobile-admin';
+    const parts = db.getChatParticipants(req.params.id as string);
+    if (parts.length && !parts.some((p: any) => p.user_id === userId)) return res.status(403).json({ error: '无权查看该会话' });
     const msgs = db.listMessages(req.params.id as string, 100);
     res.json({ ok: true, messages: msgs });
   });

@@ -230,8 +230,8 @@
         // 后端在 /api/lan/search 里直接标记 isSelf（同一实例下 numericId 才可靠）
         var isMe = u.isSelf === true || uid === myId() || (u.userId && String(u.userId) === myId());
         var realId = String(u.userId || '');
-        var isFriend = s.friends.some(function (f) { var fid = String(f.friendId); return fid === uid || (realId && fid === realId); });
-        var isPending = s.outgoing.some(function (r) { var tid = String(r.toUserId); return (tid === uid || tid === 'remote-' + uid || (realId && tid === realId)) && r.status === 'pending'; });
+        var isFriend = s.friends.some(function (f) { var fid = String(f.friendId); var xk = u.instanceId ? ('xlan:' + String(u.instanceId) + ':' + uid) : ''; return fid === uid || (realId && fid === realId) || (xk && fid === xk); });
+        var isPending = s.outgoing.some(function (r) { var tid = String(r.toUserId); var xk = u.instanceId ? ('xlan:' + String(u.instanceId) + ':' + uid) : ''; return (tid === uid || tid === 'remote-' + uid || (realId && tid === realId) || (xk && tid === xk)) && r.status === 'pending'; });
         var act;
         if (isMe) act = '<span class="lx-status accepted">' + ft('me') + '</span>';
         else if (isFriend) act = '<span class="lx-status accepted">' + ft('isFriend') + '</span>';
@@ -416,7 +416,7 @@
       if (lex('authToken') && g('platformApi')) {
         platformApi('/api/user/me', 'GET').then(function (d) {
           if (d && d.ok && d.user) {
-            myInfo = { id: d.user.numericId || d.user.id, name: d.user.displayName || d.user.nickname || d.user.email || '' };
+            myInfo = { id: d.user.numeric_id || d.user.numericId || d.user.id, name: d.user.displayName || d.user.nickname || d.user.email || '' };
             if (isOpen && view === 'main') render();
           }
         }).catch(function () {});

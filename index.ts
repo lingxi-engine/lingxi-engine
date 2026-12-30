@@ -1159,6 +1159,8 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         if (!email_code) return res.status(400).json({ error: '请先获取邮箱验证码', code: 'email_code_required' });
         const storedCode = verificationCodes.get(email);
         if (!storedCode) return res.status(400).json({ error: '请先获取验证码' });
+        // 2026-12-30 FIX(验证码用途): 注册只认 purpose='register' 的码，防止拿「找回密码」的码去注册（反之 reset 侧已有同类校验）
+        if (storedCode.purpose && storedCode.purpose !== 'register') return res.status(400).json({ error: '验证码用途不匹配，请重新获取' });
         if (Date.now() > storedCode.expiresAt) { verificationCodes.delete(email); return res.status(400).json({ error: '验证码已过期，请重新获取' }); }
         // 尝试次数限制：与 register-with-email 保持一致，防 6 位验证码暴力枚举
         const _att = verificationAttempts.get(email);
@@ -1396,7 +1398,7 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
     // 无论结果如何都回 200（防邮箱枚举）
     const okBody = { ok: true, message: '如果该邮箱已注册，验证码已发送' };
     try {
-      const email = String((req.body || {}).email || '').trim();
+      const email = String((req.body || {}).email || '').trim().toLowerCase(); // 2026-12-30 FIX(邮箱归一化)
       if (!email || !email.includes('@')) return res.status(400).json({ error: '请输入有效的邮箱' });
       // 60 秒冷却
       const prev = verificationCodes.get(email);
@@ -1426,7 +1428,7 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         return res.json({ ok: true, message: '密码已重置，请重新登录' });
       }
       // 新路径：邮箱 + 验证码
-      const em = String(email || '').trim();
+      const em = String(email || '').trim().toLowerCase(); // 2026-12-30 FIX(邮箱归一化)
       const cc = String(code || '').trim();
       if (!em || !cc) return res.status(400).json({ error: '缺少邮箱或验证码' });
       if (!new_password || String(new_password).length < 6) return res.status(400).json({ error: '密码至少6位' });
@@ -1736,6 +1738,8 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
       if (!email || !code) return res.status(400).json({ error: '邮箱和验证码必填' });
       const stored = verificationCodes.get(email);
       if (!stored) return res.status(400).json({ error: '请先获取验证码' });
+      // 2026-12-30 FIX(验证码用途-B): 老版验证码注册同样只认 purpose='register'
+      if (stored.purpose && stored.purpose !== 'register') return res.status(400).json({ error: '验证码用途不匹配，请重新获取' });
       if (Date.now() > stored.expiresAt) {
         verificationCodes.delete(email);
         return res.status(400).json({ error: '验证码已过期，请重新获取' });

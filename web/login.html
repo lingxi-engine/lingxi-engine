@@ -200,7 +200,10 @@
     try {
       var tk = d.token || d.accessToken || d.access_token;
       var u = d.user || {};
+      if (!tk) return; // 2026-12-30 FIX: 无 token 不写入 "undefined" 字符串
       localStorage.setItem('authToken', tk);
+      var rt = d.refreshToken || d.refresh_token;
+      if (rt) localStorage.setItem('authRefreshToken', rt);
       localStorage.setItem('userId', String(u.id || u.sub || ''));
       localStorage.setItem('displayName', u.username || u.display_name || u.displayName || key || '');
       if (key) localStorage.setItem('lingxi_email', key);

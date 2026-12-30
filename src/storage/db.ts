@@ -1162,7 +1162,14 @@ export function getUser(id: string) {
 
 export function getUserByEmail(email: string) {
   if (!_db) return undefined;
-  return cachedPrepare(`SELECT * FROM users WHERE email = ?`).get(email);
+  // 2026-12-30 FIX(邮箱归一化): 注册/登录已统一 trim+小写，但历史行里可能仍存着大写邮箱。
+  // 数据层统一口径：先精确命中，未命中再走 LOWER 兜底，
+  // 避免 forgot-password / send-code 因大小写不同而「查不到账号却照样回已发送」。
+  const norm = String(email ?? "").trim().toLowerCase();
+  if (!norm) return undefined;
+  const hit = cachedPrepare(`SELECT * FROM users WHERE email = ?`).get(norm);
+  if (hit) return hit;
+  return cachedPrepare(`SELECT * FROM users WHERE LOWER(email) = ?`).get(norm);
 }
 
 export function getUserByDisplayName(displayName: string) {
