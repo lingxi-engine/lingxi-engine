@@ -680,12 +680,12 @@ async function handleReadFile(args: Record<string, any>) {
 
 const TOOL_SHELL_EXEC: ToolDefinition = {
   name: "shell_exec",
-  description: "Execute a shell command in a sandboxed environment.",
+  description: "Execute a shell command in a sandboxed environment. Returns real exitCode (non-zero = failure), stdout and stderr; the command is force-killed at timeout (default 15000ms) and reported as failure. For slow operations (scp/ssh over WAN, installs, builds) pass a larger timeout explicitly. Remote ssh/scp: always use -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15, quote Windows paths that contain spaces, and split scp and ssh into separate calls so each step is verifiable. Do not re-run an identical failed command without changing something.",
   parameters: {
     type: "object",
     properties: {
       command: { type: "string", description: "Shell command" },
-      timeout: { type: "number", description: "Timeout in ms", default: 15000 },
+      timeout: { type: "number", description: "Timeout in ms (default 15000). On timeout the command is killed and reported as failure (exitCode -1, timedOut true); increase it for slow network/install commands instead of retrying.", default: 15000 },
       cwd: { type: "string", description: "Working directory" },
     },
     required: ["command"],
@@ -738,19 +738,32 @@ async function handleShellExec(args: Record<string, any>) {
     const opts: any = { timeout, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, shell: true };
     if (cwd) { const sc = safePath(cwd); if (existsSync(sc)) opts.cwd = sc; }
     const { exec } = await import('child_process');
-    const stdout = await new Promise<string>((resolve, _reject) => {
+    // 2026-12-30 FIX-SHELL-EXIT: 真实退出码 + 超时如实上报。
+    // 旧实现无论失败/超时一律 exitCode:0 且成功时丢弃 stderr → 模型把"被杀/失败"当成功，
+    // 对 scp+ssh 等慢命令反复重试（Executor 死循环根因之一）。
+    const r = await new Promise<{ stdout: string; stderr: string; exitCode: number; timedOut: boolean }>((resolve) => {
       exec(command, opts, (err: any, stdout: string | Buffer, stderr: string | Buffer) => {
+        const _out = stdout ? stdout.toString().trim() : '';
+        const _err = stderr ? stderr.toString().trim() : '';
         if (err) {
-          // 命令执行返回非零退出码时，仍然返回输出（而非抛异常）
-          const _out = stdout ? stdout.toString().trim() : '';
-          const _err = stderr ? stderr.toString().trim() : '';
-          resolve(_out + (_err ? `\n[stderr] ${_err}` : ''));
+          const timedOut = Boolean(err.killed || err.signal);
+          const code = typeof err.code === 'number' ? err.code : -1;
+          resolve({ stdout: _out, stderr: _err, exitCode: timedOut ? -1 : code, timedOut });
         } else {
-          resolve(stdout ? stdout.toString().trim() : '');
+          resolve({ stdout: _out, stderr: _err, exitCode: 0, timedOut: false });
         }
       });
     });
-    return { stdout, exitCode: 0 };
+    if (r.timedOut) {
+      return {
+        stdout: r.stdout, stderr: r.stderr, exitCode: -1, timedOut: true,
+        error: `命令超时（${timeout}ms）被强制终止，输出可能不完整。请增大 timeout 参数、拆小命令或改后台执行，不要原样重试。`,
+      };
+    }
+    if (r.exitCode !== 0) {
+      return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, error: `命令退出码 ${r.exitCode}（非零=失败）` };
+    }
+    return { stdout: r.stdout, stderr: r.stderr || undefined, exitCode: 0 };
   } catch (e: any) {
     const stderr = e.stderr ? e.stderr.toString().trim() : '';
     const stdout = e.stdout ? e.stdout.toString().trim() : '';

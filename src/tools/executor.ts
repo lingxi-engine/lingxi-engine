@@ -289,6 +289,8 @@ async function requestCompletion(
 const MAX_IDLE_ROUNDS = 4;
 const REPEAT_TOOL_LIMIT = 2;
 const SEARCH_CALL_LIMIT = 4;
+// 2026-12-30 FIX-REPEAT-WINDOW: 签名去重窗口（最近 N 次工具调用）
+const REPEAT_WINDOW = 8;
 /** 上下文超预算时保留的最近消息条数（通常 = 最近几轮的 assistant/tool 对） */
 const KEEP_RECENT_ON_OVERFLOW = 8;
 
@@ -485,8 +487,10 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
     return true;
   };
 
-  let lastToolSignature = '';
   let sameSignatureCount = 0;
+  // 2026-12-30 FIX-REPEAT-WINDOW: 原来只比对紧邻上一次调用，模型穿插任意其他调用
+  // 即重置计数 → scp+ssh 失败重试可无限循环。改为统计最近 REPEAT_WINDOW 次中同签名次数。
+  const recentToolSignatures: string[] = [];
   let searchCallCount = 0;
 
   // 工具 schema（供 tool_choice / 请求体）
@@ -945,13 +949,14 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
         timestamp: Date.now(),
       });
       // 构建合法的 ToolCallRequest
-      const toolSignature = `${toolName}::${JSON.stringify(toolArgs)}`;
-      if (toolSignature === lastToolSignature) {
-        sameSignatureCount += 1;
-      } else {
-        lastToolSignature = toolSignature;
-        sameSignatureCount = 1;
-      }
+      // shell_exec 命令空白归一化，防止"同命令微调空格/换行"绕过签名去重
+      const sigArgs = (toolName === 'shell_exec' && typeof toolArgs.command === 'string')
+        ? { ...toolArgs, command: toolArgs.command.replace(/\s+/g, ' ').trim() }
+        : toolArgs;
+      const toolSignature = `${toolName}::${JSON.stringify(sigArgs)}`;
+      recentToolSignatures.push(toolSignature);
+      if (recentToolSignatures.length > REPEAT_WINDOW) recentToolSignatures.shift();
+      sameSignatureCount = recentToolSignatures.filter((s) => s === toolSignature).length;
       if (isSearchTool(toolName)) searchCallCount += 1;
 
       const toolRequest: ToolCallRequest = {
@@ -993,6 +998,16 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
           durationMs: Date.now() - execStart,
         };
       }
+      // 2026-12-30 FIX-SHELL-EXIT: registry.execute 只看 handler 是否抛异常，
+      // 而 shell_exec 对非零退出/超时/安全拦截都不抛异常 → success 恒 true →
+      // 连续失败熔断（6次）与纠正提示（3次）对 shell_exec 完全失效。按真实退出码改判。
+      if (callResult.success && toolName === 'shell_exec' && callResult.result && typeof callResult.result === 'object') {
+        const sr = callResult.result as { exitCode?: number; timedOut?: boolean; error?: string };
+        if (sr.timedOut || (typeof sr.exitCode === 'number' && sr.exitCode !== 0)) {
+          callResult.success = false;
+          callResult.error = sr.error || (sr.timedOut ? '命令超时被强制终止' : `命令退出码 ${sr.exitCode}`);
+        }
+      }
       result.toolResults.push(callResult);
 
       // 连续工具失败检测：工具连续失败达上限则停止循环，避免死循环卡住
@@ -1033,7 +1048,12 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
       });
 
       // 把工具结果喂回对话（超长结果自动摘要）
-      const resultPayload = callResult.success ? callResult.result : { error: callResult.error };
+      // shell_exec 失败时保留 stdout/stderr/exitCode 供模型诊断（只回 error 会丢失现场）
+      const resultPayload = callResult.success
+        ? callResult.result
+        : (toolName === 'shell_exec' && callResult.result && typeof callResult.result === 'object')
+          ? { ...(callResult.result as Record<string, unknown>), error: callResult.error }
+          : { error: callResult.error };
       let resultContent = JSON.stringify(resultPayload);
       // 如果结果 > 6000 字符，用 AI 摘要（但 read_file 等原样返回）
       if (

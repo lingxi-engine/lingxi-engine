@@ -111,6 +111,8 @@ async function sendHeartbeat(
   try {
     const res = await fetch(`${platformUrl}/api/instances/heartbeat`, {
       method: 'POST',
+      // 2026-12-30 FIX-HEARTBEAT-TIMEOUT: 无超时的 fetch 在平台挂起时会拖死心跳链
+      signal: AbortSignal.timeout(10_000),
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${token}`,
@@ -130,6 +132,13 @@ async function sendHeartbeat(
         users: users || [],
       }),
     });
+    // 2026-12-30 FIX-HEARTBEAT-GUARD: 平台 502 时 nginx 返回 HTML 错误页，
+    // 直接 res.json() 抛 "Unexpected token '<'" 刷屏且掩盖真实 HTTP 状态。
+    const ctype = res.headers.get('content-type') || '';
+    if (!res.ok || !ctype.includes('application/json')) {
+      console.error(`[Mesh] 心跳失败: HTTP ${res.status}（平台不可用或返回非 JSON: ${ctype || '无 content-type'}）`);
+      return false;
+    }
     const data = await res.json() as any;
     if (data.ok) {
       console.log(`[Mesh] 心跳 OK (${data.online} 在线实例)`);
@@ -138,7 +147,7 @@ async function sendHeartbeat(
     console.error('[Mesh] 心跳失败:', JSON.stringify(data));
     return false;
   } catch (err: any) {
-    console.error('[Mesh] 心跳网络错误:', err.message);
+    console.error('[Mesh] 心跳网络错误:', err?.name === 'TimeoutError' ? '心跳请求超时（10s）' : err.message);
     return false;
   }
 }
@@ -213,7 +222,18 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
   console.log(`[Mesh] 连接到平台: ${platformWsUrl}`);
   wsSocket = new WebSocket(platformWsUrl);
 
+  // 2026-12-30 FIX-WS-CONNECT-TIMEOUT: 无连接超时时 WS 可永久卡在 CONNECTING
+  // （12-28 全天 0 条 WS 事件的根因）。20s 未 open 即 terminate → 走 close 退避重连。
+  const sock = wsSocket;
+  const connectTimer = setTimeout(() => {
+    if (wsSocket === sock && sock.readyState === WebSocket.CONNECTING) {
+      console.warn('[Mesh] WebSocket 连接超时（20s 仍 CONNECTING），强制终止');
+      try { sock.terminate(); } catch { /* ignore */ }
+    }
+  }, 20_000);
+
   wsSocket.on('open', () => {
+    clearTimeout(connectTimer);
     console.log('[Mesh] WebSocket 连接成功');
     // 发送握手
     wsSocket!.send(JSON.stringify({
@@ -302,6 +322,7 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
   });
 
   wsSocket.on('close', (code, _reason) => {
+    clearTimeout(connectTimer);
     reconnectAttempt++;
     const delay = Math.min(5000 * Math.pow(2, reconnectAttempt - 1), MAX_RECONNECT_DELAY);
     console.log(`[Mesh] WebSocket 断开 (${code}), ${delay / 1000}秒后重连 (第${reconnectAttempt}次)...`);
@@ -469,6 +490,9 @@ export function startInstanceMesh(
   connectMesh(platformWsUrl, token, port, agents);
 
   // 每30秒发送心跳（带用户列表，解决 Mesh 重启后 userRegistry 清空问题）
+  // 2026-12-30 FIX-HEARTBEAT-LEAK: 双入口（index.ts + routes/misc.ts）重复初始化时
+  // 旧定时器不清除 → 心跳定时器泄漏、多倍心跳。先清旧再建。
+  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
   heartbeatTimer = setInterval(() => {
     const users = _getUsersForHeartbeat ? _getUsersForHeartbeat() : [];
     void sendHeartbeat(platformUrl, token, port, agents, users);
