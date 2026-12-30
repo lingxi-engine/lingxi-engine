@@ -21,6 +21,7 @@ import { steerManager, steerCommandsToUserMessage } from "../core/steer.js";
 import { setDelegateContext } from "./builtin.js";
 import type { ToolRegistry } from "./registry.js";
 import { isToolCallInMessage, safeJsonParse, type ToolDefinition, type ToolCallRequest, type ToolCallResult } from "./types.js";
+import { TOOL_ARGS_PREVIEW_LIMIT, formatToolArgsRecord, previewToolArgs, writeToolArgsSidecar } from "./tool-log.js";
 
 // ═══════════════════════════════════════════════
 // 类型定义
@@ -938,7 +939,14 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
       if (parsed) {
         toolArgs = parsed;
       }
-      console.log(`[Executor] 调用工具: ${toolName}`, JSON.stringify(toolArgs).slice(0, 200));
+      // 2026-12-30 FIX-TOOL-LOG-TRUNCATE: 旧写法 slice(0,200) 把长命令切断在 JSON 中间
+      // （12-29 部署取证时 scp && ssh 复合命令被切在 && 之后，无法还原实际执行内容）。
+      // 控制台留预览，超长参数完整落 data/logs/tool-args.log 旁路文件。
+      const argsJson = JSON.stringify(toolArgs) ?? '{}';
+      if (argsJson.length > TOOL_ARGS_PREVIEW_LIMIT) {
+        writeToolArgsSidecar(formatToolArgsRecord(tc.id, toolName, argsJson));
+      }
+      console.log(`[Executor] 调用工具: ${toolName}`, previewToolArgs(argsJson));
       if (onToolCall) onToolCall({
         chatId: chatId || '',
         agentId,
