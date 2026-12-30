@@ -27,7 +27,13 @@ async function api(method, path, { token, body } = {}) {
 }
 
 async function register(u) {
-  const r = await api('POST', '/api/auth/register', { body: { email: u.email, password: u.password, display_name: u.name, agent_binding: 'skip' } });
+  // 2026-12-30 FIX：/api/auth/register 默认强制校验邮箱验证码（REGISTRATION_REQUIRE_EMAIL_CODE 默认开），
+  // 本脚本原来不带 email_code → 默认环境下三个账号全部 400 email_code_required，整套社交测试起不来。
+  // 本地模式下 send-code 直接回 devCode，取来即用；配了 SMTP 的环境则跳过（没法读邮件）。
+  let email_code;
+  const sc = await api('POST', '/api/auth/send-code', { body: { email: u.email, purpose: 'register' } });
+  if (sc.json && sc.json.devCode) email_code = sc.json.devCode;
+  const r = await api('POST', '/api/auth/register', { body: { email: u.email, password: u.password, display_name: u.name, agent_binding: 'skip', email_code } });
   if (r.status !== 200 && r.status !== 201) return { err: r };
   return { token: r.json.token || r.json.accessToken || r.json.access_token, user: r.json.user || {} };
 }

@@ -110,7 +110,9 @@ export function verifyAccessToken(token: string): JwtPayload | null {
 // ── 注册 ──
 
 export async function register(input: RegisterInput): Promise<{ user: any; agent?: any; verificationToken: string }> {
-  const { email, password, displayName, inviteCode, agentBinding } = input;
+  const { password, displayName, inviteCode, agentBinding } = input;
+  // 2026-12-23 FIX：邮箱归一化（trim + 小写），同一邮箱不会因大小写注册出两个账号
+  const email = String(input.email ?? '').trim().toLowerCase();
 
   // 1. 校验
   if (!email || !email.includes('@')) throw new Error('请输入有效的邮箱地址');
@@ -189,7 +191,8 @@ export function verifyEmail(token: string): { userId: string; email: string } {
 // ── 登录（邮箱 + 密码）──
 
 export async function loginWithEmail(email: string, password: string): Promise<LoginResult> {
-  const user = db.getUserByEmail(email);
+  // 2026-12-23 FIX：邮箱归一化，与注册侧一致（否则 A@x.com 注册、a@x.com 登录会查不到）
+  const user = db.getUserByEmail(String(email ?? '').trim().toLowerCase());
   if (!user) throw new Error('邮箱或密码错误');
   if (!user.password_hash) throw new Error('该账号未设置密码，请使用验证码登录');
   // 开发模式跳过邮箱验证
@@ -212,8 +215,8 @@ export async function loginWithEmail(email: string, password: string): Promise<L
 // 之前只按邮箱查，导致"用户名正确但邮箱框被隐藏"时永远登录失败
 
 export async function loginWithUsernameOrEmail(identifier: string, password: string): Promise<LoginResult> {
-  // 先尝试按邮箱查
-  let user = db.getUserByEmail(identifier);
+  // 先尝试按邮箱查（2026-12-23 FIX：含 @ 的标识符按邮箱口径 trim + 小写；纯用户名保持原样）
+  let user = String(identifier ?? '').includes('@') ? db.getUserByEmail(String(identifier).trim().toLowerCase()) : undefined;
   // 邮箱查不到 → 按显示名/用户名查
   if (!user) {
     user = db.getUserByDisplayName(identifier);

@@ -3694,6 +3694,7 @@ function showLoginModal() {
   authMode = 'login';
   document.getElementById('authTitle').textContent = t('auth.login');
   document.getElementById('authEmailRow').style.display = 'none';
+  var _acrLogin = document.getElementById('authCodeRow'); if (_acrLogin) _acrLogin.classList.add('hidden');
   document.getElementById('authInviteRow').classList.add('hidden');
   document.getElementById('authSubmitBtn').textContent = t('auth.login');
   document.getElementById('authMsg').innerHTML = '<a href="#" onclick="showForgotPassword()" style="color:#4a9eff;font-size:11px">' + t('auth.forgot') + '</a>';
@@ -3707,6 +3708,7 @@ function showRegisterModal() {
   authMode = 'register';
   document.getElementById('authTitle').textContent = t('auth.register');
   document.getElementById('authEmailRow').style.display = '';
+  var _acrReg = document.getElementById('authCodeRow'); if (_acrReg) _acrReg.classList.remove('hidden');
   document.getElementById('authInviteRow').classList.remove('hidden');
   document.getElementById('authSubmitBtn').textContent = t('auth.register');
   document.getElementById('authMsg').textContent = '';
@@ -3723,6 +3725,39 @@ function closeAuthModal() {
   document.getElementById('authOverlay').style.display = 'none';
   document.getElementById('authModal').style.display = 'none';
 }
+// 2026-12-30 FIX(注册-2)：主界面注册弹窗的「获取验证码」
+let _authCodeTimer = null;
+async function sendAuthEmailCode() {
+  const email = (document.getElementById('authEmail').value || '').trim().toLowerCase();
+  const msgEl = document.getElementById('authMsg');
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { msgEl.textContent = '⚠请输入有效的邮箱地址'; return; }
+  const btn = document.getElementById('authCodeBtn');
+  if (btn && btn.disabled) return;
+  msgEl.textContent = '发送中...';
+  try {
+    let r;
+    try { r = await platformApi('/api/auth/send-code', 'POST', { email, purpose: 'register' }); if (!r || r.error) throw new Error('platform miss'); }
+    catch (pe) { r = await api('/api/auth/send-code', 'POST', { email, purpose: 'register' }); }
+    if (r.devCode) {
+      document.getElementById('authEmailCode').value = String(r.devCode);
+      msgEl.textContent = '本地模式：验证码已自动填入';
+    } else {
+      msgEl.textContent = r.message || '验证码已发送，5 分钟内有效';
+    }
+    if (btn) {
+      let left = 60; btn.disabled = true; btn.textContent = left + 's';
+      if (_authCodeTimer) clearInterval(_authCodeTimer);
+      _authCodeTimer = setInterval(function () {
+        left--;
+        if (left <= 0) { clearInterval(_authCodeTimer); _authCodeTimer = null; btn.disabled = false; btn.textContent = '获取验证码'; }
+        else { btn.textContent = left + 's'; }
+      }, 1000);
+    }
+  } catch (e) {
+    msgEl.textContent = '⚠' + (e.message || '发送失败');
+  }
+}
+
 async function submitAuth() {
   const username = document.getElementById('authUsername').value.trim();
   const password = document.getElementById('authPassword').value;
@@ -3738,9 +3773,15 @@ async function submitAuth() {
   try {
     let r;
     if (authMode === 'register') {
-      const email = document.getElementById('authEmail').value.trim();
+      const email = document.getElementById('authEmail').value.trim().toLowerCase();
       const invite = document.getElementById('authInviteCode').value.trim();
-      const payload = { display_name: username, password, email, invite_code: invite, agent_binding: 'auto_default' };
+      // 2026-12-30 FIX(注册-1)：主界面注册弹窗原来完全不发 email_code，而后端 /api/auth/register
+      // 默认强制校验邮箱验证码 → 从主页点「注册」必然 400「请先获取邮箱验证码」，用户也无处填。
+      // 现在补了验证码输入框 + 获取按钮；这里只做格式校验，验证码本身交给后端判定
+      // （部署方用 REGISTRATION_REQUIRE_EMAIL_CODE=false 关掉校验时不能被前端拦死）。
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { document.getElementById('authMsg').textContent = '⚠请输入有效的邮箱地址'; return; }
+      const emailCode = (document.getElementById('authEmailCode')?.value || '').trim();
+      const payload = { display_name: username, password, email, invite_code: invite, agent_binding: 'auto_default', email_code: emailCode };
       try { r = await platformApi('/api/auth/register', 'POST', payload); }
       catch (pe) { r = await api('/api/auth/register', 'POST', payload); } // 云平台不可达时回退本地引擎
     } else {
@@ -3764,12 +3805,12 @@ async function submitAuth() {
       _applyAuthedUser(user);
       document.getElementById('userInfoName').textContent = '👤 ' + (user.username || user.display_name || user.displayName || username);
       document.getElementById('userInfo').style.display = 'flex';
+      // 2026-12-30 FIX：原来这里连着写 none 又写 ''，等于没隐藏，登录区在登录后仍然显示
       document.getElementById('loginArea').style.display = 'none';
-      document.getElementById('loginArea').style.display = '';
       document.getElementById('loginButtons').style.display = 'none';
       closeAuthModal();
       connect();
-      toast('⚠' + (authMode === 'register' ? t('auth.registerSuccess') : t('auth.loginSuccess')));
+      toast(authMode === 'register' ? t('auth.registerSuccess') : t('auth.loginSuccess'));
     } else {
       document.getElementById('authMsg').textContent = '⚠' + (r.error || t('err.fail'));
     }
@@ -3799,8 +3840,8 @@ function _applyAuthedUser(u) {
   if (dn) localStorage.setItem('displayName', dn);
   document.getElementById('userInfoName').textContent = '👤 ' + dn;
   document.getElementById('userInfo').style.display = 'flex';
+  // 2026-12-30 FIX：同 submitAuth，去掉把 loginArea 又显示回来的 '=' '' 赋值
   document.getElementById('loginArea').style.display = 'none';
-  document.getElementById('loginArea').style.display = '';
   document.getElementById('loginButtons').style.display = 'none';
   connect();
 }

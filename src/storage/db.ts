@@ -1755,10 +1755,24 @@ export function listFriends(userId: string) {
   });
 }
 
-export function respondFriendRequest(friendshipId: string, action: 'accept' | 'reject'): { ok: boolean; status: string } {
-  if (!_db) return { ok: false, status: 'error' };
+export function respondFriendRequest(friendshipId: string, action: 'accept' | 'reject'): { ok: boolean; status: string; error?: string } {
+  if (!_db) return { ok: false, status: 'error', error: '数据库未初始化' };
+  // 2026-12-23 FIX(好友-1)：原来无条件 UPDATE 并恒返回 ok:true —— requestId 不存在 / 已同意 / 已拒绝
+  // 都被当成「处理成功」，前端据此把一条早已失效的请求从列表里划掉，或者「点了同意其实没加上」。
+  const before = cachedPrepare(`SELECT status FROM friendships WHERE id = ?`).get(friendshipId) as { status?: string } | undefined;
+  if (!before) return { ok: false, status: 'not_found', error: '好友请求不存在' };
+  if (before.status !== 'pending') {
+    return {
+      ok: false,
+      status: before.status || 'invalid',
+      error: before.status === 'accepted' ? '你们已经是好友了' : '该好友请求已处理',
+    };
+  }
   const status = action === 'accept' ? 'accepted' : 'rejected';
-  cachedPrepare(`UPDATE friendships SET status = ?, updated_at = ? WHERE id = ?`).run(status, Date.now(), friendshipId);
+  cachedPrepare(`UPDATE friendships SET status = ?, role = 'member', updated_at = ? WHERE id = ? AND status = 'pending'`)
+    .run(status, Date.now(), friendshipId);
+  const after = cachedPrepare(`SELECT status FROM friendships WHERE id = ?`).get(friendshipId) as { status?: string } | undefined;
+  if (!after || after.status !== status) return { ok: false, status: 'not_found', error: '好友请求不存在或已被处理' };
   markDirty();
   return { ok: true, status };
 }

@@ -1145,10 +1145,16 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
   app.post('/api/auth/register', async (req, res) => {
     if (!registrationOpen()) return registrationClosedReply(res);
     try {
-      const { email, password, display_name, invite_code, agent_binding, email_code } = req.body;
+      const { password, display_name, invite_code, agent_binding, email_code } = req.body || {};
+      // 2026-12-23 FIX(注册-1)：邮箱统一 trim + 小写。users.email 的唯一索引区分大小写，
+      // 原来 A@x.com 与 a@x.com 能注册成两个账号，之后换一种写法登录就提示「邮箱或密码错误」。
+      const email = String((req.body || {}).email ?? '').trim().toLowerCase();
       // ── 注册邮箱验证码（2026-11-30 修复）──
       // 2026-12-22 强制校验：默认必填；只有显式设 REGISTRATION_REQUIRE_EMAIL_CODE=false/0/off/no 才关闭
       const requireEmailCode = !/^(0|false|off|no)$/i.test(String(process.env.REGISTRATION_REQUIRE_EMAIL_CODE ?? '').trim());
+      // 管理员显式关闭验证码（REGISTRATION_REQUIRE_EMAIL_CODE=false）时视为已验证，否则生产环境登录会被
+      // loginWithEmail 的「邮箱未验证」拦死（验证邮件本身只是日志 mock，用户没有任何自助验证入口）。
+      let emailVerifiedByCode = !requireEmailCode;
       if (requireEmailCode || email_code) {
         if (!email_code) return res.status(400).json({ error: '请先获取邮箱验证码', code: 'email_code_required' });
         const storedCode = verificationCodes.get(email);
@@ -1164,7 +1170,9 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         }
         if (storedCode.code !== String(email_code)) return res.status(400).json({ error: '验证码错误' });
         verificationAttempts.delete(email);
-        verificationCodes.delete(email);
+        // 2026-12-23 FIX(注册-2)：验证码改为「注册成功后才作废」。原来校验一通过就立刻删除，
+        // 后续任一步失败（邮箱已注册 / 官网不可达 / 建引擎失败）都得重新收一次码，网络一抖就卡死在注册页。
+        emailVerifiedByCode = true;
       }
       // ── v2.0.50 官网账号中心：全网唯一账号由灵犀官网分配 ──
       // 配置了 LINGXI_ACCOUNT_HUB 时：先在官网注册（号段全网唯一），再把账号镜像到本地 users 表，
@@ -1194,6 +1202,8 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
             try { persistHubBinding(mirror?.id || localId, Number(hub.user.numeric_id), hub.accessToken || ''); } catch {}
             try { announceLanNow(); } catch {}
             console.log(`[AccountHub] 官网注册成功 · numeric_id=${hub.user.numeric_id} · 本地镜像=${localId}`);
+            verificationCodes.delete(email); verificationAttempts.delete(email);
+            if (emailVerifiedByCode && mirror) { try { getDB().run('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [Date.now(), String(mirror.id)]); } catch { /* ignore */ } }
             return res.json({
               ok: true, user: mirror || hub.user, agent,
               ...tokens,
@@ -1218,6 +1228,13 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         email, password, displayName: display_name, inviteCode: invite_code,
         agentBinding: agent_binding || 'skip',
       });
+      // 2026-12-23 FIX(注册-3)：注册成功才作废验证码；验证码已校验通过 → 直接标记 email_verified。
+      // 原来 register 从不置 email_verified=1，而 loginWithEmail 在 NODE_ENV=production 下强制要求已验证
+      // → 生产环境「注册成功 → 登录提示邮箱未验证」，且验证邮件只是日志 mock，用户永远卡在登录页。
+      verificationCodes.delete(email); verificationAttempts.delete(email);
+      if (emailVerifiedByCode && result.user) {
+        try { getDB().run('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [Date.now(), String(result.user.id)]); } catch { /* ignore */ }
+      }
       // FIX-20261220-beacon-refresh: 注册成功立刻广播信标，邻居马上能看到这个新用户
       try { announceLanNow(); } catch {}
       // 注册成功后自动登录并签发 token，前端无需再次登录
@@ -1266,7 +1283,9 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
 
   app.post('/api/auth/login', loginIpRateLimit, loginAccountRateLimit, async (req, res) => {
     try {
-      const { email, password } = req.body;
+      // 2026-12-23 FIX(登录-1)：邮箱归一化（trim + 小写），与注册侧口径一致，避免大小写不同查不到账号
+      const email = String((req.body || {}).email ?? '').trim().toLowerCase();
+      const password = (req.body || {}).password;
       if (!email || !password) return res.status(400).json({ error: '邮箱和密码必填' });
       // ── v2.0.50 官网账号中心：先用官网校验（全网唯一账号），成功则镜像+签发本机会话 ──
       // 2026-12-22 统一 ID：账号中心启用时登录失败必须有明确结论，不能落回本地自增号账号。
@@ -1670,7 +1689,9 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
 
   app.post('/api/auth/send-code', codeSendRateLimit, async (req, res) => {
     if (!registrationOpen()) return registrationClosedReply(res);
-    const { email } = req.body;
+    // 2026-12-30 FIX：验证码按归一化邮箱（trim+小写）存取，与 /api/auth/register 的取值口径一致，
+     // 否则用户填 A@x.com 取码、注册侧按 a@x.com 查 → 永远「请先获取验证码」。
+    const email = String((req.body || {}).email ?? '').trim().toLowerCase();
     if (!email || !email.includes('@')) {
       return res.status(400).json({ error: '请输入有效的邮箱地址' });
     }
@@ -1710,7 +1731,8 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
     // 2026-12-22 统一 ID：账号中心启用后，本地自增号段的旁路注册一律关闭，所有新号只能由官网发。
     if (accountHubEnabled()) return res.status(403).json({ error: '账号统一由官网注册分配，请使用 /api/auth/register', code: 'unified_account_required' });
     try {
-      const { email, code, username } = req.body;
+      const email = String((req.body || {}).email ?? '').trim().toLowerCase();
+      const { code, username } = req.body;
       if (!email || !code) return res.status(400).json({ error: '邮箱和验证码必填' });
       const stored = verificationCodes.get(email);
       if (!stored) return res.status(400).json({ error: '请先获取验证码' });

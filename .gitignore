@@ -474,3 +474,7 @@ official-social-route-check.json
 # 2026-12-22: 官网管理后台页面不进开源仓库（含流量统计/群发等运营功能）
 /web/admin.html
 /web/platform-admin.html
+
+# 2026-12-30: 注册/登录/好友 修复轮临时产物（隔离 e2e 数据目录、真实登录探针）
+/tmp-e2e-*/
+/tmp-login-*.json
