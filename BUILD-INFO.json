@@ -1,15 +1,13 @@
 {
-    "version":  "2.0.59",
-    "commit":  "3900070",
-    "buildTime":  "2026-12-30T11:16:25.4841437Z",
-    "builder":  "pack-release.ps1",
-    "highlights":  [
-                       "shell_exec 退出码 1 卡片补 stderr 原因与平台提示，失败也显示原始输出（FIX-EXIT1）",
-                       "思考提示词收紧：思考过程禁止逐字复述工具原始返回字段（exitCode/stdout/stderr/JSON 片段），只写判断结论与下一步",
-                       "依赖安全：minimatch 升级到 \u003e=11.0.25（GHSA-p9q2-3w37-w9wr 超线性 CPU DoS），npm audit 0 vulnerabilities",
-                       "Mesh 502 四层服务端诊断脚本 + 客户端 WS/HTTP 健康探针（exit 0/2/3/4，支持 --json）",
-                       "新增 site/watchdog-mesh.sh 看门狗；官网一致性校验增强（tar --force-local 优先、bsdtar 回退）；platform-server Mesh 日志补强；Mesh-502 根因定案文档入库",
-                       "回归：tsc --noEmit 零错误，全量测试通过（含新增 think-no-raw-tool-echo 测试）"
-                   ],
-    "notes":  "v2.0.59 诊断与提示词加固：exitCode 1 卡片带 stderr 原因、思考过程不复述原始工具字段、minimatch 安全升级、Mesh 502 四层诊断脚本与 watchdog、官网一致性校验增强。"
+  "version": "2.0.60",
+  "commit": "57d36c9",
+  "buildTime": "2026-12-30T14:54:09.440Z",
+  "highlights": [
+    "閭褰掍竴鍖栵細娉ㄥ唽/鐧诲綍/鍙戠爜鍏ㄩ摼璺?trim+灏忓啓锛屽ぇ灏忓啓涓嶅悓涓嶅啀琚綋鎴愪袱涓处鍙?,
+    "娉ㄥ唽楠岃瘉鐮侀棴鐜細娉ㄥ唽鎴愬姛鍚庢墠浣滃簾锛涙牎楠岄€氳繃鍗崇疆 email_verified=1锛宲roduction 涓嬩笉鍐嶆敞鍐屾垚鍔熷嵈鐧诲綍琚嫆",
+    "濂藉弸璇锋眰鐘舵€佹牎楠岋細鍏堟煡瀛樺湪鎬т笌 pending锛屾潯浠?UPDATE+鍥炶纭锛屼笉鍐嶆亽杩斿洖 ok:true",
+    "鐧诲綍鎴愬姛鍚庣櫥褰曞尯姝ｇ‘闅愯棌锛屾垚鍔?toast 鍘绘帀璇鎬ц鍛?,
+    "e2e 绀句氦鑴氭湰榛樿閰嶇疆鍙窇閫氾紱鍙戠爜 429 鎸?retryAfter 绛夊緟閲嶈瘯"
+  ],
+  "notes": "娉ㄥ唽-鐧诲綍-鍔犲ソ鍙嬮摼璺慨澶嶇増锛氶獙璇佺爜闂幆 + 閭褰掍竴鍖?+ 濂藉弸璇锋眰鐘舵€佹牎楠?+ 鐧诲綍 UI 娈嬬暀淇銆倀sc --noEmit 闆堕敊璇紝绀句氦 e2e 瀵归殧绂诲疄渚嬭窇閫氥€?
 }

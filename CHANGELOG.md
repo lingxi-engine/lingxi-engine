@@ -2,6 +2,15 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.60] - 2026-12-30
+
+- 📧 邮箱归一化：注册 / 登录 / 发码 / 验证码注册全链路统一 trim+小写，修复「A@x.com 取码、a@x.com 注册永远提示请先获取验证码」「大小写不同登录查不到账号」
+- 🔐 注册验证码闭环：验证码改为「注册成功后才作废」；验证码校验通过即置 email_verified=1，修复 production 下「注册成功却登录被拒（邮箱未验证）」
+- 👥 好友请求状态校验：respondFriendRequest 先查存在性与 pending 状态，UPDATE 带 status='pending' 条件并回读确认，不存在 / 已同意 / 已拒绝的请求不再恒返回 ok:true
+- 🖥️ 登录 UI：登录成功后登录区正确隐藏（原来 display='none' 又被写回 '' 等于没隐藏），成功 toast 去掉误导性 ⚠
+- 🧪 e2e 社交脚本：注册先走 send-code 取 devCode，默认配置下可跑通；发码 429 按 retryAfter 等待重试
+- 🧪 回归：tsc --noEmit 零错误；社交 e2e 对隔离实例跑通
+
 ## [2.0.59] - 2026-12-30
 
 - 🩹 shell_exec 退出码 1 卡片补 stderr 原因与平台提示，失败也显示原始输出（FIX-EXIT1）

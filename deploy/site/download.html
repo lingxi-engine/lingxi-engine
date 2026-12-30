@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>下载部署 · 灵犀引擎 v2.0.59</title>
+<title>下载部署 · 灵犀引擎 v2.0.60</title>
 <style>
   :root{--bg:#0b0f1a;--card:#151d2e;--card2:#1a2338;--line:#24304a;--text:#e6eaf2;--muted:#8b96ad;--brand:#7c5cfc;--brand2:#4a9eff;--green:#4ade80;--amber:#fbbf24}
   *{margin:0;padding:0;box-sizing:border-box}
@@ -64,7 +64,7 @@
 <body>
 <div class="wrap">
   <a class="back" href="/">← 返回首页</a>
-  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.59</span></h1>
+  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.60</span></h1>
   <p class="sub">本地优先的 AI 助手平台 · Windows / Linux / macOS 三端一行命令部署 · 手机遥控同一账号</p>
 
   <div class="detect" id="detectBar"><span class="dot"></span><span id="detectText">正在识别你的操作系统…</span></div>
@@ -219,7 +219,7 @@
   <div class="card">
     <h2>🐍 源码包（全平台通用）</h2>
     <p>完整源码，解压后 npm install 即可运行，适用于所有平台、二次开发与离线部署。</p>
-    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.59</span></a>
+    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.60</span></a>
     <a class="btn btn-ghost" href="/public/lingxi-engine.tar.gz" download>⬇ 最新版（通用名）</a>
   </div>
 
@@ -262,7 +262,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
 
       <h3>安装后验证</h3>
       <pre id="health-pre">curl http://localhost:3456/api/health
-# 期望返回 {"ok":true,"version":"2.0.59","agents":11,...}</pre>
+# 期望返回 {"ok":true,"version":"2.0.60","agents":11,...}</pre>
 
       <h3>手动部署（不用脚本）</h3>
       <p>完整手动步骤（Node 安装 → tarball 解压 → .env 配置 → npm install → PM2/systemd 托管）参考 <span class="ic">install.sh</span> 内的安装逻辑；Linux 桌面还可选 deb / AppImage 安装包（构建脚本在仓库 <span class="ic">linux_packaging/</span> 目录）。</p>
@@ -308,6 +308,11 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </div>
   </details>
 
+<!-- v2.0.60：注册登录链路修复 + 好友请求状态校验 -->
+<section class="card" id="v260">
+<h2>🔐 v2.0.60 变更：注册登录链路修好了 + 好友请求不再「假成功」</h2>
+<p>邮箱全链路 trim+小写归一化：取码、注册、登录口径一致，大小写不同不再被当成两个账号；验证码改为「注册成功后才作废」，校验通过即标记邮箱已验证，production 下不再「注册成功却登录被拒」。好友请求处理先校验存在性与 pending 状态，条件 UPDATE+回读确认，不存在 / 已处理的请求不再恒返回成功。登录成功后登录区正确隐藏。详见 <a href="/changelog.html">更新日志</a>。</p>
+</section>
 <!-- v2.0.59：退出码卡片修正 + 思考栏原样字段治理 + 依赖安全 -->
 <section class="card" id="v254">
 <h2>🩹 v2.0.59 变更：退出码失败卡片更清楚了 + 思考栏不再复读原始字段</h2>
@@ -645,7 +650,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </p>
   </section>
 
-<div class="foot">灵犀引擎 <span class="ver">v2.0.59</span> · <a href="/">返回首页</a></div>
+<div class="foot">灵犀引擎 <span class="ver">v2.0.60</span> · <a href="/">返回首页</a></div>
 </div>
 
 <script>

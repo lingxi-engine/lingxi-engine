@@ -26,6 +26,17 @@ h1{font-size:32px;margin:40px 0 20px}
 <a href="/" class="back-link">← 返回</a>
 <h1>更新日志</h1>
 
+  <div class="version">
+    <h2>v2.0.60</h2>
+    <div class="date">2026-12-30</div>
+    <ul>
+      <li>📧 邮箱归一化：注册 / 登录 / 发码全链路 trim+小写，大小写不同不再被当成两个账号</li>
+      <li>🔐 注册验证码闭环：验证码注册成功后才作废；校验通过即置 email_verified=1，修复 production 下注册成功却登录被拒</li>
+      <li>👥 好友请求状态校验：先查存在性与 pending，条件 UPDATE+回读确认，不存在 / 已处理的请求不再恒返回 ok:true</li>
+      <li>🖥️ 登录成功后登录区正确隐藏，成功 toast 去掉误导性警告</li>
+      <li>🧪 e2e 社交脚本默认配置可跑通；发码 429 按 retryAfter 等待重试</li>
+    </ul>
+  </div>
 <div class="version">
 <h2>v2.0.59</h2>
 <div class="date">2026-12-30</div>
