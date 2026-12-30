@@ -31,7 +31,16 @@ async function register(u) {
   // 本脚本原来不带 email_code → 默认环境下三个账号全部 400 email_code_required，整套社交测试起不来。
   // 本地模式下 send-code 直接回 devCode，取来即用；配了 SMTP 的环境则跳过（没法读邮件）。
   let email_code;
-  const sc = await api('POST', '/api/auth/send-code', { body: { email: u.email, purpose: 'register' } });
+  // 发码限流 = IP 桶 3 次/分 + 邮箱桶 3 次/分（src/middleware/rate-limit.ts codeSendRateLimit）。
+  // 三个测试账号都从 127.0.0.1 发码，连续两轮 e2e 必撞 IP 桶 → 429 → 拿不到 devCode →
+  // 注册 400 email_code_required。这里按 retryAfter 等窗口过去再试一次（最多等 65s）。
+  let sc = await api('POST', '/api/auth/send-code', { body: { email: u.email, purpose: 'register' } });
+  if (sc.status === 429) {
+    const wait = Math.min(65, Math.max(1, Number(sc.json && sc.json.retryAfter) || 30));
+    console.log(`  (send-code 429，等 ${wait}s 重试)`);
+    await new Promise((r) => setTimeout(r, wait * 1000));
+    sc = await api('POST', '/api/auth/send-code', { body: { email: u.email, purpose: 'register' } });
+  }
   if (sc.json && sc.json.devCode) email_code = sc.json.devCode;
   const r = await api('POST', '/api/auth/register', { body: { email: u.email, password: u.password, display_name: u.name, agent_binding: 'skip', email_code } });
   if (r.status !== 200 && r.status !== 201) return { err: r };
@@ -45,7 +54,11 @@ async function login(u) {
 async function ensure(u) {
   const a = await register(u);
   if (a.token) return a;
-  return login(u); // 已存在则登录
+  const l = await login(u); // 已存在则登录
+  if (l.token) return l;
+  // 两步都败：带出注册侧的真实错误。登录侧的「邮箱或密码错误」只是账号没建成的次生噪音，
+  // 原来只回传它，会把「验证码没拿到 / 邮箱已注册」等真正原因盖掉。
+  return { err: a.err || l.err, loginErr: l.err };
 }
 function jwt(t) {
   try { return JSON.parse(Buffer.from(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString()); } catch { return {}; }
