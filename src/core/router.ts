@@ -1211,6 +1211,7 @@ export class MessageRouter {
       '',
       '## 通用输出约束',
       '- 工具调用必须通过系统内置接口发起；回复正文中严禁出现任何工具调用标记（如 <｜DSML｜｜...> 等格式）。',
+      '- 思考过程（reasoning）只写判断结论与下一步，禁止逐字复述工具原始返回字段（exitCode/stdout/stderr/JSON 片段）——写「tsc 通过」而不是「exitCode 0」。',
       '',
     ];
 
