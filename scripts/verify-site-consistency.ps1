@@ -40,10 +40,40 @@ function BAD($m)  { Write-Host "  [FAIL] $m"   -ForegroundColor Red;    $script:
 function HEAD($m) { Write-Host ""; Write-Host $m -ForegroundColor Cyan }
 
 function Get-Sha256($path) { (Get-FileHash -Algorithm SHA256 -Path $path).Hash.ToLower() }
+
+function Expand-TarEntry($tar, $entry, $out) {
+    # Portability notes:
+    #  - GNU tar needs --force-local for a C:\ archive path, Windows bsdtar rejects it.
+    #  - Extract to a temp dir with -C and copy the file out, so the bytes stay exact
+    #    (piping tar -O into Set-Content -Encoding Byte yields an empty file in PS 5.1).
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $idx = Join-Path $env:TEMP ('vsc-x-' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Path $idx -Force | Out-Null
+        $rel = ($entry -replace '^\./', '') -replace '/', '\'
+        foreach ($useForce in @($true, $false)) {
+            $targs = @()
+            if ($useForce) { $targs += '--force-local' }
+            $targs += @('-xzf', $tar, '-C', $idx, $entry)
+            & tar @targs 2>$null | Out-Null
+            $src = Join-Path $idx $rel
+            if (Test-Path -LiteralPath $src) {
+                Copy-Item -LiteralPath $src -Destination $out -Force
+                return $true
+            }
+        }
+        return $false
+    }
+    finally {
+        $ErrorActionPreference = $prev
+        Remove-Item -LiteralPath $idx -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-TarFile($tar, $entry) {
     $out = Join-Path $env:TEMP ('vsc-' + [guid]::NewGuid().ToString('N') + '.tmp')
-    & tar --force-local -xzf $tar -O $entry 2>$null | Set-Content -Path $out -Encoding Byte -ErrorAction SilentlyContinue
-    if (-not (Test-Path $out)) { return $null }
+    if (-not (Expand-TarEntry $tar $entry $out)) { return $null }
     return $out
 }
 
@@ -80,18 +110,24 @@ try {
 
     HEAD "3. version.txt INSIDE the tarball vs site version.txt"
     $tarVerFile = Join-Path $tmp 'in-pack-version.txt'
-    & cmd /c "tar --force-local -xzf `"$tar`" -O ./lingxi-engine/version.txt > `"$tarVerFile`"" 2>$null
+    Expand-TarEntry $tar './lingxi-engine/version.txt' $tarVerFile | Out-Null
     if (-not (Test-Path $tarVerFile)) { BAD "version.txt missing from tarball" }
     else {
         $inVer = (Get-Content $tarVerFile -First 1).Trim()
         Write-Host "     in-pack version = '$inVer'"
         if ($inVer -eq $siteVer) { OK "in-pack version.txt == site version.txt ($siteVer)" }
         else { BAD "in-pack version '$inVer' != site version '$siteVer'" }
+        $inShaLine = Get-Content $tarVerFile | Where-Object { $_ -match '^sha256:' } | Select-Object -First 1
+        if ($inShaLine) {
+            $inSha = ($inShaLine -replace '^sha256:\s*', '').Trim().ToLower()
+            if ($inSha -eq $tarSha) { OK "in-pack version.txt declares this tarball's SHA256" }
+            else { Write-Host "  [INFO] in-pack version.txt declares sha256 $inSha, this tarball is $tarSha - expected, the pack is built before its own sha exists (it carries the previous publish's version.txt); the site version.txt checked in step 2 is authoritative" -ForegroundColor DarkGray }
+        }
     }
 
     HEAD "4. site/install.sh INSIDE the tarball vs served /install.sh"
     $tarShFile = Join-Path $tmp 'in-pack-install.sh'
-    & cmd /c "tar --force-local -xzf `"$tar`" -O ./lingxi-engine/site/install.sh > `"$tarShFile`"" 2>$null
+    Expand-TarEntry $tar './lingxi-engine/site/install.sh' $tarShFile | Out-Null
     $servedSh = Join-Path $tmp 'served-install.sh'
     (New-Object System.Net.WebClient).DownloadFile("$SiteUrl/install.sh", $servedSh)
     if (-not (Test-Path $tarShFile)) { BAD "site/install.sh missing from tarball" }
@@ -108,7 +144,7 @@ try {
 
     HEAD "5. BUILD-INFO.json INSIDE the tarball vs site version"
     $biFile = Join-Path $tmp 'in-pack-buildinfo.json'
-    & cmd /c "tar --force-local -xzf `"$tar`" -O ./lingxi-engine/BUILD-INFO.json > `"$biFile`"" 2>$null
+    Expand-TarEntry $tar './lingxi-engine/BUILD-INFO.json' $biFile | Out-Null
     if (-not (Test-Path $biFile)) { BAD "BUILD-INFO.json missing from tarball" }
     else {
         $bi = Get-Content $biFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -119,7 +155,7 @@ try {
 
     HEAD "6. package.json INSIDE the tarball vs site version"
     $pkgFile = Join-Path $tmp 'in-pack-package.json'
-    & cmd /c "tar --force-local -xzf `"$tar`" -O ./lingxi-engine/package.json > `"$pkgFile`"" 2>$null
+    Expand-TarEntry $tar './lingxi-engine/package.json' $pkgFile | Out-Null
     if (-not (Test-Path $pkgFile)) { BAD "package.json missing from tarball" }
     else {
         $pkg = Get-Content $pkgFile -Raw -Encoding UTF8 | ConvertFrom-Json

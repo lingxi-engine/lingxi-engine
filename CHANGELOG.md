@@ -12,6 +12,7 @@
 - 🧾 工具调用日志不再截断（FIX-TOOL-LOG-TRUNCATE）：控制台保留 200 字预览，超长参数完整落 data/logs/tool-args.log 旁路文件
 - 🔇 Mesh 日志降噪：平台重启期间心跳网络错误降级 warn、重连日志限频（前 3 次 + 每 10 次），不再 56 连刷
 - 🧪 回归：本轮新增 31 条测试，全量 118 文件 1421 测试通过，tsc --noEmit 零错误；version-consistency 守卫补全 package-lock / README / CHANGELOG / 官网五页断言
+- 🩹 发布一致性门禁在 Windows 上不再假失败（FIX-TAR-FORCE-LOCAL）：`scripts/verify-site-consistency.ps1` 抽包内文件改为「先试 GNU tar 的 `--force-local`，被系统 bsdtar 拒绝就自动回退」，并用 `-C` 解到临时目录后精确拷贝（修掉 PS 5.1 下 `tar -O | Set-Content -Encoding Byte` 抽出空文件的问题）；此前 Windows 上固定报 4 项 FAIL，会被误读成「安装包缺文件」。顺带补一条 INFO：包内 version.txt 自带的 sha256 与当前包体不同属正常（包先于自己的 sha 生成，带的是上一次发布的值），线上 /public/version.txt 才是权威。实测线上 2.0.58 全绿：13 项通过 / 0 失败
 
 ## [2.0.57] - 2026-12-28
 

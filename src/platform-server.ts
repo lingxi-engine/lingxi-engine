@@ -829,6 +829,32 @@ app.post('/api/instances/heartbeat', (req, res) => {
   res.json({ ok: true, timestamp: now, online });
 });
 
+// 2026-12-30 FIX-REG404: 补齐 POST /api/users/register。
+// 引擎（index.ts）启动后会把本机所有带 numeric_id 的用户逐个 POST 到这里注册；
+// 旧版 mesh-platform 有这个路由，v2 平台（本文件）漏了，于是每台引擎每次启动都刷
+// "[Mesh] 用户注册：成功 0、失败 N（HTTP 404 ×N）"，日志噪音大且掩盖真问题。
+// 语义与旧平台一致：幂等 upsert；心跳仍按 users 数组做全量刷新（DELETE+INSERT），两条路并存无害。
+app.post('/api/users/register', (req, res) => {
+  const auth = req.headers.authorization?.replace('Bearer ', '');
+  if (!timingSafeTokenEqual(auth, MESH_TOKEN)) return res.status(403).json({ ok: false, error: '鉴权失败' });
+  const { instanceId, numericId, displayName, email, userId } = req.body || {};
+  if (!instanceId) return res.status(400).json({ ok: false, error: '缺 instanceId' });
+  if (!numericId) return res.status(400).json({ ok: false, error: '缺 numericId' });
+  try {
+    sqlDb.run(`INSERT OR REPLACE INTO instance_users (instance_id, user_id, numeric_id, display_name, email) VALUES ($i,$uid,$nid,$dn,$em)`,
+      { $i: String(instanceId),
+        $uid: String(userId ?? `nid-${numericId}`),
+        $nid: Number(numericId),
+        $dn: String(displayName ?? ''),
+        $em: String(email ?? '') });
+    saveDB();
+    res.json({ ok: true, instanceId: String(instanceId), numericId: Number(numericId) });
+  } catch (e: any) {
+    console.warn('[Mesh] /api/users/register 失败:', e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
 app.get('/api/instances/list', (req, res) => {
   const auth = req.headers.authorization?.replace('Bearer ', '');
   // 2026-12-08: 恒定时间比较（统一走 timingSafeTokenEqual）
@@ -1191,6 +1217,19 @@ wss.on('connection', (ws: WebSocket) => {
 });
 
 // ============ 启动 ============
+// 2026-12-30 FIX-EADDRINUSE: 端口被占用时不要吐一堆裸 EADDRINUSE 栈然后崩（pm2 会无限重启刷屏，
+// 12-29 那次「起不来又不敢停」就是这个形状）。这里打印人话日志 + 明确退出码，
+// 方便 pm2 / 巡检脚本识别「端口被孤儿进程占用」这个特定故障。
+server.on('error', (err: any) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.error(`[Platform] 端口 ${PORT} 已被占用：极可能是上一个没退干净的平台进程（孤儿进程）。`);
+    console.error(`[Platform] 处理：脚本 scripts/watchdog-mesh.sh 会自动处理；手工则是 ss -lntp | grep ${PORT} → sudo kill <PID> → sudo pm2 restart lingxi-mesh`);
+    process.exit(9);
+  }
+  console.error('[Platform] server 启动错误:', err);
+  process.exit(1);
+});
+
 initDB().then(() => {
   server.listen(PORT, () => {
     console.log(`[Platform] v2 已启动, 端口 ${PORT}, SQLite 存储`);
