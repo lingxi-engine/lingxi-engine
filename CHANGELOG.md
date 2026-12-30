@@ -2,6 +2,15 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.59] - 2026-12-30
+
+- 🩹 shell_exec 退出码 1 卡片补 stderr 原因与平台提示，失败也显示原始输出（FIX-EXIT1）
+- 🧠 思考过程禁止逐字复述工具原始返回字段（exitCode/stdout/stderr/JSON 片段），只写判断结论与下一步
+- 📦 依赖安全：Dependabot #39 修复，minimatch 升级至 >=11.0.25（GHSA-p9q2-3w37-w9wr 超线性 CPU DoS），npm audit 0 vulnerabilities
+- 🩺 Mesh 502 四层服务端诊断脚本 + 客户端 WS/HTTP 健康探针（exit 0/2/3/4，支持 --json）
+- 🐶 新增 site/watchdog-mesh.sh 看门狗，官网一致性校验增强，platform-server Mesh 日志补强；Mesh-502 根因定案文档入库
+- 🧪 回归：tsc --noEmit 零错误，全量测试通过（含新增 think-no-raw-tool-echo 测试）
+
 ## [2.0.58] - 2026-12-30
 
 - 🔧 shell_exec 退出码如实上报（FIX-SHELL-EXIT）：失败 / 超时 / 安全拦截不再返回 exitCode 0，超时明确提示不要原样重试；executor 侧 success 与 exitCode 不符时改判失败，接入 6 次熔断与纠正链

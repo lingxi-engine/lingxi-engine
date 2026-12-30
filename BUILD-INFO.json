@@ -1,16 +1,15 @@
 {
-    "version":  "2.0.58",
-    "commit":  "baad383",
-    "buildTime":  "2026-12-30T01:57:22.9458525Z",
+    "version":  "2.0.59",
+    "commit":  "pending",
+    "buildTime":  "2026-12-30T00:00:00.0000000Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
-                       "shell_exec 退出码如实上报（FIX-SHELL-EXIT）：失败/超时/安全拦截不再返回 exitCode 0，超时明确提示不要原样重试；executor 侧 success 与 exitCode 不符时改判失败，接入 6 次熔断与纠正链",
-                       "重复调用去重改为滑动窗口累计（FIX-REPEAT-WINDOW）：穿插其它工具调用不再重置计数，窗口内第 4 次硬停止 repeat_tool，命令空白归一化",
-                       "Mesh 客户端弹性：心跳 10s AbortSignal 超时；先校验 res.ok 与 Content-Type 再解析 JSON（502 返回 HTML 时不再报 Unexpected token 错误）；WS 20s 握手超时强制终止后退避重连；心跳定时器防重复泄漏",
-                       "WS 单连接收敛（FIX-WS-SINGLETON）：建连前拆除孤儿 CONNECTING socket 并清重连定时器，close 加身份守卫，stop 后不复活；平台在线实例计数不再翻倍",
-                       "自毁闸误伤豁免（FIX-GATE-FALSEPOS）：Select-String/grep/findstr 的搜索模式不再被当成杀进程拦截，串联的真实 kill 仍拦",
-                       "工具调用日志不再截断（FIX-TOOL-LOG-TRUNCATE）：控制台保留 200 字预览，超长参数完整落 data/logs/tool-args.log 旁路文件，排查时不再依赖被切断的 JSON",
-                       "回归：本轮新增 31 条测试（+15 / +7 / +9），全量 118 文件 1421 测试通过，tsc --noEmit 零错误"
+                       "shell_exec 退出码 1 卡片补 stderr 原因与平台提示，失败也显示原始输出（FIX-EXIT1）",
+                       "思考提示词收紧：思考过程禁止逐字复述工具原始返回字段（exitCode/stdout/stderr/JSON 片段），只写判断结论与下一步",
+                       "依赖安全：minimatch 升级到 >=11.0.25（GHSA-p9q2-3w37-w9wr 超线性 CPU DoS），npm audit 0 vulnerabilities",
+                       "Mesh 502 四层服务端诊断脚本 + 客户端 WS/HTTP 健康探针（exit 0/2/3/4，支持 --json）",
+                       "新增 site/watchdog-mesh.sh 看门狗；官网一致性校验增强（tar --force-local 优先、bsdtar 回退）；platform-server Mesh 日志补强；Mesh-502 根因定案文档入库",
+                       "回归：tsc --noEmit 零错误，全量测试通过（含新增 think-no-raw-tool-echo 测试）"
                    ],
-    "notes":  "v2.0.58 Executor 死循环根治 + Mesh 连接弹性：shell_exec 真实退出码、滑动窗口重复去重、心跳/WS 超时与内容类型校验、WS 单连接收敛、自毁闸误伤豁免、工具日志完整落盘。"
+    "notes":  "v2.0.59 诊断与提示词加固：exitCode 1 卡片带 stderr 原因、思考过程不复述原始工具字段、minimatch 安全升级、Mesh 502 四层诊断脚本与 watchdog、官网一致性校验增强。"
 }
