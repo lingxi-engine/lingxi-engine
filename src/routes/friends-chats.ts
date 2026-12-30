@@ -266,14 +266,33 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
           // v2.0.37: 好友私聊建聊需要「我把好友拉进同一聊天」。之前一律 403，
           // 导致登录态下点好友💬时第二步加人必失败，私聊根本建不起来。
           // 收紧后的规则：请求者必须已在该聊天里，且目标必须是请求者的好友。
+          // 2026-12-31 FIX(好友私聊建聊 403)：身份口径统一 —— 原来用「单值相等」比好友，
+          // friendId 落库是内部 ID(user-xxx) 或数字 ID 之一，而前端 openChatFriend 传的是数字 ID，
+          // 命中不了 → 403「无权以他人身份加入群聊」→ 私聊永远只有 1 个参与者
+          // → 对方拉消息 403 → 好友聊不了天。现在两边展开成候选标识集合求交集。
           let allowed = false;
           try {
-            const meIds = [jwtSub, jwtNumericId].filter(Boolean).map(String);
+            const expandIds = (v: any): string[] => {
+              const raw = String(v ?? '').trim();
+              if (!raw || raw === 'undefined' || raw === 'null') return [];
+              const out = new Set<string>([raw]);
+              if (/^user-/i.test(raw)) out.add(raw.slice(5));
+              else out.add('user-' + raw);
+              try { for (const x of ((db as any).userIdVariants?.(raw) || [])) out.add(String(x)); } catch { /* ignore */ }
+              return [...out];
+            };
+            const meIds = [...new Set([...expandIds(jwtSub), ...expandIds(jwtNumericId)])];
             const parts = (db as any).getChatParticipants(String(chatId)) as any[];
             const meInChat = (parts || []).some((p: any) => meIds.includes(String(p.user_id)));
-            const myKey = jwtNumericId || jwtSub;
-            const friends = myKey ? ((db as any).listFriends(myKey) as any[]) : [];
-            const isFriend = (friends || []).some((f: any) => String(f.friendId || f.friend_id || f.id || '') === reqUid);
+            const targetIds = new Set(expandIds(reqUid));
+            const friendKeys = [...new Set([jwtNumericId, jwtSub].filter(Boolean).map(String))];
+            let isFriend = false;
+            for (const k of friendKeys) {
+              const friends = ((db as any).listFriends(k) as any[]) || [];
+              if (friends.some((f: any) => expandIds(f.friendId || f.friend_id || f.id || '').some((x) => targetIds.has(x)))) {
+                isFriend = true; break;
+              }
+            }
             allowed = meInChat && isFriend;
           } catch { allowed = false; }
           if (!allowed) return res.status(403).json({ error: '无权以他人身份加入群聊' });

@@ -1277,7 +1277,12 @@ async function switchChat(chatId) {
   // 群聊显示模式选择。
   var modeSel = document.getElementById('chatModeSelect');
   if (modeSel) {
-    if (chatInfo && chatInfo.type === 'group') {
+    // FIX-20261231-COLLAB-MODE-NO-REFRESH: chatInfo 缺失（新建群聊后列表还没回来）时，
+    //   旧逻辑走到 else 把协作模式下拉框藏起来，用户必须刷新浏览器才看到协作模式。
+    //   兜底：team- 前缀的会话按群聊处理先显示出来，模式值由 loadChatMode 校正。
+    var _isGroupChat = !!chatInfo && chatInfo.type === 'group';
+    if (!chatInfo && /^team-/.test(String(chatId))) _isGroupChat = true;
+    if (_isGroupChat) {
       modeSel.style.display = '';
       loadChatMode(chatId);
     } else {
@@ -2603,7 +2608,14 @@ function showCreateGroup() {
       }
       if (!ownerOk) toast('⚠️ 群已创建，但创建者入群写入失败，刷新后可能不显示（请检查登录身份）');
     } catch(_e) { toast('⚠️ 群已创建，但创建者入群写入异常'); }
-    loadChatList();
+    // FIX-20261231-COLLAB-MODE-NO-REFRESH: 原来是「loadChatList() 不等结果 + 马上 switchChat()」，
+    //   myChats 里还没有这个群 → switchChat 里 chatInfo 为 undefined → type 判不成 'group'
+    //   → 协作模式下拉框保持 display:none，必须刷新浏览器才出现。这里改成 await + 乐观注入。
+    try { await loadChatList(); } catch (_e) {}
+    if (!myChats.some(function (c) { return c.id === chatId; })) {
+      myChats.unshift({ id: chatId, type: 'group', name: name, created_at: Date.now(), last_message_at: Date.now() });
+      renderChatList();
+    }
     switchChat(chatId);
     // 建群后自动弹出多选勾选面板：直接勾选要加入。AI/好友，批量添。
     showAgentPicker(chatId);
@@ -2897,6 +2909,15 @@ async function submitAgentCreate() {
   if (model) body.model = model;
   try {
     var r = await api('/api/agents/register', 'POST', body);
+    /* FIX-20261231-AGENT-CREATE-FORBIDDEN-FE: 服务端若因身份口径不一致回「无权为他人创建」，
+       去掉 userId 重试一次 —— 服务端会默认落到调用者自己的身份（已同步修服务端口径） */
+    if (r && r.ok !== true && /无权为他人创建/.test(JSON.stringify(r.error || ''))) {
+      try {
+        var _body2 = Object.assign({}, body); delete _body2.userId;
+        var _r2 = await api('/api/agents/register', 'POST', _body2);
+        if (_r2 && _r2.ok) r = _r2;
+      } catch (_e2) {}
+    }
     if (r && r.ok) {
       toast('✅ 已创建 AI：' + name + (model ? '（' + model + '）' : ''));
       _agentInfoMap = null;

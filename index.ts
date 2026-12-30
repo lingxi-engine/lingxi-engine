@@ -73,7 +73,7 @@ import * as zlib from 'zlib';
 import express from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions, upsertLanRemoteIdentity, getFriendshipByPair, getLanGroup, getUserPrivacySettings, setUserPrivacySettings, saveLanGroupInvite, getLanGroupInviteByGroup } from './src/storage/db.js';
+import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, userIdVariants, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions, upsertLanRemoteIdentity, getFriendshipByPair, getLanGroup, getUserPrivacySettings, setUserPrivacySettings, saveLanGroupInvite, getLanGroupInviteByGroup } from './src/storage/db.js';
 // FIX-BACKUP(2026-12-08): 备份实现位于 src/storage/backup.ts（此前从未被 import，
 // 导致 (db as any).exportBackup() 运行时必然 TypeError → /api/export/backup 100% 报 500，
 // 而 backup-roundtrip.test.ts 直接 import 该死文件，测试全绿、缺陷长期隐身）。
@@ -89,7 +89,7 @@ import { MessageRouter } from './src/core/router.js';
 import { pickChatMode } from './src/core/chat-modes.js';
 import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
-import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS } from './src/core/ws-handler.js';
+import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS, setWsAuthContext } from './src/core/ws-handler.js';
 import { steerManager } from './src/core/steer.js';
 import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, findMeshUserByNumericId, type PeerMessage } from './src/core/instance-mesh.js';
 import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, getMeshPeer, resolveMeshRouteToLanId, announceLanNow, type LanUser } from './src/net/lan-discovery.js';
@@ -172,6 +172,7 @@ import { registrationOpen, registrationClosedReply } from './src/auth/registrati
 // v2.0.50 官网账号中心：唯一账号由灵犀官网统一分配（LINGXI_ACCOUNT_HUB 配置后生效）
 import { accountHubEnabled, hubRegister, hubLogin, hubLoginByNumericId, mirrorHubUser, persistHubBinding, findLocalMirror, hubUserToken, hubSearchUsers, hubUserByNumericId, hubUserByEmail, hubFriendRequest, hubFriendList, hubFriendRequests, hubFriendRespond, hubFriendDelete } from './src/auth/account-hub.js';
 import { issueWsTicket, consumeWsTicket, WS_TICKET_TTL_MS } from './src/auth/ws-ticket.js';
+import { identityCandidates, isMemberOf, primaryIdentity } from './src/auth/identity.js';
 import { initGoalTrackerTable, GoalTracker, type ProjectGoal } from './src/core/goal-tracker.js';
 // 2026-12-21 追平项 4：把「目标闭环自治执行引擎 v2.0」接进生产。
 // 之前 goal-executor / context-roller / task-store / watchdog 全是 NOT-WIRED（零引用），
@@ -1787,14 +1788,39 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
 
   app.post('/api/agents/register', requireAuth, (req, res) => {
     try {
-      const { userId, displayName, personality, autonomy, model } = req.body;
-      if (!userId || !displayName) return res.status(400).json({ error: 'userId 和 displayName 必填' });
+      const { userId: bodyUserId, displayName, personality, autonomy, model } = req.body;
+      if (!displayName) return res.status(400).json({ error: 'userId 和 displayName 必填' });
       // P0-5 修复: 越权防护 — 校验 userId 是否为 JWT 持有者
+      // FIX-20261231-AGENT-CREATE-FORBIDDEN: 群成员面板「新建 AI」必报 403「无权为他人创建 agent」。
+      //   根因：本地免登录/管理员令牌模式下 jwtAuth 给的是虚拟身份 sub='admin'（sid=admin-auto / admin-token），
+      //   而前端提交的 userId 是真实登录 ID（lanMeId，如 user-10003 / 10003）或 clientId（u-xxx），
+      //   两者永不相等 → 一律 403。/api/chats、/api/chats/:id/mode、/api/participants 早就用
+      //   isLocalAuto「本机主人豁免」口径，只有这条注册路由漏了 → 口径不一致。
+      //   修法：① 本地免登录/管理员/平台管理员身份豁免一致性校验（与其他路由同口径）；
+      //         ② 真实登录态用 ID 变体比对（user-10003 ↔ 10003），避免前缀差异误判；
+      //         ③ 未传 userId 时默认落到调用者自己的身份，前端不必再猜 ID 口径。
       const jwtUser = (req as any).user;
-      const jwtUserId = jwtUser?.sub || jwtUser?.id || '';
-      const jwtNumericId = String(jwtUser?.numeric_id || '');
-      if (jwtUserId && jwtUserId !== userId && jwtNumericId !== userId) {
-        return res.status(403).json({ error: '无权为他人创建 agent' });
+      const jwtUserId = String(jwtUser?.sub || jwtUser?.id || '');
+      const jwtNumericId = String(jwtUser?.numeric_id ?? '');
+      const jwtSid = String(jwtUser?.sid || '');
+      const isLocalOwner = (jwtSid === 'admin-auto' || jwtSid === 'admin-token' || jwtSid === 'platform-admin' || jwtUserId === 'admin');
+      const idVariants = (v: string): string[] => {
+        const raw = String(v ?? '').trim();
+        if (!raw) return [];
+        const out = new Set<string>([raw]);
+        if (/^user-/i.test(raw)) out.add(raw.slice(5)); else out.add('user-' + raw);
+        try { for (const x of userIdVariants(raw)) out.add(String(x)); } catch (_e) {}
+        return Array.from(out);
+      };
+      let userId = String(bodyUserId ?? '').trim();
+      if (!userId) userId = jwtUserId || (jwtNumericId && jwtNumericId !== '0' ? jwtNumericId : '');
+      if (!userId) return res.status(400).json({ error: 'userId 和 displayName 必填' });
+      if (!isLocalOwner) {
+        const mine = new Set<string>([...idVariants(jwtUserId), ...idVariants(jwtNumericId)]);
+        const theirs = idVariants(userId);
+        if (mine.size && !theirs.some((x) => mine.has(x))) {
+          return res.status(403).json({ error: '无权为他人创建 agent' });
+        }
       }
       // FIX-AGENT-MODEL: 建智能体时允许自选模型（白名单校验）。
       let pickedModel: string | undefined;
@@ -2154,14 +2180,20 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       // FIX-20261220-group-chat-alias: 群会话有 -human / -agents 两个子会话，裸 langroup-<gid> 自动展开。
       const chatId = req.params.id as string;
       const jwtUser = (req as any).user;
-      const uid = String(jwtUser?.sub || jwtUser?.numeric_id || '');
+      // 2026-12-31 FIX（好友聊天 P0）：原来 uid 取「sub || numeric_id」—— sub 有值时
+      // 永远拿不到数字 ID，而好友私聊的参与者写的是数字 ID（前端 openChatFriend /
+      // same-instance-social.safeChatId），刚加上的好友点进去看消息恒定 403。
+      // 统一走 identityCandidates()：「我是谁」= 内部 ID + 数字 ID 全集。
+      const uidList = identityCandidates(jwtUser, req.query.clientId);
+      const uid = uidList[0] || '';
       const isAdmin = (jwtUser?.roles || []).includes('admin');
       const aliasIds: string[] = [chatId];
       if (/^langroup-/.test(chatId) && !/-(human|agents)$/.test(chatId)) {
         aliasIds.push(`${chatId}-human`, `${chatId}-agents`);
       }
-      const isMine = (id: string) => (db.getChatParticipants(id) || []).some(
-        (p: any) => String(p.user_id) === uid || String(p.agent_id) === uid
+      const isMine = (id: string) => isMemberOf(
+        (db.getChatParticipants(id) || []).flatMap((p: any) => [p.user_id, p.agent_id]),
+        uidList,
       );
       const mineIds = aliasIds.filter(isMine);
       if (mineIds.length === 0 && !isAdmin) return res.status(403).json({ error: '无权访问此会话消息' });
@@ -2206,8 +2238,13 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       if (chatId) {
         // 指定会话：必须是该会话参与者（或管理员/本地免登录）
         if (!canSearchAll) {
+          // 2026-12-31 FIX：与 /api/chats/:id/messages 同一把尺子（候选集交集），
+          // 否则好友私聊（参与者=数字 ID）在有 sub 的账号下搜不到自己的消息。
           const participants = db.getChatParticipants(chatId) || [];
-          const isParticipant = participants.some((p: any) => String(p.user_id) === uid || String(p.agent_id) === uid);
+          const isParticipant = isMemberOf(
+            participants.flatMap((p: any) => [p.user_id, p.agent_id]),
+            identityCandidates(jwtUser, req.query.clientId),
+          );
           if (!isParticipant) return res.status(403).json({ error: '无权搜索此会话消息' });
         }
         const results = (db as any).searchMessages(q, { chatId, limit });
@@ -3948,6 +3985,9 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     // JWT 不再出现在 URL。?token= 仅作兼容兜底（手机中继桥接 / 已装旧版客户端）。
     let clientId: string | null = null;
     let authenticated = false;
+    // 2026-12-31：连接身份（供 ws-handler 的会话访问裁决 canAccessChat 使用）
+    let wsNumericId: string | null = null;
+    let wsRoles: string[] = [];
     const ticket = params.get('ticket');
     if (ticket) {
       clientId = consumeWsTicket(ticket);
@@ -3963,6 +4003,11 @@ app.use('/uploads', (req: any, res: any, next: any) => {
         if (payload) {
           clientId = payload.sub; // user-10003
           authenticated = true;
+          // 2026-12-31：把 JWT 里的 numeric_id / roles 一并带入连接身份
+          const nid = (payload as any).numeric_id ?? (payload as any).numericId;
+          if (nid !== undefined && nid !== null && String(nid).trim() !== '') wsNumericId = String(nid);
+          const rs = (payload as any).roles;
+          if (Array.isArray(rs)) wsRoles = rs.map((r: any) => String(r));
         }
       } catch { /* token 无效，继续 fallback */ }
     }
@@ -3986,6 +4031,23 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       }
     }
     console.log('[WS] connect:', clientId, authenticated ? '(认证)' : '(开发模式匿名)');
+    // ── 2026-12-31 P0：把连接身份注入 ws-handler 的会话访问裁决点 ──
+    // canAccessChat() 只认这里注入的 ctx；不注入 = 裁决函数恒返回「放行」，等于没修。
+    // numericId 优先取 JWT；票据连接 / 免登录连接回查本地 users 表。
+    try {
+      if (!wsNumericId) {
+        const u: any = (db && typeof (db as any).getUser === 'function') ? (db as any).getUser(clientId) : null;
+        const nid = u?.numeric_id ?? u?.numericId;
+        if (nid !== undefined && nid !== null && String(nid).trim() !== '') wsNumericId = String(nid);
+      }
+    } catch { /* 查不到就只带 clientId，不影响连接建立 */ }
+    setWsAuthContext(ws as any, {
+      clientId: clientId || undefined,
+      authenticated,
+      numericId: wsNumericId || undefined,
+      roles: wsRoles,
+      localAuto: !authenticated,
+    });
     if (!clients.has(clientId)) clients.set(clientId, new Set());
     clients.get(clientId)!.add(ws);
     broadcast({ type: 'user.online', userId: clientId, message: `${clientId} 上线了` })

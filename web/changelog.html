@@ -27,6 +27,19 @@ h1{font-size:32px;margin:40px 0 20px}
 <h1>更新日志</h1>
 
   <div class="version">
+    <h2>v2.0.61</h2>
+    <div class="date">2026-12-30</div>
+    <ul>
+      <li>🆕 新建群聊后不用刷新浏览器才显示协作模式（新建后 await 列表 + 乐观注入，模式下拉框立即出现）</li>
+      <li>🛠️ 群成员面板「新建 AI」不再 403「无权为他人创建 agent」（免登录虚拟身份直通 + ID 变体比对 + 默认落到本人，越权仍拦截）</li>
+      <li>🔐 WS 会话访问控制真修好：getDB() 上缺 getChatParticipants，裁决静默降级成「放行」，任意登录用户可窃听他人好友私聊</li>
+      <li>🧩 DB 门面收敛成单点：db 改 Proxy，未知成员回落 db.ts 同名导出函数，getDB() 与 new DB() 等价，覆盖 31 个同形态隐患</li>
+      <li>🧵 WS 握手成功后注入连接身份（clientId / numericId / roles / localAuto），手机端同步注入</li>
+      <li>🔒 平台访问网关改恒定时间比较：空 token 不再放行无 token 请求；MESH_TOKEN 5 个 HTTP 路由 + 1 个 WS 握手全部同步</li>
+      <li>🩹 修复 lan-discovery.ts 中文注释编码损坏</li>
+    </ul>
+  </div>
+  <div class="version">
     <h2>v2.0.60</h2>
     <div class="date">2026-12-30</div>
     <ul>

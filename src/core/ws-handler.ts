@@ -5,6 +5,7 @@ import { Orchestrator, ORCHESTRATOR_DEFAULT_TIMEOUT_MS, type TaskNode } from "./
 import type { MessageRouter } from "./router.js";
 import type { SubAgentManager } from "./subagent-manager.js";
 import { steerManager } from "./steer.js";
+import { getDB, getChatParticipants, getChatById } from '../storage/db.js';
 
 // === 长任务状态追踪（支持断点续做）===
 interface TaskPlan {
@@ -36,6 +37,115 @@ export interface WSResponse {
 
 // V10: subscription tracking per WebSocket connection
 export const wsSubscriptions = new WeakMap<WebSocket, Set<string>>();
+// ────────────────────────────────────────────────────────────────────────
+// P0 会话访问控制（2026-12-31 架构修复 · 唯一裁决点）
+//
+// 历史问题：subscribe / message 完全不校验身份。任何已认证连接都可以
+//   ws.send({type:'subscribe', chatId:'<别人的会话>'})
+// 而 broadcast() 只按「连接自己声明的订阅集合」过滤 → 任意登录用户可实时
+// 窃听全站任意会话（好友私聊、群聊全泄露）。HTTP 侧已有多轮参与者校验，
+// WS 侧却是空白 —— 属于「层间信任传递」缺口的典型。
+//
+// 现在「谁能进这个会话」只有这一个函数说了算，index.ts 在 WS 握手鉴权
+// 完成后把连接身份注入进来。规则：
+//   1. 本地免登录 / 管理员模式（仅内网来源可建立）→ 放行（不破坏本地用法）
+//   2. 会话成员列表里命中调用方身份 → 放行
+//   3. 会话无成员（新建会话 subscribe 竞态 / 历史空会话）→ 放行（否则打死既有功能）
+//   4. 其余（会话有成员但调用方不是成员）→ 拒绝
+// ────────────────────────────────────────────────────────────────────────
+export interface WSAuthContext {
+  clientId?: string;
+  authenticated?: boolean;
+  numericId?: string;
+  roles?: string[];
+  localAuto?: boolean;
+}
+
+const wsAuthCtx = new WeakMap<WebSocket, WSAuthContext>();
+
+/** index.ts / mobile 在 WS 握手鉴权结束后调用，注入该连接的受信身份 */
+export function setWsAuthContext(ws: WebSocket, ctx: WSAuthContext): void {
+  try { wsAuthCtx.set(ws, ctx); } catch { /* ignore */ }
+}
+
+export function getWsAuthContext(ws: WebSocket | undefined): WSAuthContext | null {
+  if (!ws) return null;
+  try { return wsAuthCtx.get(ws) || null; } catch { return null; }
+}
+
+function wsIdentityCandidates(ctx: WSAuthContext, userIdHint?: string): string[] {
+  const out = new Set<string>();
+  const push = (v: any) => { const s = String(v ?? '').trim(); if (s && s !== 'null' && s !== 'undefined') out.add(s); };
+  push(ctx.clientId);
+  if (ctx.clientId) push(String(ctx.clientId).replace(/^user-/, ''));
+  push(ctx.numericId);
+  push(userIdHint);
+  return [...out];
+}
+
+/**
+ * 会话访问裁决：调用方是否有权读写 chatId。
+ * 无 ws（内部调用/单测）或本地免登录模式一律放行。
+ */
+export function canAccessChat(
+  ws: WebSocket | undefined,
+  chatId: string | undefined,
+  userIdHint?: string,
+  opts?: { write?: boolean }
+): { allowed: boolean; reason?: string } {
+  if (!chatId) return { allowed: false, reason: 'chatId 缺失' };
+  const ctx = getWsAuthContext(ws);
+  // 内部调用（无 ws）或本地免登录/管理员连接：不在这里拦
+  if (!ctx || ctx.authenticated !== true || ctx.localAuto) return { allowed: true, reason: 'local-or-internal' };
+  const roles = (ctx.roles || []).map((r) => String(r));
+  if (roles.includes('admin') || roles.includes('superadmin') || String(ctx.clientId || '') === 'admin') {
+    return { allowed: true, reason: 'admin' };
+  }
+  let members: string[] = [];
+  try {
+    // 2026-12-31 FIX（P0）：此前写的是 getDB().getChatParticipants(chatId)，
+    // 但 getDB() 返回的是 db.ts 里的「对象字面量」，getChatParticipants 只挂在
+    // DB class 上 → 运行时恒为 undefined → members 恒为空数组 → 恒定命中下面的
+    // empty-chat 放行分支，整套 WS 会话访问控制等于没写。
+    // 改为直接调用 storage/db.js 导出的模块函数（唯一可靠来源）。
+    const rows: any[] = (getChatParticipants(chatId) as any) || [];
+    members = rows.map((p: any) => String(p?.userId ?? p?.user_id ?? ''));
+  } catch {
+    // 取不到成员表时宁可不误伤（此处失败意味着 DB 未就绪，而非越权）
+    return { allowed: true, reason: 'member-lookup-failed' };
+  }
+  const cleaned = members.filter((m) => m && m !== 'null' && m !== 'undefined');
+  if (cleaned.length === 0) {
+    // 2026-12-31 FIX（P0-2）：空成员表不再无条件放行。
+    // 会话登记了 owner 而调用方不是 owner → 拒绝（防「无参与者的孤儿会话被任意登录用户订阅」）。
+    // 无 owner / 会话记录尚未落库（新建会话竞态）→ 放行，避免打死既有功能。
+    try {
+      const chat: any = getChatById(chatId);
+      const owner = chat && (chat.owner_id ?? chat.ownerId);
+      if (owner && !wsIdentityCandidates(ctx, userIdHint).includes(String(owner))) {
+        return { allowed: false, reason: 'not-chat-owner' };
+      }
+    } catch { /* 查询失败不误伤 */ }
+    return { allowed: true, reason: 'empty-chat' };
+  }
+  const ids = wsIdentityCandidates(ctx, userIdHint);
+  if (cleaned.some((m) => ids.includes(m))) return { allowed: true, reason: 'member' };
+  return { allowed: false, reason: 'not-a-participant' };
+}
+
+function denyChatAccess(ws: WebSocket | undefined, chatId: any, reason?: string): void {
+  if (!ws) return;
+  try {
+    ws.send(JSON.stringify({
+      type: 'error',
+      code: 'CHAT_FORBIDDEN',
+      chatId: chatId ?? null,
+      reason: reason || 'not-a-participant',
+      message: '无权访问该会话：你不是该会话的成员',
+      timestamp: Date.now(),
+    }));
+  } catch { /* ignore */ }
+}
 
 // 子代理管理器（由 index.ts 注入，agent.task 无依赖步骤自动派发给子代理）
 let subAgentManagerInstance: SubAgentManager | null = null;
@@ -96,6 +206,11 @@ export function handleWSMessage(
 
   switch (type) {
     case "subscribe": {
+      // 2026-12-31 P0：订阅前必须过会话成员校验。
+      // broadcast() 只按「本连接声明的订阅集合」过滤，因此 subscribe 不校验身份
+      // = 任何登录用户都能实时收到别人会话的全部 message.new（好友私聊/群聊窃听）。
+      const _subGuard = canAccessChat(ws, event.chatId ? String(event.chatId) : undefined);
+      if (!_subGuard.allowed) { denyChatAccess(ws, event.chatId, _subGuard.reason); break; }
       // V10: 记录此 WS 连接订阅的 chatId，用于过滤广播
       if (ws) {
         let subs = wsSubscriptions.get(ws);
@@ -144,6 +259,9 @@ export function handleWSMessage(
 
     case "message": {
       const { chatId, content, replyTo, meta } = event;
+      // 2026-12-31 P0：写消息同样必须过成员校验（与 subscribe 同一裁决点）
+      const _msgGuard = canAccessChat(ws, chatId ? String(chatId) : undefined, clientId, { write: true });
+      if (!_msgGuard.allowed) { denyChatAccess(ws, chatId, _msgGuard.reason); break; }
       processUserMessage(chatId, clientId, content, replyTo, router, broadcast, meta);
       break;
     }

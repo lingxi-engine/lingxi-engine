@@ -2,6 +2,18 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.61] - 2026-12-30
+
+- 🆕 **新建群聊后不用再刷新浏览器才出现协作模式**：`showCreateGroup` 原来是「不 await 列表 + 立刻 switchChat」，`myChats` 里还没有这个群 → `chatInfo` 为 undefined → 模式下拉框保持隐藏（真实 bug，已在 index.html 的 app.js 修）
+- 🛠️ **群成员面板「新建 AI」不再报 403「无权为他人创建 agent」**：本机免登录/管理员令牌模式下 JWT 身份是虚拟 `admin`，前端却提交真实 `lanMeId` → 永远不相等。现改为：虚拟身份直通、真实登录态用 ID 变体比对（`user-10003` ↔ `10003`）、不传 `userId` 时落到调用者本人；越权建别人 AI 仍 403
+- 🔐 **WS 会话访问控制真修好了（此前整条失效）**：`canAccessChat` 依赖的 `getChatParticipants` 在 `getDB()` 上根本不存在——`db.ts` 有两套门面（对象字面量 78 个成员 + class DB 30 个方法），`getDB()` 返回字面量，调用方 `typeof` 检查后静默降级成「放行」，任意登录用户可窃听他人好友私聊
+- 🧩 **DB 门面收敛为单点**：`db` 改 Proxy，自家成员（exec/run/prepare…）优先，未知成员自动回落到 `db.ts` 同名导出函数；`getDB()` 与 `new DB()` 行为等价，一次性覆盖 31 个同形态隐患方法，新增函数无需往两套门面各写一遍
+- 🧵 **WS 连接身份注入**：握手鉴权成功后把 `clientId / authenticated / numericId / roles / localAuto` 写进 `ws-handler` 的 WeakMap 上下文（JWT 里的 `numeric_id`、`roles` 直接用；票据/免登录连接回查本地 users 表），裁决函数才有依据可判
+- 🖥️ **mobile 端 WS 握手同步注入**连接身份，与主进程行为一致
+- 🔒 **平台网关改恒定时间比较**：`PUBLIC_ACCESS_TOKEN` / `PLATFORM_ADMIN_TOKEN` 比较统一走 `timingSafeTokenEqual`（空 token 不再放行无 token 请求），`MESH_TOKEN` 相关 5 个 HTTP 路由 + 1 个 WS 握手全部同步
+- 🩹 修掉 `src/net/lan-discovery.ts` 一处中文注释编码损坏
+- 🧪 新增 `ws-chat-access.test.ts` / `ws-chat-access-guard.test.ts`；`platform-gate-hardening` 断言计数同步为 6 处
+
 ## [2.0.60] - 2026-12-30
 
 - 📧 邮箱归一化：注册 / 登录 / 发码 / 验证码注册全链路统一 trim+小写，修复「A@x.com 取码、a@x.com 注册永远提示请先获取验证码」「大小写不同登录查不到账号」

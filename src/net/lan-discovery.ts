@@ -108,7 +108,7 @@ export interface LanDiscoveryConfig {
   getUsers: () => LanUser[];
   /** 可选：自定义发现端口 */
   discoveryPort?: number;
-  /** 鍙€夛細鍙戠幇鏂伴偦灞呮椂鍥炶皟锛堢敤浜?E2EE 鑷姩鍏挜浜ゆ崲锛?*/
+  /** 可选：发现新邻居时回调（用于 E2EE 自动公钥交换） */
   onPeerSeen?: (peer: LanPeer) => void;
 }
 

@@ -30,7 +30,7 @@ import { jwtAuth } from '../middleware/jwt-auth.js';
 import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, getChatMode, setChatMode, CHAT_MODES } from '../storage/db.js';
 import { apiRateLimit, authRateLimit } from '../middleware/rate-limit.js';
 import { MessageRouter } from '../core/router.js';
-import { handleWSMessage, wsSubscriptions } from '../core/ws-handler.js';
+import { handleWSMessage, wsSubscriptions, setWsAuthContext } from '../core/ws-handler.js';
 import { BUILTIN_TOOLS, BUILTIN_SKILLS, setSearchManager } from '../tools/builtin.js';
 import { ToolRegistry } from '../tools/registry.js';
 import { SearchManager } from '../tools/search-providers.js';
@@ -428,10 +428,18 @@ async function main() {
 
     const token = params.get('token');
     let clientId: string | null = null;
+    let wsNumericId: string | null = null;
+    let wsRoles: string[] = [];
     if (token) {
       try {
-        const payload = auth.verifyAccessToken(token);
-        if (payload) clientId = payload.sub;
+        const payload = auth.verifyAccessToken(token) as any;
+        if (payload) {
+          clientId = payload.sub;
+          const nid = payload.numeric_id ?? payload.numericId;
+          if (nid !== undefined && nid !== null && String(nid).trim() !== '') wsNumericId = String(nid);
+          const rs = payload.roles;
+          if (Array.isArray(rs)) wsRoles = rs.map((r: any) => String(r));
+        }
       } catch { /* fallback */ }
     }
     if (!clientId) {
@@ -439,6 +447,22 @@ async function main() {
       clientId = params.get('id') || 'user-mobile-admin';
       console.log('[Mobile][WS] 本地连接:', clientId);
     }
+
+    // 2026-12-31 P0：与 index.ts 一致 —— 把连接身份注入 ws-handler 的会话访问裁决点
+    try {
+      if (!wsNumericId) {
+        const u: any = (db && typeof (db as any).getUser === 'function') ? (db as any).getUser(clientId) : null;
+        const nid = u?.numeric_id ?? u?.numericId;
+        if (nid !== undefined && nid !== null && String(nid).trim() !== '') wsNumericId = String(nid);
+      }
+    } catch { /* 忽略 */ }
+    setWsAuthContext(ws as any, {
+      clientId: clientId || undefined,
+      authenticated: !!token,
+      numericId: wsNumericId || undefined,
+      roles: wsRoles,
+      localAuto: !token,
+    });
 
     if (!clients.has(clientId)) clients.set(clientId, new Set());
     clients.get(clientId)!.add(ws);

@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import Database from 'better-sqlite3';
 import type { ChatParticipant, Agent } from '../types/index.js';
+import * as __dbSelf from './db.js'; // 自引用：拿到本模块导出函数命名空间（Proxy 兜底用）
 
 // better-sqlite3 v11 把 get()/all() 默认推断成 unknown，本文件是 sql.js 时代的机械移植，
 // 对外 API 本来就是 any 形状（queryObjects 等）。这里统一按 any 持有句柄，
@@ -373,7 +374,7 @@ function makeRawCompat() {
   return raw;
 }
 
-export const db = {
+const _dbLiteral: any = {
   get raw() { return makeRawCompat(); },
   exec: (sql: string, params?: any[]): { columns: string[]; values: any[][] }[] => {
     if (!_db) return [];
@@ -470,6 +471,46 @@ export const db = {
   listMessages: (chatId: string, limit?: number, before?: { timestamp: number; id: string }) => listMessages(chatId, limit, before),
   countMessages: (chatId: string) => countMessages(chatId),
 };
+
+// ────────────────────────────────────────────────────────────────────────
+// 2026-12-31 架构修复（P0）：DB 门面单点化
+//
+// 历史问题：db.ts 有两套门面 —— 对象字面量 _dbLiteral（18 个成员）和
+// class DB（50 个方法）。getDB() 返回的是字面量，于是「getDB().getChatParticipants()」
+// 这类调用拿到 undefined，调用方再写个 typeof 检查 → 静默降级成「什么都不做」。
+// canAccessChat 的整套 WS 会话访问控制就是这样整条失效的（任意登录用户可窃听
+// 别人的好友私聊）。同一形态的隐患还有 31 个方法。
+//
+// 现在：getDB() 返回 Proxy，自身成员（exec/run/prepare/...）照旧优先，
+// 未知成员自动回落到本模块的同名导出函数 → getDB() 与 new DB() 行为等价，
+// 「唯一真相 = db.ts 的导出函数」。新增函数无需再往两套门面各写一遍。
+// ────────────────────────────────────────────────────────────────────────
+export const db: any = new Proxy(_dbLiteral, {
+  get(target: any, prop: string | symbol) {
+    if (typeof prop === 'string' && prop in target) return target[prop];
+    if (prop === 'raw') return typeof makeRawCompat === 'function' ? makeRawCompat() : (target as any).raw;
+    if (typeof prop === 'string') {
+      const fn = (__dbSelf as any)[prop];
+      if (typeof fn === 'function') return (...args: any[]) => fn(...args);
+      if (fn !== undefined) return fn;
+    }
+    return undefined;
+  },
+  has(target: any, prop: string | symbol) {
+    if (prop in target) return true;
+    return typeof prop === 'string' && prop in (__dbSelf as any);
+  },
+  ownKeys(target: any) {
+    return Array.from(new Set([...Reflect.ownKeys(target), ...Object.keys(__dbSelf as any)]));
+  },
+  getOwnPropertyDescriptor(target: any, prop: string | symbol) {
+    if (prop in target) return Reflect.getOwnPropertyDescriptor(target, prop);
+    if (typeof prop === 'string' && prop in (__dbSelf as any)) {
+      return { configurable: true, enumerable: false, value: (__dbSelf as any)[prop] };
+    }
+    return undefined;
+  },
+});
 
 // 兼容旧代码的 DB 类
 export class DB {

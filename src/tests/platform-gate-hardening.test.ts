@@ -51,10 +51,14 @@ describe('platform-server：令牌比较必须恒定时间', () => {
     expect(timingSafeTokenEqual('mesh-token', '')).toBe(false);
   });
 
-  it('MESH_TOKEN 相关的 4 个 HTTP 路由 + 1 个 WS 握手全部改用恒定时间比较', () => {
+  it('MESH_TOKEN 相关的 5 个 HTTP 路由 + 1 个 WS 握手全部改用恒定时间比较', () => {
     const meshChecks = CODE_LINES.filter(({ l }) => /timingSafeTokenEqual\([^)]*MESH_TOKEN\)/.test(l));
-    // 全局网关 1 处（PUBLIC_ACCESS_TOKEN 是 MESH_TOKEN 别名，不计入）+ 4 路由 + 1 WS = 5
-    expect(meshChecks.length).toBe(5);
+    // 全局网关 1 处（PUBLIC_ACCESS_TOKEN 是 MESH_TOKEN 别名，不计入）。
+    // 路由 5 处：/api/instances/heartbeat、/api/users/register、/api/instances/list、
+    //           /api/instances/find-user、/api/users/find（2026-12-30 核对：此前断言写 4 条，
+    //           实际源码早已是 5 条，计数过时导致误报；新增 MESH_TOKEN 路由时同步更新此数）
+    // WS 握手 1 处 → 合计 6
+    expect(meshChecks.length).toBe(6);
   });
 
   it('管理后台鉴权 platformAdminAuth 用恒定时间比较，且未配置时仍 503', () => {
