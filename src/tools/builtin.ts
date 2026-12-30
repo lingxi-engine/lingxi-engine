@@ -705,7 +705,16 @@ async function handleShellExec(args: Record<string, any>) {
     { pattern: /\bkill\s+(-9\s+)?\d+/, reason: '按 PID 杀进程被防自杀策略禁止。如需清理自己启动的子进程，请告知用户手动处理' },
     { pattern: /\bwmic\s+process\b/, reason: 'wmic process 操作被防自杀策略禁止' },
   ];
-  const _selfKillLower = command.toLowerCase();
+  let _selfKillLower = command.toLowerCase();
+  // 2026-12-30 FIX-GATE-FALSEPOS: 搜索命令（Select-String/grep/findstr）的搜索模式里含
+  // taskkill/Stop-Process 等词属于只读查询，不应拦截（实例：取证 grep 被误拦被迫绕道）。
+  // 仅剥离 -Pattern/-p/--regexp/-e 及 findstr /c:/r: 后的引号模式参数，其余部分照常匹配，
+  // 串联的真实 kill 命令（引号外或 -Command 后）仍会被拦截。
+  if (/\b(select-string|grep|findstr)\b/.test(_selfKillLower)) {
+    _selfKillLower = _selfKillLower
+      .replace(/(-pattern|--regexp|-p|-e)\s+('[^']*'|"[^"]*")/g, '$1 <pattern>')
+      .replace(/\/[cr]:"[^"]*"/g, '/c:<pattern>');
+  }
   for (const { pattern, reason } of SELF_KILL_PATTERNS) {
     if (pattern.test(_selfKillLower)) {
       console.warn(`[Security] shell_exec 防自杀拦截: ${command.slice(0, 80)}`);

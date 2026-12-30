@@ -47,3 +47,27 @@ describe('shell_exec 真实退出码 (FIX-SHELL-EXIT)', () => {
     expect(String(r.error)).toMatch(/防自杀|安全策略/);
   }, 15000);
 });
+
+describe('防自杀闸搜索豁免 (FIX-GATE-FALSEPOS)', () => {
+  it.skipIf(!win)('Select-String 搜索模式含 taskkill 不拦截（只读查询）', async () => {
+    const r = await run({ command: 'powershell -NoProfile -Command "Select-String -Path package.json -Pattern \'taskkill|Stop-Process\' | Select-Object -First 1"' });
+    expect(String(r.error || '')).not.toMatch(/防自杀|安全策略/);
+  }, 30000);
+
+  it.skipIf(!win)('findstr /c: 模式含 kill 关键词不拦截', async () => {
+    const r = await run({ command: 'findstr /c:"taskkill" package.json' });
+    expect(String(r.error || '')).not.toMatch(/防自杀|安全策略/);
+  }, 30000);
+
+  it.skipIf(!win)('搜索后串联真实 kill 命令仍被拦截', async () => {
+    const r = await run({ command: 'powershell -NoProfile -Command "Select-String -Path x.log -Pattern \'foo\'; Stop-Process -Id 99999"' });
+    expect(r.exitCode).toBe(-1);
+    expect(String(r.error)).toMatch(/防自杀|安全策略/);
+  }, 15000);
+
+  it.skipIf(!win)('-Command 内直接 kill（非搜索模式）仍被拦截', async () => {
+    const r = await run({ command: 'powershell -NoProfile -Command "Stop-Process -Id 12345 -Force"' });
+    expect(r.exitCode).toBe(-1);
+    expect(String(r.error)).toMatch(/防自杀|安全策略/);
+  }, 15000);
+});

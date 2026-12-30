@@ -24,6 +24,8 @@ import { signMeshMessage } from './mesh-security.js';
 let wsSocket: WebSocket | null = null;
 let instanceId: string = '';
 let heartbeatTimer: NodeJS.Timeout | null = null;
+// 2026-12-30 FIX-WS-SINGLETON: 跟踪退避重连定时器，新建连接/停止时取消，杜绝孤儿重连
+let reconnectTimer: NodeJS.Timeout | null = null;
 let onPeerMessage: ((msg: PeerMessage) => void) | null = null;
 let onPeerTask: ((msg: PeerMessage) => void) | null = null;
 let onPeerKey: ((instanceId: string, publicKey: string) => void) | null = null;
@@ -219,6 +221,17 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
     return;
   }
 
+  // 2026-12-30 FIX-WS-SINGLETON: 双入口（index.ts + routes/misc.ts）启动时毫秒级各建一条 WS，
+  // 旧守卫只挡 OPEN 状态，CONNECTING 中的 socket 被孤儿化 → 多连接并存、平台重复计数，
+  // 孤儿 socket 的 close 还会触发额外重连。现在：建新连接前必拆旧连接与待执行重连定时器，
+  // 保证任意时刻至多一条活连接。
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (wsSocket) {
+    const old = wsSocket;
+    wsSocket = null;
+    try { old.removeAllListeners(); old.terminate(); } catch { /* ignore */ }
+  }
+
   console.log(`[Mesh] 连接到平台: ${platformWsUrl}`);
   wsSocket = new WebSocket(platformWsUrl);
 
@@ -323,11 +336,16 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
 
   wsSocket.on('close', (code, _reason) => {
     clearTimeout(connectTimer);
+    // FIX-WS-SINGLETON: 已被新连接取代/主动停止的旧连接不得触发重连，也不得清掉当前 socket 引用
+    if (wsSocket !== sock) return;
     reconnectAttempt++;
     const delay = Math.min(5000 * Math.pow(2, reconnectAttempt - 1), MAX_RECONNECT_DELAY);
     console.log(`[Mesh] WebSocket 断开 (${code}), ${delay / 1000}秒后重连 (第${reconnectAttempt}次)...`);
     wsSocket = null;
-    setTimeout(() => connectMesh(platformWsUrl, token, port, agents), delay);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectMesh(platformWsUrl, token, port, agents);
+    }, delay);
   });
 
   wsSocket.on('error', (err) => {
@@ -529,9 +547,12 @@ export function stopInstanceMesh() {
   try { p2p?.shutdown(); } catch { /* ignore */ }
   p2p = null;
   p2pBootstrapped = false;
+  // FIX-WS-SINGLETON: 取消待执行的退避重连，防止 stop 之后「复活」重连
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (wsSocket) {
-    wsSocket.close(1000, 'shutdown');
+    const old = wsSocket;
     wsSocket = null;
+    try { old.removeAllListeners(); old.close(1000, 'shutdown'); } catch { /* ignore */ }
   }
   console.log('[Mesh] 已停止');
 }

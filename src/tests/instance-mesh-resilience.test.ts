@@ -88,7 +88,7 @@ describe('Mesh 心跳弹性 (FIX-HEARTBEAT-GUARD / FIX-HEARTBEAT-TIMEOUT)', () =
   }, 15000);
 
   it('心跳 fetch 携带 AbortSignal 超时（10s），超时走 TimeoutError 分支', async () => {
-    const fetchMock = vi.fn(async () => { throw Object.assign(new Error('aborted'), { name: 'TimeoutError' }); });
+    const fetchMock = vi.fn(async (_url: any, _opts: any) => { throw Object.assign(new Error('aborted'), { name: 'TimeoutError' }); });
     vi.stubGlobal('fetch', fetchMock);
     startInstanceMesh(PLATFORM, 'tok', 3000, ['a']);
     await vi.advanceTimersByTimeAsync(30_000);
@@ -140,5 +140,44 @@ describe('Mesh 心跳定时器泄漏 (FIX-HEARTBEAT-LEAK)', () => {
     stopInstanceMesh();
     await vi.advanceTimersByTimeAsync(90_000);
     expect(fetchMock).not.toHaveBeenCalled();
+  }, 15000);
+});
+
+describe('Mesh 单连接保证 (FIX-WS-SINGLETON)', () => {
+  it('双入口启动：旧 CONNECTING socket 被拆除，不再孤儿化', async () => {
+    startInstanceMesh(PLATFORM, 'tok', 3000, ['a']);
+    expect(FakeWS.instances.length).toBe(1);
+    startInstanceMesh(PLATFORM, 'tok', 3000, ['a', 'b']); // 模拟 index.ts 二次初始化
+    expect(FakeWS.instances.length).toBe(2);
+    expect(FakeWS.instances[0].terminated).toBe(true); // 旧 socket 必须被拆（旧实现为 false）
+    // 让新连接 open，避免 20s 连接超时走正常重连干扰计数
+    const live = FakeWS.instances[1];
+    live.readyState = FakeWS.OPEN;
+    live.emit('open');
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(FakeWS.instances.length).toBe(2); // 孤儿 close 不得触发额外重连
+  }, 15000);
+
+  it('孤儿 socket 迟到 open 不会重复发握手（握手只发一次）', async () => {
+    startInstanceMesh(PLATFORM, 'tok', 3000, ['a']);
+    startInstanceMesh(PLATFORM, 'tok', 3000, ['a']);
+    // 旧 socket「迟到连上」：新实现已摘监听，无任何副作用
+    FakeWS.instances[0].readyState = FakeWS.OPEN;
+    FakeWS.instances[0].emit('open');
+    const live = FakeWS.instances[1];
+    live.readyState = FakeWS.OPEN;
+    live.emit('open');
+    const handshakes = live.sent.filter((s: string) => s.includes('mesh.handshake'));
+    expect(handshakes.length).toBe(1); // 旧实现为 2（孤儿 open 经模块引用重复发）
+    expect(FakeWS.instances[0].sent.length).toBe(0);
+  }, 15000);
+
+  it('stopInstanceMesh 取消待执行退避重连，不再复活', async () => {
+    startInstanceMesh(PLATFORM, 'tok', 3000, ['a']);
+    FakeWS.instances[0].close(1006); // 触发 5s 退避重连
+    await vi.advanceTimersByTimeAsync(1000); // 重连定时器挂起中
+    stopInstanceMesh();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(FakeWS.instances.length).toBe(1); // 旧实现会再建连接
   }, 15000);
 });
