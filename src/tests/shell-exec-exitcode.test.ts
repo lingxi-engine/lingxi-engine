@@ -71,3 +71,51 @@ describe('防自杀闸搜索豁免 (FIX-GATE-FALSEPOS)', () => {
     expect(String(r.error)).toMatch(/防自杀|安全策略/);
   }, 15000);
 });
+
+/**
+ * 2026-12-31 FIX-EXIT1-STDERR / FIX-EXIT1-WINHINT / FIX-EXIT1-UI
+ *
+ * 现象：前端工具卡频繁出现「✗ 0.0s + 命令退出码 1（非零=失败）」。
+ * 根因链：
+ *   1) fbf61b1 (FIX-SHELL-EXIT) 之前 shell_exec 一律返回 exitCode:0 且把 stderr 塞进 stdout，
+ *      失败伪装成功 → 卡片恒为 ✓，所以「原来没有」；
+ *   2) 现在如实上报退出码，长期存在的失败被暴露出来；
+ *   3) 0.0s 是因为命令根本没跑起来——Windows 下 cmd.exe 不认 ls/cat/grep/test，
+ *      4~5ms 就 exit 1，stderr 是「'ls' 不是内部或外部命令」；
+ *   4) 而 error 里只有一句退出码，UI 又只在 success 时渲染输出 → 用户只看到一句没头没尾的失败。
+ * 本组测试锁死修复：error 必须带 stderr 首行、工具描述必须按平台提示 shell 方言、
+ * UI 失败时也要渲染输出。
+ */
+describe('退出码 1 可解释性 (FIX-EXIT1)', () => {
+  it('非零退出时 error 带上 stderr 首行，而不是只有一句退出码', async () => {
+    const r = await run({ command: win ? 'cmd /c "echo boom-here 1>&2 & exit 1"' : 'echo boom-here >&2; exit 1' });
+    expect(r.exitCode).toBe(1);
+    expect(String(r.error)).toContain('退出码 1');
+    expect(String(r.error)).toContain('boom-here');
+  }, 15000);
+
+  it('stderr 为空时 error 仍是可读的退出码说明（不出现「：undefined」）', async () => {
+    const r = await run({ command: win ? 'cmd /c exit 1' : 'exit 1' });
+    expect(r.exitCode).toBe(1);
+    expect(String(r.error)).toContain('退出码 1');
+    expect(String(r.error)).not.toContain('undefined');
+    expect(String(r.error)).not.toMatch(/：\s*$/);
+  }, 15000);
+
+  it('shell_exec 工具描述按平台声明 shell 方言（Windows 提示 cmd.exe 无 ls/cat/grep）', () => {
+    const desc = String(shell.tool.description);
+    if (win) {
+      expect(desc).toMatch(/cmd\.exe/);
+      expect(desc).toMatch(/dir/);
+      expect(desc).toMatch(/findstr/);
+    } else {
+      expect(desc).toMatch(/POSIX|\/bin\/sh/);
+    }
+  });
+
+  it('UI：失败的工具卡也渲染输出（不再是 success-only）', () => {
+    const src = require('fs').readFileSync(require('path').join(process.cwd(), 'web/js/app.js'), 'utf8');
+    expect(src).not.toContain('if (msg.success && msg.result)');
+    expect(src).toMatch(/FIX-EXIT1-UI[\s\S]{0,400}if \(msg\.result\) \{/);
+  });
+});

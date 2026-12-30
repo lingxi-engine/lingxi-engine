@@ -678,9 +678,16 @@ async function handleReadFile(args: Record<string, any>) {
 // 工具 10: shell_exec（Docker 沙箱优先）
 // ═══════════════════════════════════════════════
 
+// 2026-12-31 FIX-EXIT1-WINHINT: 引擎跑在 Windows 时 shell_exec 走 cmd.exe，模型默认吐 bash 语法
+// （ls  cat  grep  test -f 之类）→ 4~5ms 就 exit 1，前端卡片刷出一堆「✗ 0.0s 命令退出码 1」。
+// 在工具描述里按平台补一句人话，让模型第一次就把命令写对。
+const SHELL_PLATFORM_NOTE = process.platform === 'win32'
+  ? ' Host is Windows: commands run through cmd.exe (shell:true). There is no ls, cat, grep, test, which, rm - use dir, type, findstr, copy, del, or wrap PowerShell with powershell -NoProfile -Command "...". Bash-style commands fail instantly with exit 1.'
+  : ' Host is POSIX: commands run through /bin/sh.';
+
 const TOOL_SHELL_EXEC: ToolDefinition = {
   name: "shell_exec",
-  description: "Execute a shell command in a sandboxed environment. Returns real exitCode (non-zero = failure), stdout and stderr; the command is force-killed at timeout (default 15000ms) and reported as failure. For slow operations (scp/ssh over WAN, installs, builds) pass a larger timeout explicitly. Remote ssh/scp: always use -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15, quote Windows paths that contain spaces, and split scp and ssh into separate calls so each step is verifiable. Do not re-run an identical failed command without changing something.",
+  description: "Execute a shell command in a sandboxed environment. Returns real exitCode (non-zero = failure), stdout and stderr; the command is force-killed at timeout (default 15000ms) and reported as failure. For slow operations (scp/ssh over WAN, installs, builds) pass a larger timeout explicitly. Remote ssh/scp: always use -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15, quote Windows paths that contain spaces, and split scp and ssh into separate calls so each step is verifiable. Do not re-run an identical failed command without changing something." + SHELL_PLATFORM_NOTE,
   parameters: {
     type: "object",
     properties: {
@@ -770,7 +777,11 @@ async function handleShellExec(args: Record<string, any>) {
       };
     }
     if (r.exitCode !== 0) {
-      return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, error: `命令退出码 ${r.exitCode}（非零=失败）` };
+      // 2026-12-31 FIX-EXIT1-STDERR: 退出码 1 绝大多数是「命令不存在」（Windows cmd 下 ls/cat/grep/test），
+      // 卡片只显示一句「命令退出码 1」用户看不懂在报什么错。把 stderr 首行拼进 error，✗ 卡片直接说人话。
+      const _firstErr = (r.stderr || '').split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) || '';
+      const _why = _firstErr ? `：${_firstErr.slice(0, 200)}` : '';
+      return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, error: `命令退出码 ${r.exitCode}（非零=失败）${_why}` };
     }
     return { stdout: r.stdout, stderr: r.stderr || undefined, exitCode: 0 };
   } catch (e: any) {

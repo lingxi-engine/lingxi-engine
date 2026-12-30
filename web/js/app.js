@@ -1508,10 +1508,13 @@ function updateToolCallRow(msg) {
       if (!msg.success && msg.error && head) {
         const eEl = document.createElement('span');
         eEl.className = 'tool-err';
-        eEl.textContent = String(msg.error).slice(0, 200);
+        eEl.textContent = String(msg.error).slice(0, 300);
         head.appendChild(eEl);
       }
-      if (msg.success && msg.result) {
+      // 2026-12-31 FIX-EXIT1-UI: 失败时也展示输出——「✗ 命令退出码 1」本身不含信息量，
+      // 真正的现场（cmd 的「不是内部或外部命令」/ stderr）在 result 里，以前只有 success 才渲染，
+      // 于是卡片永远只显示一句退出码。现在失败也能点开看到原文。
+      if (msg.result) {
         let resultText = '';
         try { resultText = typeof msg.result === 'string' ? msg.result : JSON.stringify(msg.result, null, 2); } catch(e) {}
         if (resultText) {
