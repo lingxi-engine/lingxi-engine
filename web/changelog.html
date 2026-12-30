@@ -27,6 +27,20 @@ h1{font-size:32px;margin:40px 0 20px}
 <h1>更新日志</h1>
 
 <div class="version">
+<h2>v2.0.58</h2>
+<div class="date">2026-12-30</div>
+<ul>
+<li>shell_exec 退出码如实上报（FIX-SHELL-EXIT）：失败/超时/安全拦截不再返回 exitCode 0，超时提示不要原样重试；executor success 与退出码不符改判失败，接入 6 次熔断与纠正链</li>
+<li>重复调用去重改为滑动窗口累计（FIX-REPEAT-WINDOW）：穿插其它工具不再重置计数，窗口内第 4 次硬停止 repeat_tool，根治 scp && ssh 无限重试</li>
+<li>Mesh 客户端弹性：心跳 10s AbortSignal 超时、先校验 res.ok 与 Content-Type 再解析 JSON（502 返回 HTML 不再刷 Unexpected token）、WS 20s 握手超时强制终止后退避重连、心跳定时器防泄漏</li>
+<li>WS 单连接收敛（FIX-WS-SINGLETON）：拆除孤儿 CONNECTING socket、close 身份守卫、stop 后不复活，在线实例计数不再翻倍</li>
+<li>自毁闸误伤豁免（FIX-GATE-FALSEPOS）：Select-String/grep/findstr 搜索模式不再被拦，串联真实 kill 仍拦</li>
+<li>工具调用日志不再截断（FIX-TOOL-LOG-TRUNCATE）：超长参数完整落 data/logs/tool-args.log 旁路文件</li>
+<li>Mesh 日志降噪：心跳网络错误降级 warn、重连日志限频（前 3 次 + 每 10 次）</li>
+<li>回归：本轮新增 31 条测试，全量 118 文件 1421 测试通过，tsc 零错误</li>
+</ul>
+</div>
+<div class="version">
 <h2>v2.0.57</h2>
 <div class="date">2026-12-28</div>
 <ul>

@@ -1,19 +1,16 @@
 {
-    "version":  "2.0.57",
-    "commit":  "4849516",
-    "buildTime":  "2026-12-29T13:35:30.1890021Z",
+    "version":  "2.0.58",
+    "commit":  "baad383",
+    "buildTime":  "2026-12-30T01:57:22.9458525Z",
     "builder":  "pack-release.ps1",
     "highlights":  [
-                       "社交隐私设置默认全关（fail-closed）：user_privacy_settings + GET/POST /api/lan/privacy-settings（allowStrangerFriend / allowGroupPull）",
-                       "好友申请不再默认自动通过；群邀请改为同意制：建群只含创建者，被拉群需本人接受后才入群（幂等双落库），拒绝不落库",
-                       "邀请接受/拒绝用户级门禁：仅受邀者本人可操作；ownerInstance 与鉴权发送方不一致拒绝且不落库；无匹配用户明确报错不兜底 admin",
-                       "LAN 直连签名纳入发送方实例 ID（X-LingXi-From 参与 POST/GET 验签），改头冒充其它引擎必验签失败",
-                       "群主身份真正落库（越权链根因）：createGroup 写入 owner_user_id 且创建者成员 role=owner；此前该字段恒空、成员一律 member，群主门禁大面积空转",
-                       "删群/改群模式门禁失败关闭：认不出群主一律拒绝，不再因 owner_user_id 为空而放行；兜底比对必须同时匹配 owner_instance，杜绝跨引擎撞号（两台引擎首个用户都是 10001）冒领远端群主",
-                       "启动时幂等回填存量群群主 repairLegacyGroupOwners()：已标 owner 的成员优先，否则取最早入群的本机成员；只补空值不覆盖，无本机成员的群不动",
-                       "社交面板新增「待确认邀请」列表（接受 / 拒绝），多语言文案同步",
-                       "新增 28 条社交同意制/群主身份回归测试（7+10+11）+ docs/social-architecture-audit-20261227.md 架构审计报告",
-                       "全量门禁复核：tsc 0 错、eslint 0 error、warning 棘轮 3127 ≤ 基线、110 文件 / 1364 测试全过，API 契约 / README 一致性 31 项 / 垃圾文件 / DB-API / 备份脱敏 / 死代码登记册全绿"
+                       "shell_exec 退出码如实上报（FIX-SHELL-EXIT）：失败/超时/安全拦截不再返回 exitCode 0，超时明确提示不要原样重试；executor 侧 success 与 exitCode 不符时改判失败，接入 6 次熔断与纠正链",
+                       "重复调用去重改为滑动窗口累计（FIX-REPEAT-WINDOW）：穿插其它工具调用不再重置计数，窗口内第 4 次硬停止 repeat_tool，命令空白归一化",
+                       "Mesh 客户端弹性：心跳 10s AbortSignal 超时；先校验 res.ok 与 Content-Type 再解析 JSON（502 返回 HTML 时不再报 Unexpected token 错误）；WS 20s 握手超时强制终止后退避重连；心跳定时器防重复泄漏",
+                       "WS 单连接收敛（FIX-WS-SINGLETON）：建连前拆除孤儿 CONNECTING socket 并清重连定时器，close 加身份守卫，stop 后不复活；平台在线实例计数不再翻倍",
+                       "自毁闸误伤豁免（FIX-GATE-FALSEPOS）：Select-String/grep/findstr 的搜索模式不再被当成杀进程拦截，串联的真实 kill 仍拦",
+                       "工具调用日志不再截断（FIX-TOOL-LOG-TRUNCATE）：控制台保留 200 字预览，超长参数完整落 data/logs/tool-args.log 旁路文件，排查时不再依赖被切断的 JSON",
+                       "回归：本轮新增 31 条测试（+15 / +7 / +9），全量 118 文件 1421 测试通过，tsc --noEmit 零错误"
                    ],
-    "notes":  "v2.0.57 社交授权加固：隐私默认全关 + 好友/群邀请同意制 + 邀请用户级门禁 + LAN 签名绑定发送方实例 ID + 群主身份落库与失败关闭门禁（含存量回填、跨引擎撞号防护）。"
+    "notes":  "v2.0.58 Executor 死循环根治 + Mesh 连接弹性：shell_exec 真实退出码、滑动窗口重复去重、心跳/WS 超时与内容类型校验、WS 单连接收敛、自毁闸误伤豁免、工具日志完整落盘。"
 }

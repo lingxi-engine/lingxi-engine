@@ -96,7 +96,8 @@ describe('Mesh 心跳弹性 (FIX-HEARTBEAT-GUARD / FIX-HEARTBEAT-TIMEOUT)', () =
     const [url, opts] = fetchMock.mock.calls[0];
     expect(String(url)).toContain('/api/instances/heartbeat');
     expect(opts.signal).toBeInstanceOf(AbortSignal); // FIX-HEARTBEAT-TIMEOUT 接线
-    expect(allLogs(errSpy)).toContain('心跳请求超时（10s）');
+    // 2026-12-30 降噪：平台重启期间瞬时网络错误降级 warn（不再 error 刷屏），超时分支文案不变
+    expect(allLogs(warnSpy)).toContain('心跳请求超时（10s）');
   }, 15000);
 
   it('正常 JSON 心跳打印在线实例数', async () => {

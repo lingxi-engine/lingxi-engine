@@ -149,7 +149,8 @@ async function sendHeartbeat(
     console.error('[Mesh] 心跳失败:', JSON.stringify(data));
     return false;
   } catch (err: any) {
-    console.error('[Mesh] 心跳网络错误:', err?.name === 'TimeoutError' ? '心跳请求超时（10s）' : err.message);
+    // 2026-12-30：平台重启期间心跳必然失败几次，降级 warn + 人话提示
+    console.warn('[Mesh] 心跳网络错误（平台可能正在重启，稍后会自动恢复）:', err?.name === 'TimeoutError' ? '心跳请求超时（10s）' : err.message);
     return false;
   }
 }
@@ -232,7 +233,10 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
     try { old.removeAllListeners(); old.terminate(); } catch { /* ignore */ }
   }
 
-  console.log(`[Mesh] 连接到平台: ${platformWsUrl}`);
+  // 2026-12-30：平台重启期间这里会每 60 秒刷一行，改成首次 + 每 10 次重连才打印
+  if (reconnectAttempt === 0 || reconnectAttempt % 10 === 0) {
+    console.log(`[Mesh] 连接到平台: ${platformWsUrl}${reconnectAttempt ? `（第${reconnectAttempt}次重连）` : ''}`);
+  }
   wsSocket = new WebSocket(platformWsUrl);
 
   // 2026-12-30 FIX-WS-CONNECT-TIMEOUT: 无连接超时时 WS 可永久卡在 CONNECTING
@@ -340,7 +344,10 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
     if (wsSocket !== sock) return;
     reconnectAttempt++;
     const delay = Math.min(5000 * Math.pow(2, reconnectAttempt - 1), MAX_RECONNECT_DELAY);
-    console.log(`[Mesh] WebSocket 断开 (${code}), ${delay / 1000}秒后重连 (第${reconnectAttempt}次)...`);
+    // 2026-12-30：前 3 次全打，之后每 10 次一条（避免 56 连刷）
+    if (reconnectAttempt <= 3 || reconnectAttempt % 10 === 0) {
+      console.log(`[Mesh] WebSocket 断开 (${code}), ${delay / 1000}秒后重连 (第${reconnectAttempt}次)...`);
+    }
     wsSocket = null;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -349,7 +356,9 @@ function connectMesh(platformWsUrl: string, token: string, port: number, agents:
   });
 
   wsSocket.on('error', (err) => {
-    console.error('[Mesh] WebSocket 错误:', err.message);
+    // 2026-12-30：平台重启时同一错误会反复触发，前 3 次报 error，之后降级 warn
+    if (reconnectAttempt <= 3) console.error('[Mesh] WebSocket 错误:', err.message);
+    else console.warn(`[Mesh] WebSocket 错误（持续重连中，第${reconnectAttempt}次）:`, err.message);
   });
 }
 

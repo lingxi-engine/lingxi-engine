@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>下载部署 · 灵犀引擎 v2.0.57</title>
+<title>下载部署 · 灵犀引擎 v2.0.58</title>
 <style>
   :root{--bg:#0b0f1a;--card:#151d2e;--card2:#1a2338;--line:#24304a;--text:#e6eaf2;--muted:#8b96ad;--brand:#7c5cfc;--brand2:#4a9eff;--green:#4ade80;--amber:#fbbf24}
   *{margin:0;padding:0;box-sizing:border-box}
@@ -64,7 +64,7 @@
 <body>
 <div class="wrap">
   <a class="back" href="/">← 返回首页</a>
-  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.57</span></h1>
+  <h1>📦 下载部署灵犀引擎 <span class="ver">v2.0.58</span></h1>
   <p class="sub">本地优先的 AI 助手平台 · Windows / Linux / macOS 三端一行命令部署 · 手机遥控同一账号</p>
 
   <div class="detect" id="detectBar"><span class="dot"></span><span id="detectText">正在识别你的操作系统…</span></div>
@@ -219,7 +219,7 @@
   <div class="card">
     <h2>🐍 源码包（全平台通用）</h2>
     <p>完整源码，解压后 npm install 即可运行，适用于所有平台、二次开发与离线部署。</p>
-    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.57</span></a>
+    <a class="btn btn-primary" id="dl-src" href="/public/lingxi-engine.tar.gz" download>⬇ 下载 引擎源码包 <span class="ver">v2.0.58</span></a>
     <a class="btn btn-ghost" href="/public/lingxi-engine.tar.gz" download>⬇ 最新版（通用名）</a>
   </div>
 
@@ -262,7 +262,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
 
       <h3>安装后验证</h3>
       <pre id="health-pre">curl http://localhost:3456/api/health
-# 期望返回 {"ok":true,"version":"2.0.57","agents":11,...}</pre>
+# 期望返回 {"ok":true,"version":"2.0.58","agents":11,...}</pre>
 
       <h3>手动部署（不用脚本）</h3>
       <p>完整手动步骤（Node 安装 → tarball 解压 → .env 配置 → npm install → PM2/systemd 托管）参考 <span class="ic">install.sh</span> 内的安装逻辑；Linux 桌面还可选 deb / AppImage 安装包（构建脚本在仓库 <span class="ic">linux_packaging/</span> 目录）。</p>
@@ -308,6 +308,11 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </div>
   </details>
 
+<!-- v2.0.58：Executor 死循环根治 + Mesh 连接弹性 -->
+<section class="card" id="v253">
+<h2>🔧 v2.0.58 变更：工具执行器死循环根治 + Mesh 连接弹性</h2>
+<p><code>shell_exec</code> 现在如实上报退出码：失败 / 超时 / 安全拦截不再伪装成 <code>exitCode 0</code>，超时明确提示「不要原样重试」；执行器侧 success 与退出码不符时改判失败，接入 6 次熔断与纠正链。重复调用去重改为<b>滑动窗口累计</b>（穿插其它工具不再重置计数，窗口内第 4 次硬停止），根治 <code>scp &amp;&amp; ssh</code> 无限重试。Mesh 客户端：心跳 10s 超时、先校验 <code>res.ok</code> 与 Content-Type 再解析 JSON（平台 502 返回 HTML 不再刷 <code>Unexpected token</code>）、WS 20s 握手超时强制终止后退避重连、单连接收敛（拆除孤儿 socket、stop 后不复活）。自毁闸豁免只读搜索模式（Select-String/grep/findstr），工具调用超长参数完整落 <code>data/logs/tool-args.log</code> 旁路文件不再被截断。详见 <a href="/changelog.html">更新日志</a>。</p>
+</section>
 <!-- v2.0.57：社交隐私默认全关 + 好友/群邀请同意制 + LAN 签名绑定发送方实例 ID -->
 <section class="card" id="v252">
 <h2>🛡️ v2.0.57 变更：社交授权加固 —— 隐私默认全关，好友申请 / 群邀请一律同意制</h2>
@@ -635,7 +640,7 @@ pm2 restart lingxi-engine || sudo systemctl restart lingxi-engine</pre>
     </p>
   </section>
 
-<div class="foot">灵犀引擎 <span class="ver">v2.0.57</span> · <a href="/">返回首页</a></div>
+<div class="foot">灵犀引擎 <span class="ver">v2.0.58</span> · <a href="/">返回首页</a></div>
 </div>
 
 <script>

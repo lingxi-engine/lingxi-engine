@@ -2,6 +2,17 @@
 
 本文档记录灵犀引擎各版本变更。日期格式 YYYY-MM-DD。
 
+## [2.0.58] - 2026-12-30
+
+- 🔧 shell_exec 退出码如实上报（FIX-SHELL-EXIT）：失败 / 超时 / 安全拦截不再返回 exitCode 0，超时明确提示不要原样重试；executor 侧 success 与 exitCode 不符时改判失败，接入 6 次熔断与纠正链
+- 🔁 重复调用去重改为滑动窗口累计（FIX-REPEAT-WINDOW）：穿插其它工具调用不再重置计数，窗口内第 4 次硬停止 repeat_tool，命令空白归一化；根治 scp && ssh 无限重试
+- 🌐 Mesh 客户端弹性：心跳 fetch 加 10s AbortSignal 超时；先校验 res.ok 与 Content-Type 再解析 JSON（平台 502 返回 HTML 时如实上报 HTTP 状态，不再抛 Unexpected token 刷屏）；WS 20s 握手超时强制终止后退避重连；心跳定时器防重复泄漏
+- 🔌 WS 单连接收敛（FIX-WS-SINGLETON）：建连前拆除孤儿 CONNECTING socket 并清重连定时器，close 加身份守卫，stop 后不复活；平台在线实例计数不再翻倍
+- 🛡️ 自毁闸误伤豁免（FIX-GATE-FALSEPOS）：Select-String/grep/findstr 的搜索模式不再被当成杀进程拦截，串联的真实 kill 仍拦
+- 🧾 工具调用日志不再截断（FIX-TOOL-LOG-TRUNCATE）：控制台保留 200 字预览，超长参数完整落 data/logs/tool-args.log 旁路文件
+- 🔇 Mesh 日志降噪：平台重启期间心跳网络错误降级 warn、重连日志限频（前 3 次 + 每 10 次），不再 56 连刷
+- 🧪 回归：本轮新增 31 条测试，全量 118 文件 1421 测试通过，tsc --noEmit 零错误；version-consistency 守卫补全 package-lock / README / CHANGELOG / 官网五页断言
+
 ## [2.0.57] - 2026-12-28
 
 - 🔒 社交隐私设置默认全关（fail-closed）：新增 `user_privacy_settings` 表与 `GET/POST /api/lan/privacy-settings`（`allowStrangerFriend` / `allowGroupPull`），无记录 = 需好友验证 + 需群邀请确认
