@@ -324,6 +324,11 @@ export function handleWSMessage(
       const taskMsgId = `task-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const agentSenderId = `agent:${agentId}`;
 
+      // [STOP-RESET] controller 必须在 streaming.start 广播之前注册：
+      //   否则 start 已广播、注册尚未发生的窗口里收到的 stop 会返回 stopped=false（前端不复位）
+      const taskCtrl = new AbortController();
+      registerGeneration(chatId, taskCtrl);
+
       // 1. broadcast task start
       broadcast({
         type: "agent.streaming.start",
@@ -337,9 +342,7 @@ export function handleWSMessage(
 
       // 2. async: plan -> orchestrate -> progress
       void (async () => {
-        // ⭐ 停止生成：注册后用户点"停止"可中断整个任务（否则任务无法被停止）
-        const taskCtrl = new AbortController();
-        registerGeneration(chatId, taskCtrl);
+        // [STOP-RESET] taskCtrl 注册已上移到 streaming.start 广播之前（见 case "agent.task"）
         let taskHeartbeatId: ReturnType<typeof setInterval> | undefined;
         try {
           // Phase 1: task decomposition
@@ -697,7 +700,7 @@ export function handleWSMessage(
           });
 
           // ⭐ Bug fix: 必须发送 streaming.end，否则前端 generatingChats 永不递减，聊天卡死
-          broadcast({ type: "agent.streaming.end", chatId, from: agentSenderId, msgId: taskMsgId });
+          broadcast({ type: "agent.streaming.end", chatId, from: agentSenderId, msgId: taskMsgId, ...(userStopped ? { stopped: true } : {}) });
 
           broadcast({
             type: "message.new", chatId,
@@ -992,6 +995,15 @@ async function triggerAgentReply(
   const ctrl = new AbortController();
   registerGeneration(chatId, ctrl);
 
+  // [STOP-RESET] 单一出口：agent.streaming.start / end 必须严格成对广播。
+  //   正常结束 / 用户主动停止 / 请求异常 三条路径都只能从这里发一次 end（幂等）
+  let endEmitted = false;
+  const emitStreamingEnd = (extra: Record<string, any> = {}) => {
+    if (endEmitted) return;
+    endEmitted = true;
+    broadcast({ type: 'agent.streaming.end', chatId, from: agentSenderId, msgId, ...extra });
+  };
+
   let heartbeatId: ReturnType<typeof setInterval> | undefined;
   try {
     // 先通知前端：Agent 开始回复（打字机效果）
@@ -1070,9 +1082,14 @@ async function triggerAgentReply(
       );
     } catch (genErr: any) {
       // FIX-ALL: empty/failed generation must NOT be persisted as a normal agent message
-      if (!ctrl.signal.aborted) {
+      if (ctrl.signal.aborted) {
+        // [STOP-RESET] 用户停止导致 generateReply 抛终止错误：必须补发 stopped 的 end。
+        //   原实现此分支静默 return ''，把外层「用户停止补发 end」短路成不可达代码，
+        //   start/end 不再配对 → 前端 generatingChats 永久停在 1（停止按钮常亮 + 输入被排队锁死）
+        emitStreamingEnd({ stopped: true });
+      } else {
         console.error(`[WS] Agent ${agentId} generateReply returned empty/failed:`, genErr?.message || '(empty reply)');
-        broadcast({ type: 'agent.streaming.end', chatId, from: agentSenderId, msgId, error: genErr?.message || 'AI 未返回有效内容' });
+        emitStreamingEnd({ error: genErr?.message || 'AI 未返回有效内容' });
         broadcast({ type: 'error', message: `AI 调用失败: ${genErr?.message || '未返回有效内容'}` });
       }
       return '';
@@ -1083,12 +1100,7 @@ async function triggerAgentReply(
     if (reply && fullContent !== reply) fullContent = reply;
 
     // V10: 先发送 streaming.end 关闭打字气泡
-    broadcast({
-      type: "agent.streaming.end",
-      chatId,
-      from: agentSenderId,
-      msgId,
-    });
+    emitStreamingEnd(ctrl.signal.aborted ? { stopped: true } : {});
     // 再广播最终完整消息（前端按 msgId 校正已流式渲染的气泡，而非重复追加）
     broadcast({
       type: "message.new",
@@ -1107,13 +1119,8 @@ async function triggerAgentReply(
   } catch (err: any) {
     // ⭐ 用户主动停止：不当作错误，关闭打字气泡并标记 stopped（前端显示"已停止"）
     if (ctrl.signal.aborted) {
-      broadcast({
-        type: "agent.streaming.end",
-        chatId,
-        from: agentSenderId,
-        msgId,
-        stopped: true,
-      });
+      // [STOP-RESET] 用户主动停止：统一出口补发 end(stopped:true)
+      emitStreamingEnd({ stopped: true });
       return '';
     }
     console.error(`[WS] Agent ${agentId} reply failed:`, err);
@@ -1133,13 +1140,7 @@ async function triggerAgentReply(
     // FIX-ALL: never persist error text as agent message; only broadcast
     const fullError = errorDetail ? `${errorMsg} (${errorDetail})` : errorMsg;
     // 流式失败也要关闭打字气泡
-    broadcast({
-      type: "agent.streaming.end",
-      chatId,
-      from: `agent:${agentId}`,
-      msgId,
-      error: fullError,
-    });
+    emitStreamingEnd({ error: fullError });
     broadcast({
       type: "error",
       message: fullError,

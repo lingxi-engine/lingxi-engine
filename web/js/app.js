@@ -83,8 +83,36 @@ let subagentThink = {};
 // 流式收尾后短暂保留 msgId → 已渲染的气泡段（segments），供随后的 message.new 按 msgId 校正而非重复追加
 let recentStreamed = {};
 let connectIntended = false;
+let queueFlushAt = {};     // chatId -> 最近一次自动放行的时刻（1s 冷却，防复位风暴一次放出多条）
 let sendQueue = [];        // 排队消息：Agent 回复中时先存这里，回复结束后按序自动发。
 let generatingChats = {};  // chatId -> 当前进行中的回复数（start/end 成对，用于判断是。生成。。
+
+// ── [STOP-RESET 20261231] 流式活动看门狗 ──
+//   后端每 3s 广播 agent.streaming.heartbeat；只要流还活着就刷新 lastSeen。
+//   end 事件一旦丢失（停止/异常路径），90s 无活动即自动复位，避免停止按钮常亮 + 输入永久排队。
+let streamLastSeen = {};            // msgId -> { ts, chatId }
+const STREAM_IDLE_MS = 90000;       // 90s 无活动判定 end 丢失
+const STREAM_WATCH_INTERVAL = 15000;
+let _streamWatchdogTimer = null;
+function touchStream(msgId, chatId) {
+  if (!msgId) return;
+  var prev = streamLastSeen[msgId];
+  streamLastSeen[msgId] = { ts: Date.now(), chatId: chatId || (prev && prev.chatId) || null };
+  if (!_streamWatchdogTimer) {
+    _streamWatchdogTimer = setInterval(function () {
+      var now = Date.now();
+      for (var mid in streamLastSeen) {
+        var rec = streamLastSeen[mid];
+        if (!rec || now - rec.ts <= STREAM_IDLE_MS) continue;
+        delete streamLastSeen[mid];
+        console.warn('[StreamWatchdog] ' + mid + ' 无活动 ' + Math.round((now - rec.ts) / 1000) + 's，判定 end 事件丢失，强制复位 chatId=' + rec.chatId);
+        var s = streamingMsgs[mid];
+        if (s) { try { streamFinish(s); } catch (e) {} delete streamingMsgs[mid]; }
+        if (rec.chatId) forceResetGenerating(rec.chatId);
+      }
+    }, STREAM_WATCH_INTERVAL);
+  }
+}
 let _currentAskGoalId = null;  // 当前反问的目标ID，供多选表单按钮回溯使。
 
 // 持久化未读计数（v2.1.3: 。web/app.js 同步过来，F5 刷新后保留未读红点）
@@ -709,17 +737,17 @@ async function connect() {
       // 断线期间排队的消息会滞留（ws 未连时 maybeFlushQueue 直接 return），
       // 重连成功后主动补发；旧连接的 end 事件永远收不到，先清残留"生成中"标记，
       // 否则该会话的排队消息会被永久卡住。
+      // [STOP-RESET] 重连必然收不到旧连接的 end 事件：无条件清残留生成标记（原实现只在 sendQueue 非空时清）
       try {
-        if (sendQueue.length) {
-          for (var _gk in generatingChats) {
-            if (Object.prototype.hasOwnProperty.call(generatingChats, _gk)) generatingChats[_gk] = 0;
-          }
-          for (var _smid in streamingMsgs) {
-            if (Object.prototype.hasOwnProperty.call(streamingMsgs, _smid)) delete streamingMsgs[_smid];
-          }
-          updateGenUI();
-          maybeFlushQueue(currentChat);
+        for (var _gk in generatingChats) {
+          if (Object.prototype.hasOwnProperty.call(generatingChats, _gk)) generatingChats[_gk] = 0;
         }
+        for (var _smid in streamingMsgs) {
+          if (Object.prototype.hasOwnProperty.call(streamingMsgs, _smid)) delete streamingMsgs[_smid];
+        }
+        streamLastSeen = {};
+        updateGenUI();
+        maybeFlushQueue(currentChat);
       } catch (_qe) { console.warn('[queue] reconnect flush failed', _qe); }
       restoreUnreadCounts();
       var _wsEl = document.getElementById('wsState'); if (_wsEl) { _wsEl.textContent = t('status.wsConnected'); _wsEl.className = 'ok'; }
@@ -952,6 +980,37 @@ function handleMessage(msg) {
     return;
   }
   switch(msg.type) {
+    // FIX-20261231-CHAT-BROADCAST-SYNC: 后端 chat.deleted/renamed/member.added/removed 广播早就发出，
+    //   前端 handleMessage 一直没消费 → A 端删群/改名/加人，B 端必须刷新才同步。补上四个分支。
+    case 'chat.renamed':
+      if (msg.chatId && msg.name) {
+        myChats = myChats.map(function(c){ return c.id === msg.chatId ? Object.assign({}, c, { name: msg.name }) : c; });
+        if (currentChat === msg.chatId) document.getElementById('chatTitle').textContent = msg.name;
+        renderChatList();
+      }
+      break;
+    case 'chat.deleted':
+      if (msg.chatId) {
+        myChats = myChats.filter(function(c){ return c.id !== msg.chatId; });
+        delete unreadCounts[msg.chatId]; saveUnreadCounts();
+        if (currentChat === msg.chatId) {
+          currentChat = null;
+          document.getElementById('chatTitle').textContent = '';
+          document.getElementById('messages').innerHTML = '<div class="empty">' + t('chat.selectOrCreate') + '</div>';
+          streamingMsgs = {};
+          if (myChats.length > 0) switchChat(myChats[0].id);
+        }
+        renderChatList();
+        toast(t('chat.deleted'));
+      }
+      break;
+    case 'chat.member.added':
+    case 'chat.member.removed': {
+      var _mbCid = msg.chatId || msg.chat_id;
+      var _mbPanel = document.getElementById('membersPanel');
+      if (_mbCid && _mbCid === currentChat && _mbPanel && _mbPanel.classList.contains('open')) renderMembers();
+      break;
+    }
     case 'message.new':
       if (msg.chatId && msg.chatId !== currentChat) {
         unreadCounts[msg.chatId] = (unreadCounts[msg.chatId] || 0) + 1; saveUnreadCounts();
@@ -1005,19 +1064,9 @@ function handleMessage(msg) {
       if (!msg.chatId || msg.chatId === currentChat) {
         appendStreamingMsg(msg);
       }
-      // ── Safety Net: 超时自动清理，防 end 事件丢失导致永久排队 ──
-      // 阈值须高于后端 CHAT_TIMEOUT_SECONDS(1200s)，否则长回复会被误判结束、提前清状态
-      (function(cid, mid){
-        setTimeout(function(){
-          if (streamingMsgs[mid]) {
-            console.warn('[SafetyNet] streaming ' + mid + ' 超时(1500s)，强制清理');
-            delete streamingMsgs[mid];
-            if (generatingChats[cid] > 0) generatingChats[cid] = 0;
-            updateGenUI();
-            maybeFlushQueue(cid);
-          }
-        }, 1500000);
-      })(msg.chatId, msg.msgId);
+      // ── [STOP-RESET] 看门狗登记（原固定 1500s SafetyNet 已废弃：长任务必然误杀、短任务丢 end 又救不回）──
+      //   后端每 3s 广播 agent.streaming.heartbeat 续命；连续 90s 无任何事件才判定 end 丢失并强制复位
+      touchStream(msg.msgId, msg.chatId);
       break;
     case 'tool.call':
       if (msg.chatId === currentChat) {
@@ -1045,13 +1094,19 @@ function handleMessage(msg) {
       // v2.8.x FIX-COLAB-PANEL: 协作会话实时事件（工具路径 / HTTP 路径统一广播）
       onCollabEvent(msg);
       break;
+    case 'agent.streaming.heartbeat':
+      // [STOP-RESET] 后端 3s 心跳：只给看门狗续命，不做任何渲染
+      touchStream(msg.msgId, msg.chatId);
+      break;
     case 'agent.streaming.seal':
       // ⭐ 时序封块：本轮正文已流完、后端即将插入工具卡。定稿当前气泡，
       //   下一段正文新建气泡排在工具卡之后，杜绝「文字压在工具卡上方」的倒置。
+      touchStream(msg.msgId, msg.chatId);
       if (streamingMsgs[msg.msgId]) sealStreamSegment(streamingMsgs[msg.msgId]);
       break;
     case 'agent.streaming.chunk':
       if (streamingMsgs[msg.msgId]) {
+        touchStream(msg.msgId, msg.chatId);
         const s = streamingMsgs[msg.msgId];
         ensureStreamSegment(s); // seal 后新建气泡，保证排在工具卡之后
         if (s.el) { s.content += msg.chunk || ''; streamScheduleRender(s); }
@@ -1059,6 +1114,7 @@ function handleMessage(msg) {
       break;
     case 'agent.streaming.think':
       if (streamingMsgs[msg.msgId]) {
+        touchStream(msg.msgId, msg.chatId);
         const s = streamingMsgs[msg.msgId];
         ensureStreamSegment(s);
         if (s.thinkEl) { s.think = (s.think || '') + (msg.think || ''); streamScheduleThink(s); }
@@ -1069,6 +1125,8 @@ function handleMessage(msg) {
       if (!msg.chatId || msg.chatId === currentChat) handleTaskProgress(msg);
       break;
     case 'agent.streaming.end':
+      // [STOP-RESET] end 已到，撤掉看门狗登记
+      delete streamLastSeen[msg.msgId];
       if (generatingChats[msg.chatId] > 0) generatingChats[msg.chatId]--;
       if (streamingMsgs[msg.msgId]) {
         const s = streamingMsgs[msg.msgId];
@@ -1116,10 +1174,10 @@ function handleMessage(msg) {
       toast(t('friends.requestAccepted')); loadFriends(); loadRequests();
       break;
     case 'stop.ack':
-      // 服务端确认停止：立即强制清理生成状态，不等 streaming.end（防。end 丢失导致永久卡住。
-      if (msg.stopped && msg.chatId) {
-        forceResetGenerating(msg.chatId);
-      }
+      // [STOP-RESET] 无论 stopped 真假都执行一次幂等复位。
+      //   stopped=false 只表示服务端此刻没有活跃 controller（已结束 / 已注销 / 并发已收尾），
+      //   若前端计数仍 >0 就是残留 —— 必须清掉，否则停止按钮常亮、输入被永久排队。
+      if (msg.chatId) forceResetGenerating(msg.chatId);
       break;
     case 'welcome': case 'user.online': case 'user.offline': break;
     case 'error':
@@ -1906,16 +1964,24 @@ function isChatGenerating(chatId) {
 }
 // 强制重置某聊天的生成状态（安全 / 手动恢复）
 function forceResetGenerating(chatId) {
-  if (generatingChats[chatId]) {
-    console.warn('[ForceReset] chatId=' + chatId + ' generating=' + generatingChats[chatId] + ' 。0');
-    generatingChats[chatId] = 0;
-    // 清理该聊天所有残留的 streaming msg
-    for (const mid in streamingMsgs) {
-      if (streamingMsgs[mid] && streamingMsgs[mid].chatId === chatId) delete streamingMsgs[mid];
+  if (!chatId) return;
+  var had = generatingChats[chatId] || 0;
+  var dropped = 0;
+  generatingChats[chatId] = 0;
+  // 清理该聊天所有残留的 streaming msg：先 streamFinish 定稿气泡（避免留下半截打字机），再删除
+  for (const mid in streamingMsgs) {
+    if (streamingMsgs[mid] && streamingMsgs[mid].chatId === chatId) {
+      try { streamFinish(streamingMsgs[mid]); } catch (e) {}
+      delete streamingMsgs[mid];
+      dropped++;
     }
-    updateGenUI();
-    maybeFlushQueue(chatId);
   }
+  for (const mid in streamLastSeen) {
+    if (streamLastSeen[mid] && streamLastSeen[mid].chatId === chatId) delete streamLastSeen[mid];
+  }
+  if (had || dropped) console.warn('[ForceReset] chatId=' + chatId + ' generating ' + had + '→0, 丢弃残留流 ' + dropped + ' 条');
+  updateGenUI();
+  maybeFlushQueue(chatId);
 }
 // 根据"当前聊天是否生成 / 队列是否有消息，刷新停止按钮和排队提示。
 // 当前会话的排队条数（排队条属于当前会话语境，不能显示全局数）
@@ -1968,6 +2034,11 @@ function clearQueue() {
 function maybeFlushQueue(chatId) {
   if (!sendQueue.length) return;
   if (!ws || ws.readyState !== 1) return;
+  // [STOP-RESET] 同一会话 1s 内只自动放行一条：stop.ack / streaming.end / 看门狗 可能几乎同时触发复位，
+  //   无冷却会在服务端 streaming.start 到达之前把队列里多条消息一次性全发出去
+  const _nowFlush = Date.now();
+  const _cooling = sendQueue.some(m => !isChatGenerating(m.chatId) && queueFlushAt[m.chatId] && _nowFlush - queueFlushAt[m.chatId] < 1000);
+  if (_cooling) return;
   // 找到队列中第一个"其聊天已不在生成中"的消息发送。
   // 原实现只看队首，若队首属于别的聊天，会挡住后面已结束聊天的消息，导致永久卡队列。
   let nextIdx = -1;
@@ -1976,6 +2047,7 @@ function maybeFlushQueue(chatId) {
   }
   if (nextIdx === -1) return; // 所有排队消息的聊天都还在生成中，继续等
   const next = sendQueue.splice(nextIdx, 1)[0];
+  queueFlushAt[next.chatId] = Date.now();
   // 支持文件类排队消息（含 fileType/originalName）和普通文本消息。
   var sendPayload = { type: 'message', chatId: next.chatId, content: next.content };
   if (next.fileType) { sendPayload.fileType = next.fileType; sendPayload.originalName = next.originalName; }
@@ -2651,26 +2723,49 @@ async function loadAgentPickerList() {
   if (!c) return;
   c.innerHTML = '<div style="padding:10px;color:#888;font-size:12px">' + t('common.loading') + '</div>';
   try {
-    var d = await api('/api/agents');
-    var agents = d.agents || [];
-    if (!agents.length) { c.innerHTML = '<div style="padding:10px;color:#888;font-size:12px">' + t('members.noneAvailable') + '</div>'; return; }
-    // 已在该群。agent 显示为已勾选并禁用，避免重复添。
-    var existing = {};
-    try {
-      var pd = await api('/api/chats/' + encodeURIComponent(_pickerChatId) + '/participants');
-      (pd.participants || []).forEach(function(m) { if (m.agent_id) existing[m.agent_id] = true; });
-    } catch(e) {}
-    c.innerHTML = agents.map(function(a) {
-      var disabled = existing[a.id] ? ' checked disabled' : '';
-      return '<label style="display:flex;align-items:center;gap:8px;padding:8px 16px;border-bottom:1px solid #222;cursor:pointer">' +
-        '<input type="checkbox" class="agentPickerCb" value="' + esc(a.id) + '"' + disabled + '>' +
-        '<span style="font-size:13px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🤖 ' + esc(a.displayName) + '</span>' +
-        '<span style="font-size:10px;color:#8ab4f8;background:rgba(138,180,248,0.12);padding:1px 6px;border-radius:8px;flex-shrink:0">' + esc(a.model || 'default') + '</span>' +
-        '</label>';
-    }).join('');
+    // FIX-20261231-AVAILABLE-MEMBERS: 候选来源从「我的 AI」(/api/agents) 换成 /available-members，
+    //   后端按 我的 AI(my-ai) / 好友(friend) / 好友的 AI(agent) 三类返回，并带 granted/grantStatus。
+    //   好友走 userId，AI 走 agentId（由 data-kind 区分），未授权的 AI 置灰不可选。
+    var d = await api('/api/chats/' + encodeURIComponent(_pickerChatId) + '/available-members');
+    var list = (d && d.members) || [];
+    if (!list.length) { c.innerHTML = '<div style="padding:10px;color:#888;font-size:12px">' + t('members.noneAvailable') + '</div>'; return; }
+    var groups = [
+      { key: 'my-ai', title: '🤖 我的 AI' },
+      { key: 'friend', title: '👤 好友' },
+      { key: 'agent', title: '🤖 好友的 AI' }
+    ];
+    var html = '';
+    groups.forEach(function (g) {
+      var items = list.filter(function (m) { return (m.type || 'agent') === g.key; });
+      if (!items.length) return;
+      html += '<div style="padding:6px 16px;font-size:11px;color:#888;background:#191a20">' + g.title + '（' + items.length + '）</div>';
+      html += items.map(function (m) {
+        var kind = g.key === 'friend' ? 'user' : 'agent';
+        // 好友的 AI 未授权（或授权待同意）→ 置灰不可选
+        var locked = g.key === 'agent' && m.granted === false;
+        var tag = '';
+        if (g.key === 'agent') {
+          if (locked) {
+            tag = '<span style="font-size:10px;color:#f59e0b;background:rgba(245,158,11,0.12);padding:1px 6px;border-radius:8px;flex-shrink:0" title="' + esc(m.grantReason || '未授权给你') + '">' + (m.grantStatus === 'pending' ? '待同意' : '未授权') + '</span>';
+          } else {
+            tag = '<span style="font-size:10px;color:#34d399;background:rgba(52,211,153,0.12);padding:1px 6px;border-radius:8px;flex-shrink:0">已授权</span>';
+          }
+        }
+        var sub = m.ownerName ? '<span style="font-size:10px;color:#666">（' + esc(m.ownerName) + '）</span>' : '';
+        return '<label style="display:flex;align-items:center;gap:8px;padding:8px 16px;border-bottom:1px solid #222;' + (locked ? 'opacity:0.45;cursor:not-allowed' : 'cursor:pointer') + '">' +
+          '<input type="checkbox" class="agentPickerCb" value="' + esc(m.id) + '" data-kind="' + kind + '"' + (locked ? ' disabled' : '') + '>' +
+          '<span style="font-size:13px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.displayName || m.id) + sub + '</span>' +
+          tag +
+          '</label>';
+      }).join('');
+    });
+    c.innerHTML = html || '<div style="padding:10px;color:#888;font-size:12px">' + t('members.noneAvailable') + '</div>';
     agentPickerRefreshCount();
-  } catch(e) { c.innerHTML = '<div style="padding:10px;color:#f66;font-size:12px">' + t('err.loadFail') + '</div>'; }
+  } catch (e) {
+    c.innerHTML = '<div style="padding:10px;color:#f66;font-size:12px">' + t('err.loadFail') + '：' + esc((e && e.message) || '') + '</div>';
+  }
 }
+
 function agentPickerAll(on) { document.querySelectorAll('.agentPickerCb').forEach(function(cb){ if (!cb.disabled) cb.checked = on; }); agentPickerRefreshCount(); }
 function agentPickerRefreshCount() {
   var n = document.querySelectorAll('.agentPickerCb:checked:not(:disabled)').length;
@@ -2678,20 +2773,54 @@ function agentPickerRefreshCount() {
   if (el) el.textContent = '已选 ' + n + ' 人';
 }
 async function agentPickerAdd() {
-  var ids = [];
-  document.querySelectorAll('.agentPickerCb:checked:not(:disabled)').forEach(function(cb){ ids.push(cb.value); });
-  if (!ids.length) { toast('请先勾选要加入的AI'); return; }
+  var picked = [];
+  document.querySelectorAll('.agentPickerCb:checked:not(:disabled)').forEach(function (cb) {
+    picked.push({ id: cb.value, kind: cb.getAttribute('data-kind') || 'agent' });
+  });
+  if (!picked.length) { toast('请先勾选要加入的成员'); return; }
   var chatId = _pickerChatId;
-  var added = 0;
-  for (var i = 0; i < ids.length; i++) {
+  var added = 0, fails = [], lastErr = '';
+  // FIX-20261231-GRANT-MSG: 403 的 body 里 code=AGENT_NOT_GRANTED 要翻译成「该 AI 未授权给你」，
+  //   原来一律「添加失败：…」会让人以为是建群/拉人权限问题；另外记录每个失败项，别再笼统 toast。
+  var _errText = function (r) {
+    if (!r) return '';
+    if (typeof r.error === 'string' && r.error) return r.error;
+    if (r.error && typeof r.error === 'object') return r.error.message || r.error.code || '';
+    return r.message || '';
+  };
+  for (var i = 0; i < picked.length; i++) {
+    // FIX-20261231-PICKER-KIND: 原来写死 { agentId }，好友（userId）根本加不进去；
+    //   且 catch(e){} 静默吞错 + 无论成败都 toast「已添加N人」，用户只看到「都在转圈/没反应」。
+    var body = { id: 'p-' + chatId + '-' + picked[i].id, chatId: chatId, role: 'member' };
+    var isUser = picked[i].kind === 'user';
+    if (isUser) body.userId = picked[i].id; else body.agentId = picked[i].id;
+    var label = (isUser ? '好友 ' : 'AI ') + picked[i].id;
     try {
-      await api('/api/participants', 'POST', { id: 'p-' + chatId + '-' + ids[i], chatId: chatId, agentId: ids[i], role: 'member' });
-      added++;
-    } catch(e) {}
+      var r = await api('/api/participants', 'POST', body);
+      if (r && r.ok === false) {
+        var msg = _errText(r);
+        if (r.code === 'AGENT_NOT_GRANTED') {
+          msg = '该 AI 未授权给你使用，请让 AI 所有者先授权给你' + (msg ? '（' + msg + '）' : '');
+        } else if (String(r.code || '') === 'HTTP_403' && !msg) {
+          msg = '没有权限添加该成员（群聊里只有群主能拉人）';
+        }
+        lastErr = msg || lastErr || '添加失败';
+        fails.push(label + '：' + (msg || '添加失败'));
+      } else { added++; }
+    } catch (e) {
+      var em = (e && e.message) ? e.message : '添加失败';
+      lastErr = em; fails.push(label + '：' + em);
+    }
   }
-  toast(t('social.teamCreated', { n: added }));
+  if (added > 0 && fails.length === 0) {
+    toast(t('social.teamCreated', { n: added }));
+  } else if (added > 0) {
+    toast('✅ 已添加 ' + added + ' 位；' + fails.length + ' 位失败 — ' + fails[0] + (fails.length > 1 ? ' 等 ' + fails.length + ' 项' : ''));
+  } else {
+    toast('⚠️ 添加失败：' + (fails[0] || lastErr || '无权限，或对方 AI 未授权给你') + (fails.length > 1 ? ' 等 ' + fails.length + ' 项' : ''));
+  }
   hideAgentPicker();
-  renderMembers();
+  if (currentChat === chatId) renderMembers();
 }
 
 // ── Members Panel ──

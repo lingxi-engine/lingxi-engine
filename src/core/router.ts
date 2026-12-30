@@ -506,6 +506,8 @@ export class MessageRouter {
 
     let finalContent = '';
     let thinkAccum = ''; // 累积推理过程 -> messages.metadata.reasoning，刷新后仍可见
+    // [THINK-PERSIST] 统一思考出口：先累加进 thinkAccum（落盘 metadata.reasoning），再转发给 UI
+    const thinkSink = (t: string) => { if (t) thinkAccum += t; if (onThink) onThink(t); };
 
     // ── 判断是否有工具可用 ──
     const agentTools = benchToolsOff ? [] : (this.toolRegistry ? this.toolRegistry.listToolsForAgent(agentId) : []);
@@ -552,7 +554,7 @@ export class MessageRouter {
         signal: controller.signal,
         onToolCall: onBroadcast ? (e) => onBroadcast({ type: 'tool.call', ...e }) : undefined,
         onToolResult: onBroadcast ? (e) => onBroadcast({ type: 'tool.result', ...e }) : undefined,
-        onThink,
+        onThink: thinkSink, // [THINK-PERSIST] 工具轮次思考并入 thinkAccum
         onChunk: liveOnChunk,
         // ⭐ 时序封块：每轮正文流完、即将调工具时，通知前端封块（前端把 seal 事件按 msgId 处理）
         onSegmentEnd: onBroadcast ? () => onBroadcast({ type: 'agent.streaming.seal' }) : undefined,
@@ -665,7 +667,7 @@ export class MessageRouter {
               signal: resumeController.signal,
               onToolCall: onBroadcast ? (e) => onBroadcast({ type: 'tool.call', ...e }) : undefined,
               onToolResult: onBroadcast ? (e) => onBroadcast({ type: 'tool.result', ...e }) : undefined,
-              onThink,
+              onThink: thinkSink, // [THINK-PERSIST] 工具轮次思考并入 thinkAccum
         onChunk: liveOnChunk,
               onSegmentEnd: onBroadcast ? () => onBroadcast({ type: 'agent.streaming.seal' }) : undefined,
               // FIX-FAILOVER-CROSSMODEL(2026-12-17)：续做路径同样支持跨模型降级
@@ -817,9 +819,9 @@ export class MessageRouter {
         });
         if (response.usage) UsageTracker.record({ model: replyClient.resolvedModel, promptTokens: response.usage.prompt_tokens, completionTokens: response.usage.completion_tokens, type: 'reply' });
         // 提取推理内容（兼容 Ollama reasoning 字段）
-        if (onThink) {
+        {
           const r = (response.choices[0].message as any)?.reasoning_content ?? (response.choices[0].message as any)?.reasoning;
-          if (r) { thinkAccum += r; onThink(r); }
+          if (r) thinkSink(r);
         }
         finalContent = response.choices[0].message.content || '';
         // 同样先剥离 DSML 标记再流式输出
@@ -846,7 +848,7 @@ export class MessageRouter {
           const delta = chunk.choices[0]?.delta;
           // 兼容两种字段：OpenAI/DeepSeek 风格 reasoning_content，Ollama 兼容层 reasoning
           const _think = (delta as any)?.reasoning_content ?? (delta as any)?.reasoning;
-          if (_think) { thinkAccum += _think; if (onThink) onThink(_think); }
+          if (_think) thinkSink(_think);
           const content = delta?.content || '';
           if (content) {
             finalContent += content;
@@ -872,9 +874,9 @@ export class MessageRouter {
           max_tokens: 16384,
         });
         if (response.usage) UsageTracker.record({ model: replyClient.resolvedModel, promptTokens: response.usage.prompt_tokens, completionTokens: response.usage.completion_tokens, type: 'reply' });
-        if (onThink) {
+        {
           const r = (response.choices[0].message as any)?.reasoning_content ?? (response.choices[0].message as any)?.reasoning;
-          if (r) { thinkAccum += r; onThink(r); }
+          if (r) thinkSink(r);
         }
         finalContent = response.choices[0].message.content || '';
       }
@@ -887,9 +889,9 @@ export class MessageRouter {
         max_tokens: 16384,
       }, signal ? { signal } : undefined);
       if (response.usage) UsageTracker.record({ model: replyClient.resolvedModel, promptTokens: response.usage.prompt_tokens, completionTokens: response.usage.completion_tokens, type: 'reply' });
-      if (onThink) {
+      {
         const _r = (response.choices[0].message as any)?.reasoning_content ?? (response.choices[0].message as any)?.reasoning;
-        if (_r) { thinkAccum += _r; onThink(_r); }
+        if (_r) thinkSink(_r);
       }
       finalContent = response.choices[0].message.content || '';
     }

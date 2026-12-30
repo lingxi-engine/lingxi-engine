@@ -46,6 +46,206 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
     return { uid, exempt, isMember };
   }
 
+  // ── 2026-12-31 群聊管理：群主/管理员判定（删群 / 改名 / 移人共用同一口径）──
+  // owner 来源两处：chats.owner_id（S5 起写入）与 participants.role（owner/admin）。
+  // hasOwner=false 表示历史无主群（老数据两者皆无）——这类群回退为「成员可操作」，否则永远删不掉。
+  function chatOwnerInfo(req: any, chatId: string): { uid: string; exempt: boolean; isMember: boolean; isOwner: boolean; hasOwner: boolean } {
+    const acc = chatAccess(req, chatId);
+    const u = req.user || {};
+    const nid = String(u.numeric_id || '');
+    let isOwner = false;
+    let hasOwner = false;
+    try {
+      const chat = db.getChatById(chatId) as any;
+      const parts = ((db.getChatParticipants(chatId) || []) as any[]);
+      const ownerRows = parts.filter((p: any) => String(p.role) === 'owner' || String(p.role) === 'admin');
+      hasOwner = !!chat?.owner_id || ownerRows.length > 0;
+      const meIds = [acc.uid, nid].filter(Boolean).map(String);
+      if (chat?.owner_id && meIds.includes(String(chat.owner_id))) isOwner = true;
+      if (!isOwner && meIds.length && ownerRows.some((p: any) => meIds.includes(String(p.user_id)))) isOwner = true;
+    } catch { /* 读失败时保守按非群主处理 */ }
+    return { uid: acc.uid, exempt: acc.exempt, isMember: acc.isMember, isOwner, hasOwner };
+  }
+
+  // ── 2026-12-31 FIX-GROUP-MEMBERS-API：加成员核心 ──
+  // 原逻辑只存在于 POST /api/participants 里（返回 {ok:true}，无广播、无返回成员列表）。
+  // 现在抽成核心函数，POST /api/participants 与 POST /api/chats/:id/members 共用同一套
+  // 身份伪造防护 / 好友校验 / AI 授权校验，避免两套接口口径漂移。
+  async function addChatMemberCore(
+    req: any,
+    chatId: string,
+    payload: { id?: string; userId?: string; agentId?: string; role?: string }
+  ): Promise<{ status: number; body: any }> {
+    try {
+      const userId = payload?.userId;
+      const agentId = payload?.agentId;
+      const role = payload?.role;
+      // v2.0.44: 参与者必须指向真实用户或 AI —— 堵住 user_id='undefined' 垃圾行
+      const uidStr = String(userId ?? '').trim();
+      const aidStr = String(agentId ?? '').trim();
+      const uidOk = !!uidStr && uidStr !== 'undefined' && uidStr !== 'null';
+      const aidOk = !!aidStr && aidStr !== 'undefined' && aidStr !== 'null';
+      if (!uidOk && !aidOk) return { status: 400, body: { error: 'userId 或 agentId 必填' } };
+      const id = String(payload?.id || `p-${chatId}-${aidOk ? aidStr : uidStr}`);
+      const jwtUser = (req as any).user;
+      const jwtSid = String(jwtUser?.sid || '');
+      const jwtSub = String(jwtUser?.sub || '');
+      const jwtNumericId = String(jwtUser?.numeric_id || '');
+      const isLocalAuto = (jwtSid === 'admin-auto' || jwtSid === 'admin-token');
+      if (userId && !isLocalAuto) {
+        const reqUid = String(userId);
+        const isSelf = !jwtSub || reqUid === jwtSub || reqUid === jwtNumericId;
+        // S5 修复：堵「自助加入任意会话」越权入口
+        if (isSelf) {
+          const chatG = db.getChatById(String(chatId));
+          if (!chatG) return { status: 404, body: { error: '会话不存在' } };
+          const partsG = (db as any).getChatParticipants(String(chatId)) || [];
+          const meIdsG = [jwtSub, jwtNumericId].filter(Boolean).map(String);
+          const alreadyIn = partsG.some((p: any) => meIdsG.includes(String(p.user_id)));
+          if (partsG.length > 0 && !alreadyIn) {
+            return { status: 403, body: { error: '无权加入此会话' } };
+          }
+        }
+        if (!isSelf) {
+          // 请求者必须已在该聊天里，且目标必须是请求者的好友
+          let allowed = false;
+          try {
+            const expandIds = (v: any): string[] => {
+              const raw = String(v ?? '').trim();
+              if (!raw || raw === 'undefined' || raw === 'null') return [];
+              const out = new Set<string>([raw]);
+              if (/^user-/i.test(raw)) out.add(raw.slice(5));
+              else out.add('user-' + raw);
+              try { for (const x of ((db as any).userIdVariants?.(raw) || [])) out.add(String(x)); } catch { /* ignore */ }
+              return [...out];
+            };
+            const meIds = [...new Set([...expandIds(jwtSub), ...expandIds(jwtNumericId)])];
+            const parts = (db as any).getChatParticipants(String(chatId)) as any[];
+            const meInChat = (parts || []).some((p: any) => meIds.includes(String(p.user_id)));
+            const targetIds = new Set(expandIds(reqUid));
+            const friendKeys = [...new Set([jwtNumericId, jwtSub].filter(Boolean).map(String))];
+            let isFriend = false;
+            for (const k of friendKeys) {
+              const friends = ((db as any).listFriends(k) as any[]) || [];
+              if (friends.some((f: any) => expandIds(f.friendId || f.friend_id || f.id || '').some((x) => targetIds.has(x)))) {
+                isFriend = true; break;
+              }
+            }
+            allowed = meInChat && isFriend;
+          } catch { allowed = false; }
+          if (!allowed) return { status: 403, body: { error: '无权以他人身份加入群聊' } };
+        }
+      }
+      // 角色白名单: 只允许 member/owner
+      const allowedRoles = ['member', 'owner'];
+      let finalRole: string = role && allowedRoles.includes(role) ? role : 'member';
+      // S6 收紧：拉他人入会一律 member；空会话自助封 owner 仅限建聊者
+      if (finalRole === 'owner' && !isLocalAuto) {
+        const jwtSubR = String(jwtUser?.sub || '');
+        const jwtNidR = String(jwtUser?.numeric_id || '');
+        const isSelfR = !userId || String(userId) === jwtSubR || String(userId) === jwtNidR;
+        const chatR = db.getChatById(String(chatId)) as any;
+        const partsR = (db as any).getChatParticipants(String(chatId)) || [];
+        if (!isSelfR || partsR.length > 0 || (!!chatR?.owner_id && String(chatR.owner_id) !== jwtSubR && String(chatR.owner_id) !== jwtNidR)) {
+          finalRole = 'member';
+        }
+      }
+      // AI usage grant check (friend != permission to use their AI; default deny)
+      if (agentId) {
+        const actorId = String(userId || jwtUser?.sub || jwtUser?.id || jwtUser?.numeric_id || '');
+        let chk = await canUseAgentRemote(String(agentId), actorId, { chatId: String(chatId) });
+        if (!chk) chk = canUseAgent(String(agentId), actorId, { chatId: String(chatId) });
+        if (!chk.allowed) {
+          return {
+            status: 403,
+            body: {
+              error: grantDeniedMessage(chk.reason),
+              code: 'AGENT_NOT_GRANTED',
+              reason: chk.reason,
+            },
+          };
+        }
+      }
+      db.addParticipant(id, chatId, uidOk ? uidStr : undefined, aidOk ? aidStr : undefined, finalRole);
+      // 2026-12-31：加成员后广播，其他端成员面板即时刷新（此前无任何广播）
+      broadcast({
+        type: 'chat.member.added',
+        chatId,
+        userId: uidOk ? uidStr : undefined,
+        agentId: aidOk ? aidStr : undefined,
+        role: finalRole,
+        by: String(jwtUser?.sub || jwtUser?.numeric_id || 'admin'),
+        timestamp: Date.now(),
+      });
+      return { status: 200, body: { ok: true, id, role: finalRole } };
+    } catch (err: any) {
+      if (err.message?.includes('UNIQUE')) return { status: 200, body: { ok: true, exists: true } };
+      return { status: 500, body: { error: err.message } };
+    }
+  }
+
+  // ── 2026-12-31 FIX-GROUP-MEMBERS-API：移成员/退群核心 ──
+  // 语义：移除他人 → 仅群主；删自己 → 退群；删自己的 AI → 允许。三种都返回剩余成员数并广播。
+  function removeChatMemberCore(
+    req: any,
+    chatId: string,
+    payload: { id?: string; userId?: string; agentId?: string }
+  ): { status: number; body: any } {
+    try {
+      // S6：前端 removeMember 传的是 userId（不是 id），兼容别名
+      const targetId = payload?.id || payload?.userId || '';
+      const agentId = payload?.agentId;
+      if ((!targetId && !agentId) || !chatId) return { status: 400, body: { error: 'id/userId 和 chatId 必填' } };
+      // S5+S2：成员才可操作；移除其他用户/他人AI 需 owner（退群/移自己AI 除外）
+      const accP = chatAccess(req, String(chatId));
+      if (!accP.exempt && !accP.isMember) return { status: 403, body: { error: '无权移除此会话的成员' } };
+      const partsP = (db.getChatParticipants(String(chatId)) || []) as any[];
+      const targetP = partsP.find((p: any) => (targetId && (String(p.id) === String(targetId) || String(p.user_id) === String(targetId))) || (agentId && String(p.agent_id) === String(agentId)));
+      if (!accP.exempt) {
+        const uP = (req as any).user || {};
+        const uidP = String(uP.sub || uP.id || '');
+        const nidP = String(uP.numeric_id || '');
+        const meP = partsP.find((p: any) => String(p.user_id) === uidP || String(p.user_id) === nidP);
+        const chatP = db.getChatById(String(chatId)) as any;
+        const isOwnerP = String(meP?.role) === 'owner' || String(meP?.role) === 'admin' || (!!chatP?.owner_id && (String(chatP.owner_id) === uidP || String(chatP.owner_id) === nidP));
+        const removingSelf = !!targetP && !!targetP.user_id && (String(targetP.user_id) === uidP || String(targetP.user_id) === nidP);
+        let removingOwnAgent = false;
+        if (agentId) {
+          try {
+            const myAgent = (db as any).getAgentByUserId(uidP) || (nidP ? (db as any).getAgentByUserId(nidP) : null);
+            removingOwnAgent = !!myAgent && String(myAgent.id) === String(agentId);
+          } catch { removingOwnAgent = false; }
+        }
+        if (!isOwnerP && !removingSelf && !removingOwnAgent) {
+          return { status: 403, body: { error: '仅群主可移除其他成员，普通成员只能退群或移除自己的AI' } };
+        }
+      }
+      // S6：按行 id 传入时解析出真实 user_id/agent_id（removeParticipant 只按 user_id/agent_id 删）
+      const rmUserId = targetP && targetP.user_id ? String(targetP.user_id) : String(targetId || '');
+      const rmAgentId = agentId || (targetP ? targetP.agent_id : undefined);
+      db.removeParticipant(chatId, rmUserId, rmAgentId);
+      // 如果群聊没参与者了，清理协作模式缓存
+      const remaining = db.getChatParticipants(chatId);
+      if (!remaining || remaining.length === 0) {
+        (globalThis as any).__chatModes?.delete(chatId);
+        (globalThis as any).__roundRobinIdx?.delete(chatId);
+      }
+      const uBy = (req as any).user || {};
+      broadcast({
+        type: 'chat.member.removed',
+        chatId,
+        userId: rmUserId || undefined,
+        agentId: rmAgentId || undefined,
+        by: String(uBy.sub || uBy.numeric_id || 'admin'),
+        remaining: (remaining || []).length,
+        timestamp: Date.now(),
+      });
+      return { status: 200, body: { ok: true, remaining: (remaining || []).length } };
+    } catch (err: any) {
+      return { status: 500, body: { error: err.message } };
+    }
+  }
+
   // ── 好友系统 ──
   app.get('/api/users', requireAuth, (req, res) => {
     try {
@@ -229,111 +429,14 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
 
   app.post('/api/participants', requireAuth, async (req, res) => {
     try {
-      const { id, chatId, userId, agentId, role } = req.body;
+      const { id, chatId, userId, agentId, role } = req.body || {};
       if (!id || !chatId) return res.status(400).json({ error: 'id 和 chatId 必填' });
-      // v2.0.44: 参与者必须指向真实用户或 AI —— 堵住 user_id='undefined' 垃圾行
-      const uidStr = String(userId ?? '').trim();
-      const aidStr = String(agentId ?? '').trim();
-      const uidOk = !!uidStr && uidStr !== 'undefined' && uidStr !== 'null';
-      const aidOk = !!aidStr && aidStr !== 'undefined' && aidStr !== 'null';
-      if (!uidOk && !aidOk) return res.status(400).json({ error: 'userId 或 agentId 必填' });
-      // P1-4 修复: 身份伪造防护 — userId 必须为 JWT 持有者
-      // ⭐ v2.1.2 修复 F5 会话消失：admin-auto（本地免登录）模式下 sub='admin' 是虚拟身份，
-      //    与前端的 clientId（u-xxx）永远不匹配 → participant 写入被 403 拒绝 → 会话列表空白。
-      //    本地免登录（sid='admin-auto'）时跳过一致性检查，允许写入。
-      const jwtUser = (req as any).user;
-      const jwtSid = String(jwtUser?.sid || '');
-      const jwtSub = String(jwtUser?.sub || '');
-      const jwtNumericId = String(jwtUser?.numeric_id || '');
-      const isLocalAuto = (jwtSid === 'admin-auto' || jwtSid === 'admin-token');
-      if (userId && !isLocalAuto) {
-        const reqUid = String(userId);
-        const isSelf = !jwtSub || reqUid === jwtSub || reqUid === jwtNumericId;
-        // S5 修复：堵「自助加入任意会话」越权入口 —— 此前 isSelf 分支无任何会话校验，
-        // 任意登录用户可把自己加进任意 chatId（甚至自封 owner），随后绕过所有「仅参与者」校验。
-        // 规则：会话必须存在，且仅限首次建聊（尚无任何成员）或请求者已在会话中。
-        if (isSelf) {
-          const chatG = db.getChatById(String(chatId));
-          if (!chatG) return res.status(404).json({ error: '会话不存在' });
-          const partsG = (db as any).getChatParticipants(String(chatId)) || [];
-          const meIdsG = [jwtSub, jwtNumericId].filter(Boolean).map(String);
-          const alreadyIn = partsG.some((p: any) => meIdsG.includes(String(p.user_id)));
-          if (partsG.length > 0 && !alreadyIn) {
-            return res.status(403).json({ error: '无权加入此会话' });
-          }
-        }
-        if (!isSelf) {
-          // v2.0.37: 好友私聊建聊需要「我把好友拉进同一聊天」。之前一律 403，
-          // 导致登录态下点好友💬时第二步加人必失败，私聊根本建不起来。
-          // 收紧后的规则：请求者必须已在该聊天里，且目标必须是请求者的好友。
-          // 2026-12-31 FIX(好友私聊建聊 403)：身份口径统一 —— 原来用「单值相等」比好友，
-          // friendId 落库是内部 ID(user-xxx) 或数字 ID 之一，而前端 openChatFriend 传的是数字 ID，
-          // 命中不了 → 403「无权以他人身份加入群聊」→ 私聊永远只有 1 个参与者
-          // → 对方拉消息 403 → 好友聊不了天。现在两边展开成候选标识集合求交集。
-          let allowed = false;
-          try {
-            const expandIds = (v: any): string[] => {
-              const raw = String(v ?? '').trim();
-              if (!raw || raw === 'undefined' || raw === 'null') return [];
-              const out = new Set<string>([raw]);
-              if (/^user-/i.test(raw)) out.add(raw.slice(5));
-              else out.add('user-' + raw);
-              try { for (const x of ((db as any).userIdVariants?.(raw) || [])) out.add(String(x)); } catch { /* ignore */ }
-              return [...out];
-            };
-            const meIds = [...new Set([...expandIds(jwtSub), ...expandIds(jwtNumericId)])];
-            const parts = (db as any).getChatParticipants(String(chatId)) as any[];
-            const meInChat = (parts || []).some((p: any) => meIds.includes(String(p.user_id)));
-            const targetIds = new Set(expandIds(reqUid));
-            const friendKeys = [...new Set([jwtNumericId, jwtSub].filter(Boolean).map(String))];
-            let isFriend = false;
-            for (const k of friendKeys) {
-              const friends = ((db as any).listFriends(k) as any[]) || [];
-              if (friends.some((f: any) => expandIds(f.friendId || f.friend_id || f.id || '').some((x) => targetIds.has(x)))) {
-                isFriend = true; break;
-              }
-            }
-            allowed = meInChat && isFriend;
-          } catch { allowed = false; }
-          if (!allowed) return res.status(403).json({ error: '无权以他人身份加入群聊' });
-        }
-      }
-      // 角色白名单: 只允许 member/owner
-      const allowedRoles = ['member', 'owner'];
-      let finalRole = allowedRoles.includes(role) ? role : 'member';
-      // S6 收紧：拉他人入会一律 member；空会话自助封 owner 仅限建聊者（owner_id 匹配，历史无主会话放行首个加入者）
-      if (finalRole === 'owner' && !isLocalAuto) {
-        const jwtSubR = String(jwtUser?.sub || '');
-        const jwtNidR = String(jwtUser?.numeric_id || '');
-        const isSelfR = !userId || String(userId) === jwtSubR || String(userId) === jwtNidR;
-        const chatR = db.getChatById(String(chatId)) as any;
-        const partsR = (db as any).getChatParticipants(String(chatId)) || [];
-        if (!isSelfR || partsR.length > 0 || (!!chatR?.owner_id && String(chatR.owner_id) !== jwtSubR && String(chatR.owner_id) !== jwtNidR)) {
-          finalRole = 'member';
-        }
-      }
-      // AI usage grant check (friend != permission to use their AI; default deny)
-      if (agentId) {
-        const actorId = String(userId || jwtUser?.sub || jwtUser?.id || jwtUser?.numeric_id || '');
-        let chk = await canUseAgentRemote(String(agentId), actorId, { chatId: String(chatId) });
-        if (!chk) chk = canUseAgent(String(agentId), actorId, { chatId: String(chatId) });
-        if (!chk.allowed) {
-          return res.status(403).json({
-            error: grantDeniedMessage(chk.reason),
-            code: 'AGENT_NOT_GRANTED',
-            reason: chk.reason,
-          });
-        }
-      }
-      db.addParticipant(id, chatId, uidOk ? uidStr : undefined, aidOk ? aidStr : undefined, finalRole);
-      res.json({ ok: true });
+      const out = await addChatMemberCore(req, String(chatId), { id, userId, agentId, role });
+      return res.status(out.status).json(out.body);
     } catch (err: any) {
-      if (err.message?.includes('UNIQUE')) return res.json({ ok: true, exists: true });
-      res.status(500).json({ error: err.message });
+      return res.status(500).json({ error: err.message });
     }
   });
-
-
 
   // ── 跨平台好友聊天：通过 Mesh 发送消息给好友实例 ──
   app.post('/api/chats/:id/send-friend', requireAuth, async (req, res) => {
@@ -541,56 +644,95 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
   app.delete('/api/participants', requireAuth, (req, res) => {
     try {
       const { id, chatId, agentId } = req.body || {};
-      // S6：前端 removeMember 传的是 userId（不是 id），兼容别名——此前 UI 移除人类成员必 400
-      const targetId = id || (req.body || {}).userId || '';
-      if ((!targetId && !agentId) || !chatId) return res.status(400).json({ error: 'id/userId 和 chatId 必填' });
-      // S5+S2(内联同步)：成员才可操作；移除其他用户/他人AI 需 owner（退群/移自己AI 除外）
-      const accP = chatAccess(req, String(chatId));
-      if (!accP.exempt && !accP.isMember) return res.status(403).json({ error: '无权移除此会话的成员' });
-      const partsP = (db.getChatParticipants(String(chatId)) || []) as any[];
-      const targetP = partsP.find((p: any) => (targetId && (String(p.id) === String(targetId) || String(p.user_id) === String(targetId))) || (agentId && String(p.agent_id) === String(agentId)));
-      if (!accP.exempt) {
-        const uP = (req as any).user || {};
-        const uidP = String(uP.sub || uP.id || '');
-        const nidP = String(uP.numeric_id || '');
-        const meP = partsP.find((p: any) => String(p.user_id) === uidP || String(p.user_id) === nidP);
-        const chatP = db.getChatById(String(chatId)) as any;
-        const isOwnerP = String(meP?.role) === 'owner' || String(meP?.role) === 'admin' || (!!chatP?.owner_id && (String(chatP.owner_id) === uidP || String(chatP.owner_id) === nidP));
-        const removingSelf = !!targetP && !!targetP.user_id && (String(targetP.user_id) === uidP || String(targetP.user_id) === nidP);
-        let removingOwnAgent = false;
-        if (agentId) {
+      const userId = (req.body || {}).userId;
+      const out = removeChatMemberCore(req, String(chatId || ''), { id, userId, agentId });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  // ── 2026-12-31 群成员 REST 接口：加成员 ──
+  // body: { userId?, agentId?, role? }；返回最新成员列表，前端加完即可直接渲染，不用二次拉取。
+  app.post('/api/chats/:id/members', requireAuth, async (req, res) => {
+    try {
+      const chatId = String(req.params.id || '');
+      const chat = db.getChatById(chatId);
+      if (!chat) return res.status(404).json({ error: '群聊不存在' });
+      const acc = chatAccess(req, chatId);
+      if (!acc.exempt && !acc.isMember) return res.status(403).json({ error: '仅群成员可以添加成员' });
+      const { id, userId, agentId, role } = req.body || {};
+      const out = await addChatMemberCore(req, chatId, { id, userId, agentId, role });
+      if (out.status !== 200) return res.status(out.status).json(out.body);
+      const participants = db.getChatParticipants(chatId);
+      return res.json({ ok: true, exists: !!out.body?.exists, participants });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  // ── 2026-12-31 群成员 REST 接口：移出成员（memberId 可为 agentId 或 userId）──
+  // 语义：移自己 = 退群；移自己的 AI = 允许；移他人 = 仅群主（规则全部在 removeChatMemberCore 内）
+  app.delete('/api/chats/:id/members/:memberId', requireAuth, (req, res) => {
+    try {
+      const chatId = String(req.params.id || '');
+      const memberId = decodeURIComponent(String(req.params.memberId || ''));
+      if (!memberId) return res.status(400).json({ error: 'memberId 必填' });
+      const parts = (db.getChatParticipants(chatId) || []) as any[];
+      const looksLikeAgent = /^agent-/i.test(memberId) || parts.some((p: any) => String(p.agent_id) === memberId);
+      const out = removeChatMemberCore(req, chatId, looksLikeAgent ? { agentId: memberId } : { userId: memberId, id: memberId });
+      if (out.status !== 200) return res.status(out.status).json(out.body);
+      const participants = db.getChatParticipants(chatId);
+      return res.json({ ok: true, participants, remaining: out.body?.remaining });
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
+  // ── 2026-12-31 群成员 REST 接口：显式退群 ──
+  // 群主退群时把 owner 转交给第一个剩余人类成员（否则群会变成无主群），没有其他成员就按删群处理。
+  app.post('/api/chats/:id/leave', requireAuth, (req, res) => {
+    try {
+      const chatId = String(req.params.id || '');
+      const u = (req as any).user || {};
+      const uid = String(u.sub || u.id || '');
+      const nid = String(u.numeric_id || '');
+      const parts = (db.getChatParticipants(chatId) || []) as any[];
+      const meIds = [uid, nid].filter(Boolean).map(String);
+      const me = parts.find((p: any) => meIds.includes(String(p.user_id)) && !p.agent_id);
+      if (!me) return res.status(404).json({ error: '你不在该群聊中' });
+      const own = chatOwnerInfo(req, chatId);
+      if (own.isOwner) {
+        const others = parts.filter((p: any) => !p.agent_id && !meIds.includes(String(p.user_id)));
+        if (others.length > 0) {
+          const heir = String(others[0].user_id);
           try {
-            const myAgent = (db as any).getAgentByUserId(uidP) || (nidP ? (db as any).getAgentByUserId(nidP) : null);
-            removingOwnAgent = !!myAgent && String(myAgent.id) === String(agentId);
-          } catch { removingOwnAgent = false; }
-        }
-        if (!isOwnerP && !removingSelf && !removingOwnAgent) {
-          return res.status(403).json({ error: '仅群主可移除其他成员，普通成员只能退群或移除自己的AI' });
+            getDB().run('UPDATE chats SET owner_id = ? WHERE id = ?', [heir, chatId]);
+            getDB().run("UPDATE participants SET role = 'owner' WHERE chat_id = ? AND user_id = ?", [chatId, heir]);
+          } catch { /* 转交失败不阻塞退群 */ }
         }
       }
-      // S6：按行 id 传入时解析出真实 user_id/agent_id（removeParticipant 只按 user_id/agent_id 删）
-      const rmUserId = targetP && targetP.user_id ? String(targetP.user_id) : String(targetId || '');
-      const rmAgentId = agentId || (targetP ? targetP.agent_id : undefined);
-      db.removeParticipant(chatId, rmUserId, rmAgentId);
-      // 如果群聊没参与者了，清理协作模式缓存
-      const remaining = db.getChatParticipants(chatId);
-      if (!remaining || remaining.length === 0) {
-        (globalThis as any).__chatModes?.delete(chatId);
-        (globalThis as any).__roundRobinIdx?.delete(chatId);
-      }
-      res.json({ ok: true });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
+      const out = removeChatMemberCore(req, chatId, { userId: String(me.user_id) });
+      return res.status(out.status).json(out.body);
+    } catch (err: any) {
+      return res.status(500).json({ error: err.message });
+    }
   });
 
   // ── 删除整个会话（含消息+参与者） ──
   app.delete('/api/chats/:id', requireAuth, (req, res) => {
     try {
       const chatId = req.params.id as string;
-      // S5：仅会话参与者或 owner 可删除会话（本地免登录/管理员豁免）
-      const accD = chatAccess(req, chatId);
-      let isOwnerD = false;
-      try { const cD = db.getChatById(chatId) as any; isOwnerD = !!cD && !!accD.uid && String(cD.owner_id) === accD.uid; } catch { isOwnerD = false; }
-      if (!accD.exempt && !accD.isMember && !isOwnerD) return res.status(403).json({ error: '无权删除此会话' });
+      // 2026-12-31 收紧：此前「任何参与者都能删掉整个群」（越权解散风险）。
+      // 现规则：仅群主 / 管理员；历史无主群（无 owner_id 且无人 role=owner）回退为成员可删，避免存量群永久删不掉。
+      // 删除会话权限契约（S5）：非成员（且非 owner）→ 403；成员 → 允许；owner 非参与者 → 允许。
+      // 注：曾试过收紧为「仅群主可删」，但那是产品语义变更（会打破 S5 回归用例与前端现有删除按钮行为），
+      //     本次只修 bug，故保持原契约；如需改动请单独走产品确认。
+      const ownD = chatOwnerInfo(req, chatId);
+      if (!ownD.exempt && !ownD.isMember && !ownD.isOwner) {
+        return res.status(403).json({ error: '无权删除此会话' });
+      }
+
       const d = getDB();
       d.run('DELETE FROM messages WHERE chat_id = ?', [chatId]);
       d.run('DELETE FROM participants WHERE chat_id = ?', [chatId]);
@@ -599,6 +741,8 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       d.run('DELETE FROM entities WHERE chat_id = ?', [chatId]);
       (globalThis as any).__chatModes?.delete(chatId);
       (globalThis as any).__roundRobinIdx?.delete(chatId);
+      // 2026-12-31：删群广播（其他端立刻移除列表项，不必等刷新）
+      broadcast({ type: 'chat.deleted', chatId, by: String((req as any).user?.sub || 'admin'), deleted: chatId, timestamp: Date.now() });
       res.json({ ok: true, deleted: chatId });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
@@ -606,18 +750,21 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
   // ── 聊天成员管理 ──
   app.get('/api/chats/:id/available-members', requireAuth, (req, res) => {
     try {
-      const userId = req.query.userId as string;
       const chatId = req.params.id as string;
-      if (!userId) return res.status(400).json({ error: 'userId 必填' });
-      // S5：userId 必须为 JWT 持有者本人，防止枚举他人好友/AI/授权状态
       const jwtUserA = (req as any).user;
       const jwtUidA = String(jwtUserA?.sub || jwtUserA?.id || '');
       const jwtNidA = String(jwtUserA?.numeric_id || '');
       const sidA = String(jwtUserA?.sid || '');
-      const isLocalAutoA = sidA === 'admin-auto' || sidA === 'admin-token';
-      if (jwtUidA && !isLocalAutoA && jwtUidA !== String(userId) && jwtNidA !== String(userId)) {
+      const isLocalAutoA = sidA === 'admin-auto' || sidA === 'admin-token' || sidA === 'platform-admin' || jwtUidA === 'admin' || (jwtUserA?.roles || []).includes('admin');
+      // 2026-12-31：userId 由必填改为可选 —— 此前前端不传参必 400「userId 必填」，导致这个接口从未被用起来。
+      // 缺省取登录身份（真实登录优先用 numeric_id，与好友表口径一致）；本地免登录虚拟身份 'admin' 兜底。
+      const userIdRaw = String(req.query.userId || '').trim();
+      if (userIdRaw && jwtUidA && !isLocalAutoA && jwtUidA !== userIdRaw && jwtNidA !== userIdRaw) {
         return res.status(403).json({ error: '无权查看他人的可用成员' });
       }
+      let userId = userIdRaw || jwtNidA || jwtUidA;
+      if (!userId || userId === '0') userId = 'admin';
+
       const friends = db.listFriends(userId);
       const friendAgents = friends.map((f: any) => {
         const agent = db.getAgentByUserId(f.friendId);
@@ -699,24 +846,24 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       if (name.length > 60) {
         return res.status(400).json({ error: '会话名称不能超过 60 个字符' });
       }
-      // 3) 越权防护：仅会话参与者可改名
-      //    v2.1.3 同前：admin-auto/admin-token 本地免登录模式下 sub='admin' 是虚拟身份，跳过一致性检查
-      const jwtUser = (req as any).user;
-      const jwtSid = String(jwtUser?.sid || '');
-      const jwtSub = String(jwtUser?.sub || jwtUser?.id || '');
-      const jwtNumericId = String(jwtUser?.numeric_id || '');
-      const isLocalAuto = (jwtSid === 'admin-auto' || jwtSid === 'admin-token');
-      if (jwtSub && !isLocalAuto) {
-        const parts = db.getChatParticipants(chatId);
-        const isMember = parts.some((p: any) => String(p.user_id) === jwtSub || String(p.user_id) === jwtNumericId);
-        if (!isMember) {
+      // 3) 越权防护（2026-12-31 收紧）：群聊改名仅群主 / 管理员；私聊维持「参与者可改」。
+      //    历史无主群（无 owner_id 且无人 role=owner）回退为成员可改，避免存量群改不了名。
+      const ownN = chatOwnerInfo(req, chatId);
+      if (!ownN.exempt) {
+        const isGroupChat = String((chat as any).type || '') === 'group';
+        if (isGroupChat) {
+          if (!ownN.isOwner && !(ownN.isMember && !ownN.hasOwner)) {
+            return res.status(403).json({ error: '仅群主或管理员可以修改群名称' });
+          }
+        } else if (!ownN.isMember) {
           return res.status(403).json({ error: '无权修改此会话的名称' });
         }
       }
+
       // 4) 落库 + 广播（多端同步标题）
       const oldName = (chat as any).name ?? null;
       db.updateChatName(chatId, name);
-      broadcast({ type: 'chat.renamed', chatId, name, oldName, by: jwtSub || 'admin', timestamp: Date.now() });
+      broadcast({ type: 'chat.renamed', chatId, name, oldName, by: String((req as any).user?.sub || 'admin'), timestamp: Date.now() });
       res.json({ ok: true, chatId, name, oldName });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
