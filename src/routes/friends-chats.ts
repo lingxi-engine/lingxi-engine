@@ -16,6 +16,7 @@ import { friendRequestRateLimit } from '../core/mesh-security.js';
 import { getLanInstanceId } from '../net/lan-discovery.js';
 import { parseXlanAlias, isXlanAlias, makeCrossEnginePrivateChatId } from '../net/lan-identity.js';
 import { getDB, deleteFriendshipByPair, getChatMode, setChatMode, CHAT_MODES, makePrivateChatId, getLanRemoteIdentity, getLanRemoteIdentityByNumericId, type DB } from '../storage/db.js';
+import type { ChatParticipant } from '../types/index.js';
 import { canUseAgent, canUseAgentRemote, grantDeniedMessage } from './agent-grants.js';
 
 export interface FriendsChatsRouteDeps {
@@ -41,7 +42,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
     let isMember = false;
     try {
       const parts = db.getChatParticipants(chatId) || [];
-      isMember = parts.some((p: any) => String(p.user_id) === uid || String(p.user_id) === nid || String(p.agent_id) === uid);
+      isMember = parts.some((p: ChatParticipant) => String(p.user_id) === uid || String(p.user_id) === nid || String(p.agent_id) === uid);
     } catch { isMember = false; }
     return { uid, exempt, isMember };
   }
@@ -57,12 +58,12 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
     let hasOwner = false;
     try {
       const chat = db.getChatById(chatId) as any;
-      const parts = ((db.getChatParticipants(chatId) || []) as any[]);
-      const ownerRows = parts.filter((p: any) => String(p.role) === 'owner' || String(p.role) === 'admin');
+      const parts = (db.getChatParticipants(chatId) || []);
+      const ownerRows = parts.filter((p: ChatParticipant) => String(p.role) === 'owner' || String(p.role) === 'admin');
       hasOwner = !!chat?.owner_id || ownerRows.length > 0;
       const meIds = [acc.uid, nid].filter(Boolean).map(String);
       if (chat?.owner_id && meIds.includes(String(chat.owner_id))) isOwner = true;
-      if (!isOwner && meIds.length && ownerRows.some((p: any) => meIds.includes(String(p.user_id)))) isOwner = true;
+      if (!isOwner && meIds.length && ownerRows.some((p: ChatParticipant) => meIds.includes(String(p.user_id)))) isOwner = true;
     } catch { /* 读失败时保守按非群主处理 */ }
     return { uid: acc.uid, exempt: acc.exempt, isMember: acc.isMember, isOwner, hasOwner };
   }
@@ -99,9 +100,9 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
         if (isSelf) {
           const chatG = db.getChatById(String(chatId));
           if (!chatG) return { status: 404, body: { error: '会话不存在' } };
-          const partsG = (db as any).getChatParticipants(String(chatId)) || [];
+          const partsG = db.getChatParticipants(String(chatId)) || [];
           const meIdsG = [jwtSub, jwtNumericId].filter(Boolean).map(String);
-          const alreadyIn = partsG.some((p: any) => meIdsG.includes(String(p.user_id)));
+          const alreadyIn = partsG.some((p: ChatParticipant) => meIdsG.includes(String(p.user_id)));
           if (partsG.length > 0 && !alreadyIn) {
             return { status: 403, body: { error: '无权加入此会话' } };
           }
@@ -120,13 +121,13 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
               return [...out];
             };
             const meIds = [...new Set([...expandIds(jwtSub), ...expandIds(jwtNumericId)])];
-            const parts = (db as any).getChatParticipants(String(chatId)) as any[];
-            const meInChat = (parts || []).some((p: any) => meIds.includes(String(p.user_id)));
+            const parts = db.getChatParticipants(String(chatId));
+            const meInChat = (parts || []).some((p: ChatParticipant) => meIds.includes(String(p.user_id)));
             const targetIds = new Set(expandIds(reqUid));
             const friendKeys = [...new Set([jwtNumericId, jwtSub].filter(Boolean).map(String))];
             let isFriend = false;
             for (const k of friendKeys) {
-              const friends = ((db as any).listFriends(k) as any[]) || [];
+              const friends = (db.listFriends(k) as any[]) || [];
               if (friends.some((f: any) => expandIds(f.friendId || f.friend_id || f.id || '').some((x) => targetIds.has(x)))) {
                 isFriend = true; break;
               }
@@ -145,7 +146,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
         const jwtNidR = String(jwtUser?.numeric_id || '');
         const isSelfR = !userId || String(userId) === jwtSubR || String(userId) === jwtNidR;
         const chatR = db.getChatById(String(chatId)) as any;
-        const partsR = (db as any).getChatParticipants(String(chatId)) || [];
+        const partsR = db.getChatParticipants(String(chatId)) || [];
         if (!isSelfR || partsR.length > 0 || (!!chatR?.owner_id && String(chatR.owner_id) !== jwtSubR && String(chatR.owner_id) !== jwtNidR)) {
           finalRole = 'member';
         }
@@ -199,20 +200,20 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       // S5+S2：成员才可操作；移除其他用户/他人AI 需 owner（退群/移自己AI 除外）
       const accP = chatAccess(req, String(chatId));
       if (!accP.exempt && !accP.isMember) return { status: 403, body: { error: '无权移除此会话的成员' } };
-      const partsP = (db.getChatParticipants(String(chatId)) || []) as any[];
-      const targetP = partsP.find((p: any) => (targetId && (String(p.id) === String(targetId) || String(p.user_id) === String(targetId))) || (agentId && String(p.agent_id) === String(agentId)));
+      const partsP = (db.getChatParticipants(String(chatId)) || []);
+      const targetP = partsP.find((p: ChatParticipant) => (targetId && (String(p.id) === String(targetId) || String(p.user_id) === String(targetId))) || (agentId && String(p.agent_id) === String(agentId)));
       if (!accP.exempt) {
         const uP = (req as any).user || {};
         const uidP = String(uP.sub || uP.id || '');
         const nidP = String(uP.numeric_id || '');
-        const meP = partsP.find((p: any) => String(p.user_id) === uidP || String(p.user_id) === nidP);
+        const meP = partsP.find((p: ChatParticipant) => String(p.user_id) === uidP || String(p.user_id) === nidP);
         const chatP = db.getChatById(String(chatId)) as any;
         const isOwnerP = String(meP?.role) === 'owner' || String(meP?.role) === 'admin' || (!!chatP?.owner_id && (String(chatP.owner_id) === uidP || String(chatP.owner_id) === nidP));
         const removingSelf = !!targetP && !!targetP.user_id && (String(targetP.user_id) === uidP || String(targetP.user_id) === nidP);
         let removingOwnAgent = false;
         if (agentId) {
           try {
-            const myAgent = (db as any).getAgentByUserId(uidP) || (nidP ? (db as any).getAgentByUserId(nidP) : null);
+            const myAgent = db.getAgentByUserId(uidP) || (nidP ? db.getAgentByUserId(nidP) : null);
             removingOwnAgent = !!myAgent && String(myAgent.id) === String(agentId);
           } catch { removingOwnAgent = false; }
         }
@@ -451,11 +452,11 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       if (!fromUserId) {
         try {
           const p0 = db.getChatParticipants(chatId);
-          const me = p0.find((p: any) => {
-            const pid = String((p as any).userId ?? (p as any).user_id ?? '');
-            return pid && pid !== 'null' && pid !== 'undefined' && !(p as any).agent_id && !isXlanAlias(pid);
+          const me = p0.find((p: ChatParticipant) => {
+            const pid = String(p.userId ?? p.user_id ?? '');
+            return pid && pid !== 'null' && pid !== 'undefined' && !p.agent_id && !isXlanAlias(pid);
           });
-          if (me) fromUserId = String((me as any).userId ?? (me as any).user_id);
+          if (me) fromUserId = String(me.userId ?? me.user_id);
         } catch { /* 会话不存在时留给后续 400 */ }
       }
       // P0-2 修复: 身份伪造防护 — 校验 fromUserId 是否为 JWT 持有者
@@ -479,7 +480,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       const sidSf = String(jwtUser4?.sid || '');
       const isLocalAutoSf = sidSf === 'admin-auto' || sidSf === 'admin-token' || sidSf === 'platform-admin' || jwtUserId4 === 'admin';
       if (jwtUserId4 && !isLocalAutoSf) {
-        const isMember = parts.some((p: any) => String(p.user_id) === jwtUserId4 || String(p.user_id) === jwtNumericId4);
+        const isMember = parts.some((p: ChatParticipant) => String(p.user_id) === jwtUserId4 || String(p.user_id) === jwtNumericId4);
         if (!isMember) {
           return res.status(403).json({ error: '无权向此聊天发送消息' });
         }
@@ -491,15 +492,15 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       // → 走 localFriend 分支回 local:true，消息永远出不了本机（跨网私聊静默失败）。
       // 现在：xlan 别名参与者优先（它就是真正的跨实例对方），其余情况保持原逻辑。
       const fromIdsSf = [String(fromUserId), jwtNumericId4, jwtUserId4].filter(Boolean);
-      const isUsablePart = (p: any) => {
-        const pid = String((p as any).userId ?? (p as any).user_id ?? '');
-        return pid && pid !== 'null' && pid !== 'undefined' && !fromIdsSf.includes(pid) && !(p as any).agent_id;
+      const isUsablePart = (p: ChatParticipant) => {
+        const pid = String(p.userId ?? p.user_id ?? '');
+        return pid && pid !== 'null' && pid !== 'undefined' && !fromIdsSf.includes(pid) && !p.agent_id;
       };
-      const xlanParts = parts.filter((p: any) => isUsablePart(p) && isXlanAlias(String((p as any).userId ?? (p as any).user_id ?? '')));
+      const xlanParts = parts.filter((p: ChatParticipant) => isUsablePart(p) && isXlanAlias(String(p.userId ?? p.user_id ?? '')));
       const friendParticipant = xlanParts[0] || parts.find(isUsablePart);
       if (!friendParticipant) return res.status(400).json({ error: '无法确定好友' });
 
-      const friendUserId = String((friendParticipant as any).userId ?? (friendParticipant as any).user_id);
+      const friendUserId = String(friendParticipant.userId ?? friendParticipant.user_id);
       // S5 修复：LAN 加好友先写 remote-{numericId} 占位行（lan-social.sendFriendRequest），
       // 此前 Number('remote-10000')=NaN → 本地匹配恒假 → 拿 numericId=NaN 查 Mesh 恒 404。
       // 现在解析占位符得到真实 numericId，并尽量解析出远端真实 userId。
@@ -573,7 +574,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       if (_acctHub && /^(https?:|off$)/i.test(_acctHub) && !/^(off|none|disabled|false|0)$/i.test(_acctHub)) {
         try {
           const _hubBase = _acctHub.replace(/\/+$/, '');
-          const _hubTok = String((req as any).headers?.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(process.env.LINGXI_TOKEN || '');
+          const _hubTok = String(req.headers?.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(process.env.LINGXI_TOKEN || '');
           const _r = await fetch(`${_hubBase}/api/chats/${encodeURIComponent(chatId)}/send-friend`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...(_hubTok ? { Authorization: `Bearer ${_hubTok}` } : {}) },
@@ -678,8 +679,8 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       const chatId = String(req.params.id || '');
       const memberId = decodeURIComponent(String(req.params.memberId || ''));
       if (!memberId) return res.status(400).json({ error: 'memberId 必填' });
-      const parts = (db.getChatParticipants(chatId) || []) as any[];
-      const looksLikeAgent = /^agent-/i.test(memberId) || parts.some((p: any) => String(p.agent_id) === memberId);
+      const parts = (db.getChatParticipants(chatId) || []);
+      const looksLikeAgent = /^agent-/i.test(memberId) || parts.some((p: ChatParticipant) => String(p.agent_id) === memberId);
       const out = removeChatMemberCore(req, chatId, looksLikeAgent ? { agentId: memberId } : { userId: memberId, id: memberId });
       if (out.status !== 200) return res.status(out.status).json(out.body);
       const participants = db.getChatParticipants(chatId);
@@ -697,13 +698,13 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       const u = (req as any).user || {};
       const uid = String(u.sub || u.id || '');
       const nid = String(u.numeric_id || '');
-      const parts = (db.getChatParticipants(chatId) || []) as any[];
+      const parts = (db.getChatParticipants(chatId) || []);
       const meIds = [uid, nid].filter(Boolean).map(String);
-      const me = parts.find((p: any) => meIds.includes(String(p.user_id)) && !p.agent_id);
+      const me = parts.find((p: ChatParticipant) => meIds.includes(String(p.user_id)) && !p.agent_id);
       if (!me) return res.status(404).json({ error: '你不在该群聊中' });
       const own = chatOwnerInfo(req, chatId);
       if (own.isOwner) {
-        const others = parts.filter((p: any) => !p.agent_id && !meIds.includes(String(p.user_id)));
+        const others = parts.filter((p: ChatParticipant) => !p.agent_id && !meIds.includes(String(p.user_id)));
         if (others.length > 0) {
           const heir = String(others[0].user_id);
           try {
@@ -786,7 +787,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
       const myAI = myAgent ? [{ id: myAgent.id, displayName: myAgent.display_name || myAgent.displayName, type: 'my-ai' }] : [];
       const all = [...friends.map((f: any) => ({ id: f.friendId, displayName: f.friendName, type: 'friend' })), ...friendAgents, ...myAI];
       const existing = db.getChatParticipants(chatId);
-      const existingIds = new Set(existing.map((p: any) => p.user_id || p.agent_id));
+      const existingIds = new Set(existing.map((p: ChatParticipant) => p.user_id || p.agent_id));
       const available = all.filter((m: any) => !existingIds.has(m.id));
       res.json({ ok: true, members: available });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
@@ -801,7 +802,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
     const isLocalAutoM = sidM === 'admin-auto' || sidM === 'admin-token' || sidM === 'platform-admin' || uidM === 'admin';
     const isAdminM = (jwtUserM?.roles || []).includes('admin');
     const partsM = db.getChatParticipants(req.params.id as string) || [];
-    if (!isLocalAutoM && !isAdminM && !partsM.some((p: any) => String(p.user_id) === uidM || String(p.agent_id) === uidM)) {
+    if (!isLocalAutoM && !isAdminM && !partsM.some((p: ChatParticipant) => String(p.user_id) === uidM || String(p.agent_id) === uidM)) {
       return res.status(403).json({ error: '无权读取此会话模式' });
     }
     const mode = getChatMode(req.params.id as string);
@@ -817,7 +818,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
     const isLocalAutoM = sidM === 'admin-auto' || sidM === 'admin-token' || sidM === 'platform-admin' || uidM === 'admin';
     const isAdminM = (jwtUserM?.roles || []).includes('admin');
     const partsM = db.getChatParticipants(req.params.id as string) || [];
-    if (!isLocalAutoM && !isAdminM && !partsM.some((p: any) => String(p.user_id) === uidM || String(p.agent_id) === uidM)) {
+    if (!isLocalAutoM && !isAdminM && !partsM.some((p: ChatParticipant) => String(p.user_id) === uidM || String(p.agent_id) === uidM)) {
       return res.status(403).json({ error: '无权修改此会话模式' });
     }
       const { mode } = req.body || {};

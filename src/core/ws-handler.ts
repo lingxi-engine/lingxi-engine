@@ -1,11 +1,11 @@
 import type { WebSocket } from "ws";
 import { canUseAgent, canUseAgentRemote, grantDeniedMessage } from '../routes/agent-grants.js';
+import { getChatParticipants, getChatById } from '../storage/db.js';
 import { dispatchDebateSummary, dispatchRoundtableNext, dispatchVoteSummary, dispatchBrainstormNext } from "./chat-modes.js";
 import { Orchestrator, ORCHESTRATOR_DEFAULT_TIMEOUT_MS, type TaskNode } from "./orchestrator.js";
 import type { MessageRouter } from "./router.js";
 import type { SubAgentManager } from "./subagent-manager.js";
 import { steerManager } from "./steer.js";
-import { getDB, getChatParticipants, getChatById } from '../storage/db.js';
 
 // === 长任务状态追踪（支持断点续做）===
 interface TaskPlan {
@@ -75,7 +75,7 @@ export function getWsAuthContext(ws: WebSocket | undefined): WSAuthContext | nul
 
 function wsIdentityCandidates(ctx: WSAuthContext, userIdHint?: string): string[] {
   const out = new Set<string>();
-  const push = (v: any) => { const s = String(v ?? '').trim(); if (s && s !== 'null' && s !== 'undefined') out.add(s); };
+  const push = (v: unknown) => { const s = String(v ?? '').trim(); if (s && s !== 'null' && s !== 'undefined') out.add(s); };
   push(ctx.clientId);
   if (ctx.clientId) push(String(ctx.clientId).replace(/^user-/, ''));
   push(ctx.numericId);
@@ -91,7 +91,7 @@ export function canAccessChat(
   ws: WebSocket | undefined,
   chatId: string | undefined,
   userIdHint?: string,
-  opts?: { write?: boolean }
+  _opts?: { write?: boolean }
 ): { allowed: boolean; reason?: string } {
   if (!chatId) return { allowed: false, reason: 'chatId 缺失' };
   const ctx = getWsAuthContext(ws);
@@ -108,8 +108,8 @@ export function canAccessChat(
     // DB class 上 → 运行时恒为 undefined → members 恒为空数组 → 恒定命中下面的
     // empty-chat 放行分支，整套 WS 会话访问控制等于没写。
     // 改为直接调用 storage/db.js 导出的模块函数（唯一可靠来源）。
-    const rows: any[] = (getChatParticipants(chatId) as any) || [];
-    members = rows.map((p: any) => String(p?.userId ?? p?.user_id ?? ''));
+    const rows = (getChatParticipants(chatId) || []) as Array<{ userId?: string; user_id?: string }>;
+    members = rows.map((p) => String(p?.userId ?? p?.user_id ?? ''));
   } catch {
     // 取不到成员表时宁可不误伤（此处失败意味着 DB 未就绪，而非越权）
     return { allowed: true, reason: 'member-lookup-failed' };
@@ -120,7 +120,7 @@ export function canAccessChat(
     // 会话登记了 owner 而调用方不是 owner → 拒绝（防「无参与者的孤儿会话被任意登录用户订阅」）。
     // 无 owner / 会话记录尚未落库（新建会话竞态）→ 放行，避免打死既有功能。
     try {
-      const chat: any = getChatById(chatId);
+      const chat = getChatById(chatId);
       const owner = chat && (chat.owner_id ?? chat.ownerId);
       if (owner && !wsIdentityCandidates(ctx, userIdHint).includes(String(owner))) {
         return { allowed: false, reason: 'not-chat-owner' };
@@ -133,7 +133,7 @@ export function canAccessChat(
   return { allowed: false, reason: 'not-a-participant' };
 }
 
-function denyChatAccess(ws: WebSocket | undefined, chatId: any, reason?: string): void {
+function denyChatAccess(ws: WebSocket | undefined, chatId: string | undefined, reason?: string): void {
   if (!ws) return;
   try {
     ws.send(JSON.stringify({
@@ -998,7 +998,7 @@ async function triggerAgentReply(
   // [STOP-RESET] 单一出口：agent.streaming.start / end 必须严格成对广播。
   //   正常结束 / 用户主动停止 / 请求异常 三条路径都只能从这里发一次 end（幂等）
   let endEmitted = false;
-  const emitStreamingEnd = (extra: Record<string, any> = {}) => {
+  const emitStreamingEnd = (extra: Record<string, unknown> = {}) => {
     if (endEmitted) return;
     endEmitted = true;
     broadcast({ type: 'agent.streaming.end', chatId, from: agentSenderId, msgId, ...extra });

@@ -73,7 +73,7 @@ import * as zlib from 'zlib';
 import express from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
-import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, userIdVariants, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, deleteLanGroup, removeLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions, upsertLanRemoteIdentity, getFriendshipByPair, getLanGroup, getUserPrivacySettings, setUserPrivacySettings, saveLanGroupInvite, getLanGroupInviteByGroup } from './src/storage/db.js';
+import { initDB, getDB, closeDB, DB, startAutoSave, saveToDisk, initNumericIdSeq, cleanupExpiredTokens, nextNumericId, userIdVariants, syncAgentToPrivateChats, getFriendshipById, withdrawFriendRequest, deleteAgent as deleteAgentRow, createLanGroup, addLanGroupMember, getLanGroupMembers, updateUserPassword as dbUpdateUserPassword, revokeUserSessions as dbRevokeUserSessions, upsertLanRemoteIdentity, getFriendshipByPair, getLanGroup, getUserPrivacySettings, setUserPrivacySettings, saveLanGroupInvite, getLanGroupInviteByGroup } from './src/storage/db.js';
 // FIX-BACKUP(2026-12-08): 备份实现位于 src/storage/backup.ts（此前从未被 import，
 // 导致 (db as any).exportBackup() 运行时必然 TypeError → /api/export/backup 100% 报 500，
 // 而 backup-roundtrip.test.ts 直接 import 该死文件，测试全绿、缺陷长期隐身）。
@@ -171,8 +171,8 @@ import * as auth from './src/auth/index.js';
 import { registrationOpen, registrationClosedReply } from './src/auth/registration-gate.js';
 // v2.0.50 官网账号中心：唯一账号由灵犀官网统一分配（LINGXI_ACCOUNT_HUB 配置后生效）
 import { accountHubEnabled, hubRegister, hubLogin, hubLoginByNumericId, mirrorHubUser, persistHubBinding, findLocalMirror, hubUserToken, hubSearchUsers, hubUserByNumericId, hubUserByEmail, hubFriendRequest, hubFriendList, hubFriendRequests, hubFriendRespond, hubFriendDelete } from './src/auth/account-hub.js';
+import { identityCandidates, isMemberOf } from './src/auth/identity.js';
 import { issueWsTicket, consumeWsTicket, WS_TICKET_TTL_MS } from './src/auth/ws-ticket.js';
-import { identityCandidates, isMemberOf, primaryIdentity } from './src/auth/identity.js';
 import { initGoalTrackerTable, GoalTracker, type ProjectGoal } from './src/core/goal-tracker.js';
 // 2026-12-21 追平项 4：把「目标闭环自治执行引擎 v2.0」接进生产。
 // 之前 goal-executor / context-roller / task-store / watchdog 全是 NOT-WIRED（零引用），
@@ -1809,7 +1809,7 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         if (!raw) return [];
         const out = new Set<string>([raw]);
         if (/^user-/i.test(raw)) out.add(raw.slice(5)); else out.add(`user-${raw}`);
-        try { for (const x of userIdVariants(raw)) out.add(String(x)); } catch (_e) {}
+        try { for (const x of userIdVariants(raw)) out.add(String(x)); } catch {}
         return Array.from(out);
       };
       let userId = String(bodyUserId ?? '').trim();
@@ -2185,7 +2185,6 @@ app.use('/uploads', (req: any, res: any, next: any) => {
       // same-instance-social.safeChatId），刚加上的好友点进去看消息恒定 403。
       // 统一走 identityCandidates()：「我是谁」= 内部 ID + 数字 ID 全集。
       const uidList = identityCandidates(jwtUser, req.query.clientId);
-      const uid = uidList[0] || '';
       const isAdmin = (jwtUser?.roles || []).includes('admin');
       const aliasIds: string[] = [chatId];
       if (/^langroup-/.test(chatId) && !/-(human|agents)$/.test(chatId)) {

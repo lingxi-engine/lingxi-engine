@@ -27,6 +27,9 @@ export interface ChatParticipant {
   userId?: string;
   agentId?: string;
   agent_id?: string;
+  id?: string;
+  user_id?: string;
+  chat_id?: string;
   role: 'owner' | 'admin' | 'member' | 'viewer' | 'agent';
 }
 

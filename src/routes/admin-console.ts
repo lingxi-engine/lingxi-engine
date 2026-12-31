@@ -9,9 +9,6 @@
  *    该顺序由 src/tests/route-mount-contracts.test.ts 锁定；不要在这里重复挂守卫。
  */
 import type { Express } from 'express';
-import { getDB, createInviteCode, listInviteCodes } from '../storage/db.js';
-import { UsageTracker } from '../core/usage-tracker.js';
-import { addAuditLog, type InboxManager } from '../core/inbox.js';
 import { recordAudit, listAudit, actorFromReq } from '../core/audit-log.js';
 import {
   getAllTemplates,
@@ -24,6 +21,9 @@ import {
   isValidTemplateMode,
   isValidTemplatePhase,
 } from '../core/chat-mode-templates.js';
+import { addAuditLog, type InboxManager } from '../core/inbox.js';
+import { UsageTracker } from '../core/usage-tracker.js';
+import { getDB, createInviteCode, listInviteCodes } from '../storage/db.js';
 
 export interface AdminConsoleContext {
   /** main() 里创建的收件箱管理器；模板重置时往用户收件箱写一条可见审计 */

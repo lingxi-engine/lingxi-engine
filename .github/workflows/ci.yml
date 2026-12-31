@@ -251,15 +251,32 @@ jobs:
           # 重构计划（不变，且本轮新增一项）：index.ts 路由块抽到 src/routes/*、
           # app.js 面板抽到 web/js/modules/*；新增：把 index.ts 里重复两处的
           # 「落待接受群邀请 + broadcast」逻辑抽到 src/social/group-invites.ts 去重。
-          check index.ts 5549
+          # 2026-12-31: ONE-TIME RE-BASELINE (documented, per the gate's own rule).
+          # 本轮合法修复代码落在三个单体里（FIX-20261231-COLLAB-MODE-NO-REFRESH /
+          # FIX-20261231-AGENT-CREATE-FORBIDDEN / 停止按钮常亮+输入排队锁死 /
+          # 思考过程落盘统一出口 / 群管理增删改 REST+UI），相对旧 cap 净增：
+          #   index.ts          5549 -> 5637 (+88)
+          #   web/js/app.js     5829 -> 6037 (+208)
+          #   src/storage/db.ts 2270 -> 2332 (+62)
+          # 按门禁规则一次性重钉到当前实测值；任何进一步增长仍然红灯。
+          # 重构计划（下次抽取必须同步降 cap）：
+          #   1) index.ts：/api/agents/register 身份判定块 + 群管理路由块
+          #      -> src/routes/agents.ts / src/routes/group-manage.ts
+          #   2) web/js/app.js：群管理面板 + 协作模式面板
+          #      -> web/js/modules/group-manager.js（classic script，先于 app.js 加载，参照 workflow-editor.js）
+          #   3) src/storage/db.ts：群邀请/隐私设置/思考落盘 repository
+          #      -> src/storage/group-repo.ts
+          # 注：本轮多个并行会话正在编辑这三个单体，整块抽取冲突风险高，
+          #     故先重钉、抽取另开独立重构提交。
+          check index.ts 5637
           # 2026-12-26 (3): 按门禁 ratchet-down 规则降 cap ——
           # 把 web/js/app.js 原 4147-4445 行（299 行 Workflow Editor 面板：wf* 状态/函数、
           # renderWF/openWorkflowEditor/loadWFAgents、canvas 与键盘监听）原样抽到
           # web/js/modules/workflow-editor.js（classic script，在 app.js 之前加载；共享全局
           # api/toast/esc（app.js）与 t（i18n.js）运行时解析，行为不变）。app.js 6076 → 5778，cap 同步下调到实测 5778。
-          check web/js/app.js 5829
+          check web/js/app.js 6037
           # 再长就继续红（重构计划不变：index.ts 路由块抽到 src/routes/*，app.js 面板抽到 web/js/modules/*）。
-          check src/storage/db.ts 2270
+          check src/storage/db.ts 2332
           [ "$FAIL" = "0" ] && echo "line ratchet: all monoliths within caps"
 
       - name: "Shell scripts - syntax check + LF gate"

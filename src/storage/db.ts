@@ -374,7 +374,7 @@ function makeRawCompat() {
   return raw;
 }
 
-const _dbLiteral: any = {
+const _dbLiteral = {
   get raw() { return makeRawCompat(); },
   exec: (sql: string, params?: any[]): { columns: string[]; values: any[][] }[] => {
     if (!_db) return [];
@@ -485,32 +485,32 @@ const _dbLiteral: any = {
 // 未知成员自动回落到本模块的同名导出函数 → getDB() 与 new DB() 行为等价，
 // 「唯一真相 = db.ts 的导出函数」。新增函数无需再往两套门面各写一遍。
 // ────────────────────────────────────────────────────────────────────────
-export const db: any = new Proxy(_dbLiteral, {
-  get(target: any, prop: string | symbol) {
-    if (typeof prop === 'string' && prop in target) return target[prop];
-    if (prop === 'raw') return typeof makeRawCompat === 'function' ? makeRawCompat() : (target as any).raw;
+// 门面类型 = 字面量自有成员 + 本模块全部导出函数；用真实类型替代 any，动态边界收敛在 Proxy handler 内部。
+export const db = new Proxy(_dbLiteral, {
+  get(target: typeof _dbLiteral, prop: string | symbol) {
+    if (typeof prop === 'string' && prop in target) return (target as Record<string, unknown>)[prop];
+    if (prop === 'raw') return typeof makeRawCompat === 'function' ? makeRawCompat() : (target as Record<string, unknown>).raw;
     if (typeof prop === 'string') {
-      const fn = (__dbSelf as any)[prop];
-      if (typeof fn === 'function') return (...args: any[]) => fn(...args);
+      const fn = (__dbSelf as Record<string, unknown>)[prop];
+      if (typeof fn === 'function') return (...args: unknown[]) => (fn as (...a: unknown[]) => unknown)(...args);
       if (fn !== undefined) return fn;
     }
     return undefined;
   },
-  has(target: any, prop: string | symbol) {
-    if (prop in target) return true;
-    return typeof prop === 'string' && prop in (__dbSelf as any);
+  has(target: typeof _dbLiteral, prop: string | symbol) {
+    return prop in target || (typeof prop === 'string' && prop in __dbSelf);
   },
-  ownKeys(target: any) {
-    return Array.from(new Set([...Reflect.ownKeys(target), ...Object.keys(__dbSelf as any)]));
+  ownKeys(target: typeof _dbLiteral) {
+    return Array.from(new Set([...Reflect.ownKeys(target), ...Object.keys(__dbSelf)]));
   },
-  getOwnPropertyDescriptor(target: any, prop: string | symbol) {
+  getOwnPropertyDescriptor(target: typeof _dbLiteral, prop: string | symbol) {
     if (prop in target) return Reflect.getOwnPropertyDescriptor(target, prop);
-    if (typeof prop === 'string' && prop in (__dbSelf as any)) {
-      return { configurable: true, enumerable: false, value: (__dbSelf as any)[prop] };
+    if (typeof prop === 'string' && prop in __dbSelf) {
+      return { configurable: true, enumerable: false, value: (__dbSelf as Record<string, unknown>)[prop] };
     }
     return undefined;
   },
-});
+}) as typeof _dbLiteral & typeof __dbSelf;
 
 // 兼容旧代码的 DB 类
 export class DB {
