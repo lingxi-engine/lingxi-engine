@@ -1097,9 +1097,19 @@ export class AIHub {
 
   /**
    * Provider 级故障转移候选：同模型、排除故障 provider、跳过熔断中的备胎
-   * 与 feature/add-ci 的"跨模型降级"版不同——verify-failover 场景6 契约
+   * 与 feature/add-ci 的"跨模型降级"版不同——probe-failover 场景6 契约
    * 要求未知模型返回空候选，故只做严格同模型匹配。
    */
+  /**
+   * v2.0.62: 健康缓存键按 provider+model 作用域。
+   * 旧版以裸模型名为键：A 家 402/5xx 会把「同名模型」整体标不健康，
+   * 导致 B 家备胎在 getFailoverCandidates 里被连坐跳过 —— 故障转移形同虚设
+   * （probe-failover 场景1 实测复现）。熔断器/黑名单仍按模型名，语义不变。
+   */
+  private healthKey(providerId: string | undefined, model: string): string {
+    return `${providerId || '?'}/${model}`;
+  }
+
   getFailoverCandidates(model: string, failedBaseUrl?: string, failedClient?: OpenAI): { client: OpenAI; resolvedModel: string }[] {
     const candidates: { client: OpenAI; resolvedModel: string }[] = [];
     const stripped = this.normalizeModelName(model);
@@ -1113,7 +1123,7 @@ export class AIHub {
         console.log(`[AI Hub] 故障转移候选 ${pid} 熔断器开启中，跳过`);
         continue;
       }
-      if (this.modelHealth.isUnhealthy(matched)) {
+      if (this.modelHealth.isUnhealthy(this.healthKey(pid, matched))) {
         console.log(`[AI Hub] 故障转移候选 ${pid}/${matched} 健康缓存标记不健康，跳过`);
         continue;
       }
@@ -1129,7 +1139,7 @@ export class AIHub {
    * 只做「同模型不同 provider」匹配 —— deepseek-flash 只有 deepseek 一个 provider，
    * 它一 402 就全站哑火，没有任何备胎。这里提供「换模型」的第二梯队。
    *
-   * 注意：不从 getFailoverCandidates 内部返回，避免破坏 verify-failover 场景6
+   * 注意：不从 getFailoverCandidates 内部返回，避免破坏 probe-failover 场景6
    * （未知模型必须返回空候选）的契约；由调用方在同模型备胎用尽后显式追加。
    *
    * 过滤：同一 client 排除、熔断中排除、健康缓存标不健康排除、永久黑名单排除、
@@ -1149,7 +1159,7 @@ export class AIHub {
         if (m === excludedModel || nm === excluded) continue;
         if (NON_CHAT.test(m)) continue;
         if (this.isModelBlacklisted(m)) continue;
-        if (this.modelHealth.isUnhealthy(m)) continue;
+        if (this.modelHealth.isUnhealthy(this.healthKey(pid, m))) continue;
         const cbState = this.circuitBreaker.get(m);
         if (cbState && cbState.failures >= this.CB_THRESHOLD && (Date.now() - cbState.lastFail) < this.CB_COOLDOWN) continue;
         out.push({ client: entry.client, resolvedModel: m });
@@ -1236,6 +1246,7 @@ export class AIHub {
     return probeModelHealth(resolved.client, resolved.resolvedModel, {
       timeoutMs,
       cache: this.modelHealth,
+      cacheKey: this.healthKey(resolved.providerId, resolved.resolvedModel),
     });
   }
   
@@ -1303,6 +1314,8 @@ export class AIHub {
 
     // P1-7: 熔断器检查 — 连续失败过多时快速失败
     const cbKey = resolvedModel;
+    // v2.0.62: 健康标记按 provider 作用域（cbKey 仍供熔断器/黑名单按模型名使用）
+    const healthKeyId = this.healthKey(result.providerId, resolvedModel);
     // v2.0.46: 健康缓存快速失败 —— 近期探针/超时标记不健康的模型立即报错，
     // 避免对「目录在列但推理无响应」的幽灵模型干等客户端超时（调用方可走备胎接管）
     // 2026-12-17 FIX: 显式指定模型也要过持久黑名单 —— 402/403/404/410 这类失效模型被拉黑后，
@@ -1313,7 +1326,7 @@ export class AIHub {
       const why = bl ? `HTTP ${bl.status} ${String(bl.reason || '').slice(0, 120)}` : '已拉黑';
       throw new Error(`模型已停用: ${cbKey}（${why}）。请换用其他模型，或在后台「模型黑名单」里解除后重试`);
     }
-    const healthMark = this.modelHealth.getMark(cbKey);
+    const healthMark = this.modelHealth.getMark(healthKeyId);
     if (healthMark) {
       const remainS = Math.ceil((healthMark.until - Date.now()) / 1000);
       throw new Error(`模型不健康: ${cbKey}（${healthMark.reason}），${remainS}s 内自动排除，请改用备用模型或稍后重试`);
@@ -1352,7 +1365,7 @@ export class AIHub {
         const choice = response.choices[0];
         // P1-7: 成功 → 重置熔断器
         this.circuitBreaker.delete(cbKey);
-        this.modelHealth.markHealthy(cbKey); // v2.0.46: 成功即恢复健康标记
+        this.modelHealth.markHealthy(healthKeyId); // v2.0.46: 成功即恢复健康标记
         return {
           content: choice.message.content || "",
           usage: response.usage
@@ -1371,11 +1384,11 @@ export class AIHub {
           const st = Number(error?.status) || 0;
           const emsg = String(error?.message || error);
           if (st === 402) {
-            this.modelHealth.markUnhealthy(cbKey, `余额/额度不足: ${emsg.slice(0, 80)}`, 30 * 60_000);
+            this.modelHealth.markUnhealthy(healthKeyId, `余额/额度不足: ${emsg.slice(0, 80)}`, 30 * 60_000);
           } else if (st === 429 && /free-models-per-day|insufficient[_\s](balance|quota)|exceeded your current quota|quota exceeded/i.test(emsg)) {
-            this.modelHealth.markUnhealthy(cbKey, `配额用尽: ${emsg.slice(0, 80)}`, 6 * 3600_000);
+            this.modelHealth.markUnhealthy(healthKeyId, `配额用尽: ${emsg.slice(0, 80)}`, 6 * 3600_000);
           } else if (st >= 500) {
-            this.modelHealth.markUnhealthy(cbKey, `上游 ${st}: ${emsg.slice(0, 60)}`, 3 * 60_000);
+            this.modelHealth.markUnhealthy(healthKeyId, `上游 ${st}: ${emsg.slice(0, 60)}`, 3 * 60_000);
           }
         }
         // P1-2 修复：429 限流是临时错误，不计入熔断器
@@ -1387,7 +1400,7 @@ export class AIHub {
           // v2.0.46: 超时/连接类错误（无 HTTP 状态、纯挂死）首次即标记不健康，
           // TTL 内后续请求与故障转移候选快速排除，不必等熔断器攒满 5 次失败
           if (isTimeoutLikeError(error)) {
-            this.modelHealth.markUnhealthy(cbKey, String(error?.message || error));
+            this.modelHealth.markUnhealthy(healthKeyId, String(error?.message || error));
           }
         }
         // 不可重试的"配置类"错误直接抛（400/401/403/404/410/422）
@@ -1434,7 +1447,7 @@ export class AIHub {
         // （openrouter free-models-per-day，今天 1852 次）。重试毫无意义，直接换备胎。
         if (error.status === 429 && /free-models-per-day|insufficient[_\s](balance|quota)|exceeded your current quota|quota exceeded/i.test(String(error.message || ''))) {
           console.error(`[AI Hub] 429 配额用尽 (${request.model})，立即故障转移`);
-          this.modelHealth.markUnhealthy(cbKey, `配额用尽: ${String(error.message || '').slice(0, 80)}`, 6 * 3600_000);
+          this.modelHealth.markUnhealthy(healthKeyId, `配额用尽: ${String(error.message || '').slice(0, 80)}`, 6 * 3600_000);
           const rescuedByQuota = await tryFailover('配额用尽');
           if (rescuedByQuota) return rescuedByQuota;
           throw new Error(`AI 生成失败(配额用尽且无可用备胎): ${error.message}`);

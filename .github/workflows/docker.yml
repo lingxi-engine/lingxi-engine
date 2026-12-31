@@ -48,20 +48,14 @@ jobs:
 
       - name: Wait for /api/health
         run: |
-          ok=0
-          for i in $(seq 1 40); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3456/api/health || true)
-            echo "attempt $i -> HTTP $code"
-            if [ "$code" = "200" ]; then ok=1; break; fi
-            sleep 3
-          done
-          if [ "$ok" != "1" ]; then
+          # unified liveness probe (zero deps; node is preinstalled on the runner)
+          if ! node scripts/probe-live.mjs health --url http://127.0.0.1:3456 \
+            --retries 39 --retry-delay 3000 --timeout 3000 --json; then
             echo "::error::engine did not become healthy"
             docker logs lingxi-ci || true
             exit 1
           fi
           echo "ENGINE_HEALTHY"
-          curl -s http://127.0.0.1:3456/api/health
 
       - name: Container logs (on failure)
         if: failure()

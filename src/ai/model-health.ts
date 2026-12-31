@@ -100,6 +100,8 @@ export interface ProbeOptions {
   timeoutMs?: number;
   /** 探针结果写入的健康缓存 */
   cache?: ModelHealthCache;
+  /** v2.0.62: 写入缓存用的键（默认=模型名）。hub 传 provider/model 作用域键，避免同名模型跨 provider 连坐 */
+  cacheKey?: string;
   /** 探针失败时标记的 TTL（毫秒），默认走缓存自身默认值 */
   unhealthyTtlMs?: number;
 }
@@ -128,7 +130,7 @@ export async function probeModelHealth(
       { signal: controller.signal as any },
     );
     const latencyMs = Date.now() - start;
-    opts.cache?.markHealthy(model);
+    opts.cache?.markHealthy(opts.cacheKey || model);
     return { healthy: true, latencyMs };
   } catch (err: any) {
     const latencyMs = Date.now() - start;
@@ -143,7 +145,7 @@ export async function probeModelHealth(
     };
     // 429 限流是临时状态：不标记不健康（与熔断器语义一致）
     if (status !== 429) {
-      opts.cache?.markUnhealthy(model, result.error || "probe failed", opts.unhealthyTtlMs);
+      opts.cache?.markUnhealthy(opts.cacheKey || model, result.error || "probe failed", opts.unhealthyTtlMs);
     }
     return result;
   } finally {

@@ -209,7 +209,13 @@ powershell -ExecutionPolicy Bypass -File scripts/publish-site.ps1 -Method scp
 ```bash
 npm run typecheck   # TypeScript 类型检查 (必须通过)
 npm test            # Vitest 单元测试
-npm run verify:deploy  # 部署校验
+npm run verify:deploy  # 部署校验（别名 → probe-live health --expect-local）
+
+# 活体探针统一入口（health/mesh/stream/failover，详见 docs/PROBE-LIVE.md）
+npm run probe:health            # 扫本机实例 /api/health（可加 --json / 端口号）
+npm run probe:mesh              # Mesh 平台 HTTP+WS 健康判定
+npm run probe:failover          # provider 故障转移契约（全 mock，零付费）
+npm run probe:stream            # 真流式验收（需 provider 配置）
 
 # README 数字一致性门禁（工具数/渠道数/沙箱默认值/循环轮数/超时值）
 npx tsx scripts/check-docs.mts

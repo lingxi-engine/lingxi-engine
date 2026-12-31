@@ -159,17 +159,26 @@ describe('AIHub 健康缓存集成', () => {
 
   it('getFailoverCandidates 排除健康缓存标记不健康的模型', () => {
     const hub = hubWithModels(['ghost-model', 'good-model']);
-    hub.modelHealth.markUnhealthy('ghost-model', 'probe timeout');
+    hub.modelHealth.markUnhealthy('test-provider/ghost-model', 'probe timeout');
     const cands = hub.getFailoverCandidates('ghost-model');
     expect(cands.find(c => c.resolvedModel === 'ghost-model')).toBeUndefined();
   });
 
   it('generate 对不健康模型快速失败（不干等客户端超时）', async () => {
     const hub = hubWithModels(['ghost-model']);
-    hub.modelHealth.markUnhealthy('ghost-model', 'probe timeout');
+    hub.modelHealth.markUnhealthy('test-provider/ghost-model', 'probe timeout');
     await expect(
       hub.generate({ model: 'ghost-model', messages: [{ role: 'user', content: 'hi' }] }),
     ).rejects.toThrow(/模型不健康/);
+  });
+
+  it('同模型跨 provider 不连坐：A 家不健康不影响 B 家备胎（v2.0.62）', () => {
+    const hub = new AIHub();
+    hub.addProvider({ id: 'p1', type: 'custom', baseUrl: 'http://a.test/v1', apiKey: 'k', models: ['shared'] } as any);
+    hub.addProvider({ id: 'p2', type: 'custom', baseUrl: 'http://b.test/v1', apiKey: 'k', models: ['shared'] } as any);
+    hub.modelHealth.markUnhealthy('p1/shared', '402 余额不足');
+    const cands = hub.getFailoverCandidates('shared', 'http://a.test/v1');
+    expect(cands.some(c => c.resolvedModel === 'shared')).toBe(true);
   });
 
   it('未标记模型不受影响（候选正常返回）', () => {

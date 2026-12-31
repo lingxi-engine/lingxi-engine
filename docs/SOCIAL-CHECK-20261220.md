@@ -4,7 +4,7 @@
 官网 www.lingxi-engine.com：域名当前解析不到（不可访问），且官网按 `HUB_ONLY=1` 部署，社交 API 在官网模式下直接 404。
 本核查脚本：
 - `scripts/probe-social-routes.mjs`  只读路由探针（17 项）
-- `scripts/probe-ports.mjs`          扫本机还开着哪些实例
+- `scripts/probe-live.mjs health`    扫本机还开着哪些实例（旧 probe-ports.mjs 保留为别名壳）
 - `scripts/kill-test-instances.mjs`  清理残留测试实例（保留 3456）
 - `scripts/e2e-dual-instance.mjs`    双实例跨机全链路（自起自停）
 - `scripts/e2e-friend-ai-grant.mjs`  同实例「好友 AI 授权」全链路

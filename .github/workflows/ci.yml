@@ -36,15 +36,14 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
       - name: Failover live probe (opt-in)
-        # v2.0.45: this probe makes REAL paid AI calls. It failed CI with HTTP 402
-        # (Insufficient Balance) — a billing state, not a code regression. Live
-        # probes must never gate CI on account balance, so this step is opt-in:
+        # v2.0.62: consolidated into scripts/probe-live.mjs failover (scripts/lib/probe-failover.ts).
+        # The probe is fully mock-based (zero paid calls, zero network); the old
+        # "REAL paid AI calls" comment was stale. Kept opt-in for compatibility:
         # set repository variable LIVE_FAILOVER_TEST=true to run it manually.
-        # Deterministic failover coverage lives in the vitest suite below.
         if: ${{ vars.LIVE_FAILOVER_TEST == 'true' }}
         run: |
           if grep -q "getFailoverCandidates" src/ai/hub.ts; then
-            npx tsx tests/verify-failover.ts
+            node scripts/probe-live.mjs failover
           else
             echo "::notice::hub.ts has no failover implementation yet; skipping"
           fi
