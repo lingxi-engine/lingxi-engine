@@ -68,6 +68,7 @@ afterAll(() => {
 });
 
 describe('群协作模式：建群→入伙→默认free→设roundtable→持久化', () => {
+  // assert 1
   it('建群返回 ok 且 owner_id 记录创建者', async () => {
     currentUser = ALICE;
     const r = await request(app).post('/api/chats').send({ id: GID, type: 'group', name: '运行时协作群' });
@@ -78,6 +79,7 @@ describe('群协作模式：建群→入伙→默认free→设roundtable→持�
     expect(String(chat.owner_id)).toBe('40001');
   });
 
+  // assert 2
   it('创建者自助入伙 owner 成功（空会话首次加入允许）', async () => {
     currentUser = ALICE;
     const r = await request(app).post('/api/participants').send({ id: 'p-' + GID + '-creator', chatId: GID, userId: '40001', role: 'owner' });
@@ -87,6 +89,7 @@ describe('群协作模式：建群→入伙→默认free→设roundtable→持�
     expect(parts.some((p: any) => String(p.user_id) === '40001' && String(p.role) === 'owner')).toBe(true);
   });
 
+  // assert 3
   it('新群默认协作模式 free', async () => {
     currentUser = ALICE;
     const r = await request(app).get('/api/chats/' + GID + '/mode');
@@ -94,6 +97,7 @@ describe('群协作模式：建群→入伙→默认free→设roundtable→持�
     expect(r.body.mode).toBe('free');
   });
 
+  // assert 4
   it('群主设 roundtable 成功且持久化读回', async () => {
     currentUser = ALICE;
     const set = await request(app).post('/api/chats/' + GID + '/mode').send({ mode: 'roundtable' });
@@ -104,6 +108,7 @@ describe('群协作模式：建群→入伙→默认free→设roundtable→持�
     expect(get.body.mode).toBe('roundtable');
   });
 
+  // assert 5
   it('非法模式被拒 400', async () => {
     currentUser = ALICE;
     const r = await request(app).post('/api/chats/' + GID + '/mode').send({ mode: 'not-a-mode' });
@@ -112,6 +117,7 @@ describe('群协作模式：建群→入伙→默认free→设roundtable→持�
 });
 
 describe('available-members：userId 可选 + 三类候选 + 排除已入群 + 默认置灰', () => {
+  // assert 6
   it('群主拉好友 bob 进群 ok', async () => {
     currentUser = ALICE;
     const r = await request(app).post('/api/chats/' + GID + '/members').send({ userId: '40002' });
@@ -119,6 +125,7 @@ describe('available-members：userId 可选 + 三类候选 + 排除已入群 + �
     expect(r.body.ok).toBe(true);
   });
 
+  // assert 7
   it('不传 userId → 200（核心修复：此前必 400 userId 必填）', async () => {
     currentUser = ALICE;
     const r = await request(app).get('/api/chats/' + GID + '/available-members');
@@ -127,6 +134,7 @@ describe('available-members：userId 可选 + 三类候选 + 排除已入群 + �
     expect(Array.isArray(r.body.members)).toBe(true);
   });
 
+  // assert 8
   it('显式传本人 userId → 200', async () => {
     currentUser = ALICE;
     const r = await request(app).get('/api/chats/' + GID + '/available-members?userId=40001');
@@ -134,12 +142,14 @@ describe('available-members：userId 可选 + 三类候选 + 排除已入群 + �
     expect(r.body.ok).toBe(true);
   });
 
+  // assert 9
   it('冒用他人 userId → 403', async () => {
     currentUser = EVE;
     const r = await request(app).get('/api/chats/' + GID + '/available-members?userId=40001');
     expect(r.status).toBe(403);
   });
 
+  // assert 10
   it('候选含非成员好友 eve(type=friend)、好友AI(type=agent,locked)、自己的AI(type=my-ai)，已入群 bob 被排除', async () => {
     currentUser = ALICE;
     const r = await request(app).get('/api/chats/' + GID + '/available-members');
@@ -154,6 +164,7 @@ describe('available-members：userId 可选 + 三类候选 + 排除已入群 + �
     expect(members.some((m: any) => String(m.id) === '40002')).toBe(false);
   });
 
+  // assert 11
   it('群主加自己的 AI 进群 ok，随后该 AI 从候选中排除', async () => {
     currentUser = ALICE;
     const add = await request(app).post('/api/chats/' + GID + '/members').send({ agentId: 'agent-alice' });
@@ -165,6 +176,7 @@ describe('available-members：userId 可选 + 三类候选 + 排除已入群 + �
 });
 
 describe('群管理权限矩阵', () => {
+  // assert 12
   it('群主改名 ok', async () => {
     currentUser = ALICE;
     const r = await request(app).patch('/api/chats/' + GID + '/name').send({ name: '运行时群改名' });
@@ -172,30 +184,35 @@ describe('群管理权限矩阵', () => {
     expect(r.body.ok).toBe(true);
   });
 
+  // assert 13
   it('非成员 eve 改名 → 403', async () => {
     currentUser = EVE;
     const r = await request(app).patch('/api/chats/' + GID + '/name').send({ name: '恶意改名' });
     expect(r.status).toBe(403);
   });
 
+  // assert 14
   it('普通成员 bob 改名 → 403（群聊仅群主/管理员可改）', async () => {
     currentUser = BOB;
     const r = await request(app).patch('/api/chats/' + GID + '/name').send({ name: '成员改名' });
     expect(r.status).toBe(403);
   });
 
+  // assert 15
   it('非成员 eve 自助加入已有群 → 403', async () => {
     currentUser = EVE;
     const r = await request(app).post('/api/participants').send({ id: 'p-' + GID + '-eve', chatId: GID, userId: '40003' });
     expect(r.status).toBe(403);
   });
 
+  // assert 16
   it('非成员 eve 读模式 → 403', async () => {
     currentUser = EVE;
     const r = await request(app).get('/api/chats/' + GID + '/mode');
     expect(r.status).toBe(403);
   });
 
+  // assert 17
   it('非 owner eve 删群 → 403 且群仍在', async () => {
     currentUser = EVE;
     const r = await request(app).delete('/api/chats/' + GID);
@@ -203,6 +220,7 @@ describe('群管理权限矩阵', () => {
     expect(db.getChatById(GID)).toBeTruthy();
   });
 
+  // assert 18
   it('群主 alice 删群 ok 且落库移除', async () => {
     currentUser = ALICE;
     const r = await request(app).delete('/api/chats/' + GID);
