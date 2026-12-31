@@ -687,7 +687,7 @@ const SHELL_PLATFORM_NOTE = process.platform === 'win32'
 
 const TOOL_SHELL_EXEC: ToolDefinition = {
   name: "shell_exec",
-  description: "Execute a shell command in a sandboxed environment. Returns real exitCode (non-zero = failure), stdout and stderr; the command is force-killed at timeout (default 15000ms) and reported as failure. For slow operations (scp/ssh over WAN, installs, builds) pass a larger timeout explicitly. Remote ssh/scp: always use -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15, quote Windows paths that contain spaces, and split scp and ssh into separate calls so each step is verifiable. Do not re-run an identical failed command without changing something." + SHELL_PLATFORM_NOTE,
+  description: `Execute a shell command in a sandboxed environment. Returns real exitCode (non-zero = failure), stdout and stderr; the command is force-killed at timeout (default 15000ms) and reported as failure. For slow operations (scp/ssh over WAN, installs, builds) pass a larger timeout explicitly. Remote ssh/scp: always use -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15, quote Windows paths that contain spaces, and split scp and ssh into separate calls so each step is verifiable. Do not re-run an identical failed command without changing something.${SHELL_PLATFORM_NOTE}`,
   parameters: {
     type: "object",
     properties: {

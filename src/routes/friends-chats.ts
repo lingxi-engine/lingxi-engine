@@ -115,7 +115,7 @@ export function registerFriendsChatsRoutes(app: Express, deps: FriendsChatsRoute
               if (!raw || raw === 'undefined' || raw === 'null') return [];
               const out = new Set<string>([raw]);
               if (/^user-/i.test(raw)) out.add(raw.slice(5));
-              else out.add('user-' + raw);
+              else out.add(`user-${raw}`);
               try { for (const x of ((db as any).userIdVariants?.(raw) || [])) out.add(String(x)); } catch { /* ignore */ }
               return [...out];
             };

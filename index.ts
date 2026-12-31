@@ -1808,7 +1808,7 @@ void (jwtAuth({ required: false }) as unknown as import('express').RequestHandle
         const raw = String(v ?? '').trim();
         if (!raw) return [];
         const out = new Set<string>([raw]);
-        if (/^user-/i.test(raw)) out.add(raw.slice(5)); else out.add('user-' + raw);
+        if (/^user-/i.test(raw)) out.add(raw.slice(5)); else out.add(`user-${raw}`);
         try { for (const x of userIdVariants(raw)) out.add(String(x)); } catch (_e) {}
         return Array.from(out);
       };

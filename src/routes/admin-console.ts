@@ -107,7 +107,7 @@ export function registerAdminConsoleRoutes(app: Express, ctx: AdminConsoleContex
     try {
       const userId = String(req.params.id);
       if (!userExists(userId)) {
-        return res.status(404).json({ ok: false, error: '用户不存在：' + userId });
+        return res.status(404).json({ ok: false, error: `用户不存在：${userId}` });
       }
       const d = getDB();
       d.run("UPDATE users SET status = 'banned', updated_at = ? WHERE id = ?", [Date.now(), userId]);
@@ -133,7 +133,7 @@ export function registerAdminConsoleRoutes(app: Express, ctx: AdminConsoleContex
     try {
       const userId = String(req.params.id);
       if (!userExists(userId)) {
-        return res.status(404).json({ ok: false, error: '用户不存在：' + userId });
+        return res.status(404).json({ ok: false, error: `用户不存在：${userId}` });
       }
       getDB().run("UPDATE users SET status = 'offline', updated_at = ? WHERE id = ?", [Date.now(), userId]);
       recordAudit({ action: 'user.unban', actor: 'admin-token', target: userId, ip: actorFromReq(req).ip });
