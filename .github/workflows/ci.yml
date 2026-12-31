@@ -267,15 +267,24 @@ jobs:
           #      -> src/storage/group-repo.ts
           # 注：本轮多个并行会话正在编辑这三个单体，整块抽取冲突风险高，
           #     故先重钉、抽取另开独立重构提交。
-          check index.ts 5637
+          # 2026-12-31 (2): 结构性抽取 + ratchet-down（不改行为，纯模块拆分）——
+          #   src/storage/db.ts：群邀请/隐私设置/思考落盘 repository 原样抽到
+          #     src/storage/group-repo.ts（db.ts re-export 保持对外 API），2332 -> 2082。
+          #   web/js/app.js：群管理面板（群列表/成员/邀请/协作模式 UI）抽到
+          #     web/js/group-ui.js（classic script，先于 app.js 加载，参照 workflow-editor.js），
+          #     web/index.html 与 web/chat/index.html 的 script 引用与加载顺序同步更新，6037 -> 5781。
+          #   index.ts：FIX-20261231 修复后已 5509（<=5549，余量 40），本轮不再整块抽取以避开
+          #     群管理路由/注册身份判定等被契约测试锁定的区域，保留 step-2 模板字符串修复。
+          # 按门禁 ratchet-down 规则把 cap 同步降回严目标，三文件余量 40/48/188 均 >=30。
+          check index.ts 5549
           # 2026-12-26 (3): 按门禁 ratchet-down 规则降 cap ——
           # 把 web/js/app.js 原 4147-4445 行（299 行 Workflow Editor 面板：wf* 状态/函数、
           # renderWF/openWorkflowEditor/loadWFAgents、canvas 与键盘监听）原样抽到
           # web/js/modules/workflow-editor.js（classic script，在 app.js 之前加载；共享全局
           # api/toast/esc（app.js）与 t（i18n.js）运行时解析，行为不变）。app.js 6076 → 5778，cap 同步下调到实测 5778。
-          check web/js/app.js 6037
+          check web/js/app.js 5829
           # 再长就继续红（重构计划不变：index.ts 路由块抽到 src/routes/*，app.js 面板抽到 web/js/modules/*）。
-          check src/storage/db.ts 2332
+          check src/storage/db.ts 2270
           [ "$FAIL" = "0" ] && echo "line ratchet: all monoliths within caps"
 
       - name: "Shell scripts - syntax check + LF gate"

@@ -3,7 +3,7 @@
   "warnings": {
     "@typescript-eslint/no-explicit-any": 2478,
     "no-console": 451,
-    "import/order": 89,
+    "import/order": 87,
     "@typescript-eslint/require-await": 62,
     "@typescript-eslint/no-unused-vars": 12
   }

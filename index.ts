@@ -147,14 +147,12 @@ import { SessionManager } from './src/core/session-manager.js';
 import { SubAgentManager } from './src/core/subagent-manager.js';
 import { listLedger, listLedgerDays, findLedger, ledgerStats } from './src/core/subagent-ledger.js';
 import { TelegramAdapter, type TelegramConfig } from './src/channels/telegram.js';
-import { DiscordAdapter } from './src/channels/discord.js';
-import { SlackAdapter } from './src/channels/slack.js';
-import { WeChatAdapter } from './src/channels/wechat.js';
-import { FeishuAdapter } from './src/channels/feishu.js';
-import { QQBotAdapter } from './src/channels/qqbot.js';
-import { WhatsAppAdapter } from './src/channels/whatsapp.js';
-import { SignalAdapter } from './src/channels/signal.js';
-import { IMessageAdapter } from './src/channels/imessage.js';
+import type { SlackAdapter } from './src/channels/slack.js';
+import type { WeChatAdapter } from './src/channels/wechat.js';
+import type { FeishuAdapter } from './src/channels/feishu.js';
+import type { QQBotAdapter } from './src/channels/qqbot.js';
+import type { WhatsAppAdapter } from './src/channels/whatsapp.js';
+import { startChannelAdapter } from './src/channels/start-adapter.js';
 import { ApprovalManager } from './src/core/approval.js';
 import { HookManager } from './src/core/hooks.js';
 import { InboxManager } from './src/core/inbox.js';
@@ -3600,7 +3598,7 @@ app.use('/uploads', (req: any, res: any, next: any) => {
   });
 
   app.post('/api/channels/:id/enable', requireAuth, async (req, res) => {
-    try { channelManager.setEnabled(String(req.params.id), req.body.enabled ?? true); const ch = channelManager.get(String(req.params.id)); if (ch && ch.enabled) await startChannelAdapter(ch); res.json({ ok: true }); }
+    try { channelManager.setEnabled(String(req.params.id), req.body.enabled ?? true); const ch = channelManager.get(String(req.params.id)); if (ch && ch.enabled) await startChannelAdapter(ch, { channelManager, router, manager, db, telegramAdapter }); res.json({ ok: true }); }
     catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
@@ -3699,134 +3697,9 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
-  // ── V5 P5: 启用渠道时自动启动适配器 ──
-  async function startChannelAdapter(ch: any) {
-    if (!ch.enabled) return;
-    try {
-      switch (ch.type) {
-        case 'telegram':
-          if (!telegramAdapter && ch.config.botToken) {
-            const tg = new TelegramAdapter({
-              botToken: ch.config.botToken,
-              enabled: true,
-              requireMention: ch.config.requireMention !== false,
-              defaultUserId: ch.config.defaultUserId || 'user-shen',
-              defaultChatId: ch.config.defaultChatId || 'chat-telegram',
-            }, router, manager, db);
-            if (await tg.start()) channelManager.setAdapter(ch.id, tg);
-          }
-          break;
-        case 'discord':
-          if (!channelManager.getAdapter(ch.id) && ch.config.botToken) {
-            const dc = new DiscordAdapter({
-              botToken: ch.config.botToken,
-              prefix: ch.config.prefix || '!',
-              enabled: true,
-              defaultUserId: ch.config.defaultUserId || 'user-discord',
-              defaultChatId: ch.config.defaultChatId || 'chat-discord',
-            }, router, manager, db);
-            if (await dc.start()) channelManager.setAdapter(ch.id, dc);
-          }
-          break;
-        case 'slack':
-          if (!channelManager.getAdapter(ch.id) && ch.config.botToken) {
-            const sk = new SlackAdapter({
-              botToken: ch.config.botToken,
-              appToken: ch.config.appToken,
-              signingSecret: ch.config.signingSecret,
-              enabled: true,
-              defaultUserId: ch.config.defaultUserId || 'user-slack',
-              defaultChatId: ch.config.defaultChatId || 'chat-slack',
-            }, router, manager, db);
-            if (await sk.start()) channelManager.setAdapter(ch.id, sk);
-          }
-          break;
-        case 'wechat':
-          if (!channelManager.getAdapter(ch.id) && ch.config.appId) {
-            const wx = new WeChatAdapter({
-              mode: ch.config.mode || 'mp',
-              appId: ch.config.appId,
-              appSecret: ch.config.appSecret,
-              token: ch.config.token,
-              encodingAESKey: ch.config.encodingAESKey,
-              enabled: true,
-              defaultUserId: ch.config.defaultUserId || 'user-wechat',
-              defaultChatId: ch.config.defaultChatId || 'chat-wechat',
-            }, router, manager, db);
-            if (await wx.start()) channelManager.setAdapter(ch.id, wx);
-          }
-          break;
-        case 'feishu':
-          if (!channelManager.getAdapter(ch.id) && ch.config.appId) {
-            const fs = new FeishuAdapter({
-              appId: ch.config.appId,
-              appSecret: ch.config.appSecret,
-              verificationToken: ch.config.verificationToken,
-              encryptKey: ch.config.encryptKey,
-              enabled: true,
-              defaultUserId: ch.config.defaultUserId || 'user-feishu',
-              defaultChatId: ch.config.defaultChatId || 'chat-feishu',
-            }, router, manager, db);
-            if (await fs.start()) channelManager.setAdapter(ch.id, fs);
-          }
-          break;
-        case 'qqbot':
-          if (!channelManager.getAdapter(ch.id) && ch.config.appId) {
-            const qq = new QQBotAdapter({
-              appId: ch.config.appId,
-              appSecret: ch.config.appSecret,
-              enabled: true,
-              defaultUserId: ch.config.defaultUserId || 'user-qqbot',
-              defaultChatId: ch.config.defaultChatId || 'chat-qqbot',
-            }, router, manager, db);
-            if (await qq.start()) channelManager.setAdapter(ch.id, qq);
-          }
-          break;
-        case 'whatsapp':
-          if (!channelManager.getAdapter(ch.id) && ch.config.apiToken) {
-            const wa = new WhatsAppAdapter({
-              apiToken: ch.config.apiToken,
-              phoneNumberId: ch.config.phoneNumberId,
-              verifyToken: ch.config.verifyToken,
-              enabled: true,
-              defaultUserId: ch.config.defaultUserId || 'user-whatsapp',
-              defaultChatId: ch.config.defaultChatId || 'chat-whatsapp',
-            }, router, manager, db);
-            if (await wa.start()) channelManager.setAdapter(ch.id, wa);
-          }
-          break;
-        case 'signal':
-          if (!channelManager.getAdapter(ch.id) && ch.config.phoneNumber) {
-            const sg = new SignalAdapter({
-              phoneNumber: ch.config.phoneNumber,
-              signalCliPath: ch.config.signalCliPath,
-              enabled: true,
-              defaultUserId: ch.config.defaultUserId || 'user-signal',
-              defaultChatId: ch.config.defaultChatId || 'chat-signal',
-            }, router, manager, db);
-            if (await sg.start()) channelManager.setAdapter(ch.id, sg);
-          }
-          break;
-        case 'imessage':
-          if (!channelManager.getAdapter(ch.id) && ch.config.appleScript) {
-            const im = new IMessageAdapter({
-              appleScript: ch.config.appleScript,
-              enabled: true,
-              defaultUserId: ch.config.defaultUserId || 'user-imessage',
-              defaultChatId: ch.config.defaultChatId || 'chat-imessage',
-            }, router, manager, db);
-            if (await im.start()) channelManager.setAdapter(ch.id, im);
-          }
-          break;
-      }
-    } catch (err: any) {
-      console.error(`[Channels] 启动 ${ch.type} 失败:`, err.message);
-    }
-  }
-
   // 启动已配置的渠道
   for (const ch of channelManager.getEnabledChannels()) {
-    await startChannelAdapter(ch);
+    await startChannelAdapter(ch, { channelManager, router, manager, db, telegramAdapter });
   }
 
   // ────────────────────────────────────────

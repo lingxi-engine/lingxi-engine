@@ -11,7 +11,9 @@
  *              Do NOT count `tool: <Ident>` refs: that also matches the
  *              TypeScript type annotation `tool: ToolDefinition` and inflates
  *              the count by exactly one.
- *   channels = adapter modules in src/channels, excluding manager.ts
+ *   channels = adapter modules in src/channels, excluding manager.ts and
+ *              start-adapter.ts (bootstrap wiring extracted from index.ts,
+ *              not a message channel).
  *
  * Run: npx tsx scripts/check-docs.mts
  */
@@ -45,8 +47,11 @@ check('tool names are unique (no duplicate registration)', uniqueToolNames.size 
   'names=' + toolNames.length + ' unique=' + uniqueToolNames.size);
 
 // ── channels ──
+// 2026-12-31: start-adapter.ts 是从 index.ts 抽出的「渠道启动接线」模块（实例化
+// 各适配器并挂载 ChannelManager），不是消息渠道本身。与 manager.ts 同理排除，
+// 否则结构性拆分会把渠道数从 9 虚增到 10，误伤 README 一致性门禁。
 const channelFiles = fs.readdirSync(path.join(ROOT, 'src', 'channels'))
-  .filter(f => f.endsWith('.ts') && !f.includes('.bak') && f !== 'manager.ts');
+  .filter(f => f.endsWith('.ts') && !f.includes('.bak') && f !== 'manager.ts' && f !== 'start-adapter.ts');
 const readmeChanNum = Number((readme.match(/(\d+)\s*个消息渠道/) || [])[1]);
 check('README channel count matches source', readmeChanNum === channelFiles.length,
   'readme=' + readmeChanNum + ' source=' + channelFiles.length);

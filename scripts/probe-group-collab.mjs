@@ -1,6 +1,6 @@
 // 群聊协作模式 + 群成员新建 AI 探针（2026-12-31）
 // 对应两个用户反馈的端到端回归：
-//   1. 新建群聊后免刷新即显示协作模式（API 侧：建群立即进列表、type=group、mode=collab）
+//   1. 新建群聊后免刷新即显示协作模式（API 侧：建群→创建者入群→立即进列表、type=group；默认 free，群主可设协作模式）
 //   2. 群成员面板「新建 AI」不再 403「无权替别人建立 agent」（ID 变体 / 缺省 userId / 越权仍拒）
 // 另覆盖：available-members 候选接口、按 userId 加好友入群、改名 WS 广播。
 // 用法：node scripts/probe-group-collab.mjs   （PROBE_BASE / BASE 覆盖目标地址，默认 3456）
@@ -64,15 +64,22 @@ function wsConnect(chatId, idForWs, token) {
   const idA = String(a.body.user.id), nidA = Number(a.body.user.numericId);
   const idB = String(b.body.user.id), nidB = Number(b.body.user.numericId);
 
-  // ── 反馈 1：建群立即出现在列表，type=group / mode=collab ──
+//   1. 新建群聊后免刷新即显示协作模式（API 侧：建群→创建者入群→立即进列表、type=group；默认 free，群主可设协作模式）
   const gid = 'team-probe-' + tag;
   const mk = await req('POST', '/api/chats', { id: gid, type: 'group', name: '探针群-' + tag }, tokA);
   log('建群成功', mk.status === 200 || mk.status === 201, { status: mk.status, err: mk.body && mk.body.error, mode: mk.body && (mk.body.mode || (mk.body.chat && mk.body.chat.mode)) });
+  // FIX-20261231-PROBE: POST /api/chats 只写 chats 行；创建者须自助入群（与前端 showCreateGroup 同口径）
+  const join = await req('POST', '/api/participants', { id: 'p-' + gid + '-creator', chatId: gid, userId: String(nidA), role: 'owner' }, tokA);
+  log('创建者自助入群(owner)', join.status === 200 && join.body && join.body.ok !== false, { status: join.status, err: join.body && join.body.error });
   const list = await req('GET', '/api/chats', null, tokA);
   const chats = (list.body && (list.body.chats || list.body.data)) || [];
   const mine = chats.find((c) => c.id === gid);
   log('建群后免刷新即在会话列表（type=group）', !!mine && mine.type === 'group', { found: !!mine, type: mine && mine.type, mode: mine && mine.mode });
-  log('群聊默认协作模式（mode=collab）', !!mine && mine.mode === 'collab', { mode: mine && mine.mode });
+  // FIX-20261231-PROBE: 默认 free（CHAT_MODES 无 collab 值）；群主可设协作模式并持久化读回
+  const md0 = await req('GET', `/api/chats/${gid}/mode`, null, tokA);
+  const mdSet = await req('POST', `/api/chats/${gid}/mode`, { mode: 'roundtable' }, tokA);
+  const md1 = await req('GET', `/api/chats/${gid}/mode`, null, tokA);
+  log('群聊默认 free + 群主设 roundtable 持久化', md0.status === 200 && md0.body && md0.body.mode === 'free' && mdSet.status === 200 && md1.body && md1.body.mode === 'roundtable', { def: md0.body && md0.body.mode, set: mdSet.status, read: md1.body && md1.body.mode });
 
   // ── 反馈 2：群成员面板「新建 AI」各种 ID 口径都不再 403 ──
   const createdAgents = [];
@@ -95,14 +102,21 @@ function wsConnect(chatId, idForWs, token) {
   log('available-members 返回候选', am.status === 200 && Array.isArray(members), { status: am.status, n: members.length, types: Array.from(new Set(members.map(m => m.type))) });
 
   // ── 按 userId 加好友入群（PICKER-KIND）──
-  const pf = await req('POST', '/api/participants', { id: 'p-' + gid + '-bob', chatId: gid, userId: String(nidB), role: 'member' }, tokA);
+  // FIX-20261231-PROBE: 拉他人入群须先是好友（addChatMemberCore 好友校验）；陌生人直接拉 → 403 是正确防护
+  const pf0 = await req('POST', '/api/participants', { id: 'p-' + gid + '-bob0', chatId: gid, userId: String(nidB), role: 'member' }, tokA);
+  log('陌生人直接拉人 → 403（好友校验防护）', pf0.status === 403, { status: pf0.status, err: pf0.body && pf0.body.error });
+  const fr = await req('POST', '/api/friends/request', { fromUserId: String(nidA), toUserId: String(nidB) }, tokA);
+  const rid = fr.body && (fr.body.id || fr.body.requestId);
+  const fa = await req('POST', '/api/friends/respond', { requestId: rid, action: 'accept' }, tokB);
+  log('alice↔bob 建立好友关系', fr.status === 200 && !!rid && fa.status === 200, { req: fr.status, rid, accept: fa.status, err: (fr.body && fr.body.error) || (fa.body && fa.body.error) });
+  const pf = await req('POST', `/api/chats/${gid}/members`, { userId: String(nidB) }, tokA);
   log('好友按 userId 入群', pf.status === 200 && pf.body && pf.body.ok !== false, { status: pf.status, err: pf.body && pf.body.error });
 
   // ── 改名 WS 广播（BROADCAST-SYNC 后端侧）──
   const connB = await wsConnect(gid, nidB, tokB);
   if (connB.ws) {
     await sleep(600);
-    const rn = await req('PATCH', `/api/chats/${gid}`, { name: '探针群改名-' + tag }, tokA);
+    const rn = await req('PATCH', `/api/chats/${gid}/name`, { name: '探针群改名-' + tag }, tokA);
     const deadline = Date.now() + 8000;
     let got = false;
     while (Date.now() < deadline && !got) {
