@@ -776,6 +776,12 @@ async function handleShellExec(args: Record<string, any>) {
         error: `命令超时（${timeout}ms）被强制终止，输出可能不完整。请增大 timeout 参数、拆小命令或改后台执行，不要原样重试。`,
       };
     }
+    // 2026-12-31 FIX-SEARCH-NOMATCH: findstr/grep/where.exe/fc.exe 的退出码 1 =「无匹配/发现差异」，
+    // 属该类命令的正常语义（2 才是真错误）。stderr 为空时归一为成功 + note 说明，
+    // 避免 ✗ 误报导致模型反复重试或中途停下。真错误（退出码 2 / 有 stderr）仍如实报失败。
+    if (r.exitCode === 1 && !r.stderr && /\b(findstr|grep|where\.exe|fc\.exe)\b/i.test(command)) {
+    return { stdout: r.stdout, stderr: undefined, exitCode: 0, note: '搜索/比较命令无匹配（退出码 1 是该类命令的正常语义），不是失败，无需重试。' };
+    }
     if (r.exitCode !== 0) {
       // 2026-12-31 FIX-EXIT1-STDERR: 退出码 1 绝大多数是「命令不存在」（Windows cmd 下 ls/cat/grep/test），
       // 卡片只显示一句「命令退出码 1」用户看不懂在报什么错。把 stderr 首行拼进 error，✗ 卡片直接说人话。

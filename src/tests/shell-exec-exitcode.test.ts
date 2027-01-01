@@ -119,3 +119,49 @@ describe('退出码 1 可解释性 (FIX-EXIT1)', () => {
     expect(src).toMatch(/FIX-EXIT1-UI[\s\S]{0,400}if \(msg\.result\) \{/);
   });
 });
+
+/**
+ * 2026-12-31 FIX-SEARCH-NOMATCH
+ * 现象：工具卡频繁「✗ 命令退出码 1（非零=失败）」，但 stdout 其实是正常搜索输出——
+ * 命令末尾的 findstr/grep 只是「没搜到匹配」（退出码 1 是该类命令的正常语义，2 才是真错误）。
+ * 旧逻辑把非零一律判失败 → ✗ 误报 → 模型反复重试或中途停下让用户点继续。
+ * 修复：退出码 1 且 stderr 为空且命令含 findstr/grep/where.exe/fc.exe → 归一为成功 + note。
+ */
+describe('搜索无匹配不算失败 (FIX-SEARCH-NOMATCH)', () => {
+  it.skipIf(!win)('findstr 无匹配（exit 1 + 空 stderr）→ exitCode=0 且带 note', async () => {
+    const r = await run({ command: 'findstr zz_no_such_token_xyz package.json' });
+    expect(r.exitCode).toBe(0);
+    expect(r.error).toBeUndefined();
+    expect(String(r.note)).toContain('无匹配');
+  }, 15000);
+
+  it.skipIf(!win)('findstr 有匹配仍正常成功且输出保留', async () => {
+    const r = await run({ command: 'findstr name package.json' });
+    expect(r.exitCode).toBe(0);
+    expect(String(r.stdout)).toContain('name');
+  }, 15000);
+
+  it.skipIf(!win)('复合命令：头部输出 + 末尾 findstr 无匹配 → 整体判成功（复现用户场景）', async () => {
+    const r = await run({ command: 'powershell -NoProfile -Command "Write-Output ---H---; findstr zz_no_such_token_xyz package.json"' });
+    expect(r.exitCode).toBe(0);
+    expect(String(r.stdout)).toContain('---H---');
+  }, 30000);
+
+  it.skipIf(!win)('findstr 真错误（文件不存在，有 stderr）仍如实报失败', async () => {
+    const r = await run({ command: 'findstr foo zz_no_such_file_xyz.txt' });
+    expect(r.exitCode).not.toBe(0);
+    expect(r.error).toBeTruthy();
+  }, 15000);
+
+  it.skipIf(win)('grep 无匹配 → exitCode=0 且带 note', async () => {
+    const r = await run({ command: 'grep zz_no_such_token_xyz package.json' });
+    expect(r.exitCode).toBe(0);
+    expect(String(r.note)).toContain('无匹配');
+  }, 15000);
+
+  it('非搜索命令 exit 1 不受影响（仍判失败）', async () => {
+    const r = await run({ command: win ? 'cmd /c exit 1' : 'exit 1' });
+    expect(r.exitCode).toBe(1);
+    expect(String(r.error)).toContain('退出码 1');
+  }, 15000);
+});
