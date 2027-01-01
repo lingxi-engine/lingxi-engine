@@ -2,7 +2,9 @@
  * 好友/好友聊天/建群/群里跟智能体聊天 —— 端到端 API 实测
  * 契约依据 src/routes/friends-chats.ts（camelCase 参数、userId 走 query）
  * 用法: node scripts/e2e-social-test.mjs
+ * FIX-20261231-PROBE-ACCOUNT-RESIDUE: 跑完即清——测试会话与 *@test.local 账号一并删除，不再遗留线上。
  */
+import { cleanupProbeUsers, cleanupProbeChats } from './lib/probe-cleanup.mjs';
 const BASE = process.env.BASE || 'http://127.0.0.1:3456';
 const stamp = Date.now().toString().slice(-6);
 const A = { email: `e2e_a_${stamp}@test.local`, password: 'Test123456', name: `E2E甲${stamp}` };
@@ -69,10 +71,12 @@ function jwt(t) {
 
   console.log('[0] 账号');
   const ra = await ensure(A), rb = await ensure(B), rc = await ensure(C);
+  // 收集已建账号 id，供收尾清理（失败侧无 user）
+  const probeUserIds = [ra.user && ra.user.id, rb.user && rb.user.id, rc.user && rc.user.id].filter(Boolean);
   ok('A 注册/登录', !!ra.token, ra.err && ra.err.json);
   ok('B 注册/登录', !!rb.token, rb.err && rb.err.json);
   ok('C 注册/登录', !!rc.token, rc.err && rc.err.json);
-  if (!ra.token || !rb.token) { console.log('\n账号不可用，终止'); process.exit(1); }
+  if (!ra.token || !rb.token) { console.log('\n账号不可用，终止'); await cleanupProbeUsers(BASE, probeUserIds); process.exit(1); }
   const jA = jwt(ra.token), jB = jwt(rb.token);
   const uidA = String(jA.sub || jA.id || jA.uid || '');
   const uidB = String(jB.sub || jB.id || jB.uid || '');
@@ -179,5 +183,8 @@ function jwt(t) {
 
   console.log(`\n=== 结果: ${pass} 通过 / ${fail} 失败 ===`);
   if (fails.length) console.log('失败项:\n' + fails.map(f => ' - ' + f).join('\n'));
+  // 收尾清理（best-effort）：先删测试会话，再删测试账号，避免线上残留
+  await cleanupProbeChats(BASE, [dmId, gid], ra.token);
+  await cleanupProbeUsers(BASE, probeUserIds);
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error('脚本异常:', e); process.exit(2); });

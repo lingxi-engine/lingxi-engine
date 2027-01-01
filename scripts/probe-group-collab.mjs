@@ -4,6 +4,8 @@
 //   2. 群成员面板「新建 AI」不再 403「无权替别人建立 agent」（ID 变体 / 缺省 userId / 越权仍拒）
 // 另覆盖：available-members 候选接口、按 userId 加好友入群、改名 WS 广播。
 // 用法：node scripts/probe-group-collab.mjs   （PROBE_BASE / BASE 覆盖目标地址，默认 3456）
+// FIX-20261231-PROBE-ACCOUNT-RESIDUE: 跑完即清——注册的 alice/bob 测试账号一并删除，不再遗留线上。
+import { cleanupProbeUsers } from './lib/probe-cleanup.mjs';
 const B = process.env.PROBE_BASE || process.env.BASE || 'http://127.0.0.1:3456';
 const tag = 'gc' + Date.now().toString(36).slice(-5);
 const PW = 'Test123456';
@@ -58,8 +60,10 @@ function wsConnect(chatId, idForWs, token) {
 (async () => {
   const a = await register('alice');
   const b = await register('bob');
+  // 收集已建账号 id（注册失败侧 body 可能为空），供收尾清理
+  const probeUserIds = [a.body && a.body.user && a.body.user.id, b.body && b.body.user && b.body.user.id].filter(Boolean);
   log('注册 alice / bob', a.status === 200 && b.status === 200, { a: a.status, b: b.status, errs: [a, b].map(x => x.body && x.body.error).filter(Boolean) });
-  if (a.status !== 200 || b.status !== 200) return done();
+  if (a.status !== 200 || b.status !== 200) { await cleanupProbeUsers(B, probeUserIds); return done(); }
   const tokA = a.body.accessToken, tokB = b.body.accessToken;
   const idA = String(a.body.user.id), nidA = Number(a.body.user.numericId);
   const idB = String(b.body.user.id), nidB = Number(b.body.user.numericId);
@@ -129,9 +133,10 @@ function wsConnect(chatId, idForWs, token) {
     log('成员 WS 连接建立', false);
   }
 
-  // ── 清理：删探针群与探针 AI（尽力而为）──
+  // ── 清理：删探针群、探针 AI、探针账号（尽力而为）──
   for (const aid of createdAgents) { try { await req('DELETE', '/api/agents/' + encodeURIComponent(aid), null, tokA); } catch { /* ignore */ } }
   try { await req('DELETE', '/api/chats/' + gid, null, tokA); } catch { /* ignore */ }
+  await cleanupProbeUsers(B, probeUserIds);
   done();
 
   function done() {
