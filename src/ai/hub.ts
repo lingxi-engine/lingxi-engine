@@ -440,7 +440,7 @@ export class AIHub {
         const client = new OpenAI({
           apiKey,
           baseURL,
-          timeout: 120000, // 2min 硬上限：避免挂死请求拖到 SDK 默认 10min
+          timeout: parseInt(process.env.AI_CLIENT_TIMEOUT_MS || '300000', 10), // FIX-TIMEOUT: 120s→300s 兜底；长流式请求由 stream-chat 层 per-request 覆盖
           maxRetries: 0, // 2026-12-03 审查 P1-5：重试统一交给外层 MAX_RETRIES，避免 (1+1)×(1+3) 叠加
         });
         this.providers.set(cfg.id, { client, config: cfg });
@@ -562,7 +562,7 @@ export class AIHub {
     const client = new OpenAI({
       apiKey: key || 'local',
       baseURL,
-      timeout: 120000, // 2min 硬上限：避免挂死请求拖到 SDK 默认 10min
+      timeout: parseInt(process.env.AI_CLIENT_TIMEOUT_MS || '300000', 10), // FIX-TIMEOUT: 120s→300s 兜底；长流式请求由 stream-chat 层 per-request 覆盖
       maxRetries: 0, // 2026-12-03 审查 P1-5：重试统一交给外层 MAX_RETRIES，避免 (1+1)×(1+3) 叠加
     });
     this.providers.set(cfg.id, { client, config: { ...cfg, baseUrl: baseURL } });

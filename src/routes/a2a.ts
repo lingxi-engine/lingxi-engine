@@ -85,6 +85,9 @@ export function buildAgentCard(opts: {
     provider: { organization: '灵犀引擎', url: 'https://www.lingxi-engine.com' },
     version: opts.version,
     protocolVersion: '0.3.0',
+    // 同时接受 0.2.x 命名（tasks/send）与 0.3.x 命名（message/send），见 normalizeA2aMethod
+    supportedProtocolVersions: ['0.2.5', '0.3.0', '1.0'],
+    'x-lingxi-note': 'Accepts A2A v0.2.x (tasks/*), v0.3.x (message/send, message/stream) and v1.0 (SendMessage|SendStreamingMessage|GetTask|CancelTask|ListTasks|SubscribeToTask) method names.',
     capabilities: {
       streaming: true,
       pushNotifications: false,
@@ -99,6 +102,22 @@ export function buildAgentCard(opts: {
     supportsAuthenticatedExtendedCard: true,
     agentId: opts.agentId,
   };
+}
+
+/** A2A 方法别名表：0.3.x 命名 -> 本实现内部规范名（0.2.x 命名） */
+export const A2A_METHOD_ALIASES: Record<string, string> = {
+  'message/send': 'tasks/send',
+  'message/stream': 'tasks/sendSubscribe',
+  // A2A v1.0 JSON-RPC naming -> internal canonical
+  'SendMessage': 'tasks/send',
+  'SendStreamingMessage': 'tasks/sendSubscribe',
+  'GetTask': 'tasks/get',
+  'CancelTask': 'tasks/cancel',
+};
+
+/** 把外部方法名归一化为内部规范名（未知方法原样返回，交由 switch 返回 Method not found） */
+export function normalizeA2aMethod(method: string): string {
+  return A2A_METHOD_ALIASES[method] || method;
 }
 
 /** 解析 JSON-RPC 请求体（可独立测试） */
@@ -276,7 +295,12 @@ export function registerA2ARoutes(app: Express, ctx: A2AContext): void {
     if ('error' in parsed) {
       return res.status(400).json({ jsonrpc: '2.0', id: null, error: parsed.error });
     }
-    const { id, method, params } = parsed;
+    const { id, params } = parsed;
+    const rawMethod = parsed.method;
+    const method = normalizeA2aMethod(rawMethod);
+    if (method !== rawMethod) {
+      console.log(`[A2A] RPC method alias normalized: ${rawMethod} -> ${method}`);
+    }
     const agentId = resolveAgentId(req);
     if (!agentId) {
       return res.status(403).json({ jsonrpc: '2.0', id, error: { code: -32002, message: 'No agent bound to this credential' } });
@@ -367,6 +391,64 @@ export function registerA2ARoutes(app: Express, ctx: A2AContext): void {
           return res.json({ jsonrpc: '2.0', id, result: active.task });
         }
 
+        case 'ListTasks': {
+          // A2A v1.0 task listing: active tasks + finished tasks rebuilt from persisted chats
+          const tasks: any[] = [];
+          for (const [, item] of activeTasks) tasks.push(item.task);
+          const chatIds = db.listChats().map((c: any) => c.id).filter((cid: string) => cid.startsWith('a2a-task-'));
+          for (const chatId of chatIds) {
+            const tid = chatId.slice('a2a-task-'.length);
+            if (activeTasks.has(tid)) continue;
+            const msgs = db.listMessages(chatId, 1);
+            const last = msgs[msgs.length - 1];
+            tasks.push({
+              kind: 'task', id: tid, contextId: chatId,
+              status: { state: 'completed', timestamp: last ? new Date(last.timestamp).toISOString() : nowIso() },
+              artifacts: [],
+            });
+          }
+          const statusFilter = params?.status ? String(params.status).toLowerCase() : null;
+          const filtered = statusFilter ? tasks.filter((t: any) => String(t.status?.state || '').toLowerCase() === statusFilter) : tasks;
+          return res.json({ jsonrpc: '2.0', id, result: { tasks: filtered } });
+        }
+
+        case 'SubscribeToTask': {
+          const tid = String(params?.id || '');
+          const active = activeTasks.get(tid);
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          });
+          const send = (result: any, final: boolean) => {
+            res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id, result: { ...result, final } })}\n\n`);
+          };
+          if (!active) {
+            send({ id: tid, kind: 'status', status: { state: 'completed' } }, true);
+            try { res.end(); } catch { /* client gone */ }
+            return;
+          }
+          send({ id: tid, contextId: active.task.contextId, kind: 'status', status: active.task.status }, false);
+          const timer = setInterval(() => {
+            const cur = activeTasks.get(tid);
+            if (!cur) {
+              clearInterval(timer);
+              send({ id: tid, kind: 'status', status: { state: 'completed' } }, true);
+              try { res.end(); } catch { /* client gone */ }
+              return;
+            }
+            const st = cur.task.status?.state;
+            if (st === 'completed' || st === 'failed' || st === 'canceled') {
+              clearInterval(timer);
+              send({ id: tid, contextId: cur.task.contextId, kind: 'status', status: cur.task.status }, true);
+              try { res.end(); } catch { /* client gone */ }
+            }
+          }, 200);
+          req.on('close', () => { clearInterval(timer); try { res.end(); } catch { /* client gone */ } });
+          return;
+        }
+
         default:
           return res.status(400).json({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
       }
@@ -376,5 +458,5 @@ export function registerA2ARoutes(app: Express, ctx: A2AContext): void {
   });
 
   app.use('/a2a', r);
-  console.log('[A2A] Agent2Agent 协议已启用: GET /.well-known/agent.json | POST /a2a (JSON-RPC: tasks/send, tasks/sendSubscribe, tasks/get, tasks/cancel)');
+  console.log('[A2A] Agent2Agent 协议已启用: GET /.well-known/agent.json | POST /a2a (JSON-RPC: tasks/* | message/* | SendMessage/GetTask/CancelTask/ListTasks/SubscribeToTask)');
 }

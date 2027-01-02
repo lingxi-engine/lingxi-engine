@@ -7,6 +7,7 @@ import { upsertChatMemoryWithChecks, updateAgentMemoryWithChecks } from "../memo
 import { getChatMemory, getDB, getChatMode, sanitizeMemoryInput, trimMemoryText, getDataDir, queryObjects } from "../storage/db.js";
 import { shouldCreateSkill, createSkillFromSession } from "../tools/auto-skill.js";
 import { runToolsLoop, prepareMessagesForRequest, type ChatMessage } from "../tools/executor.js";
+import { streamChat } from "../ai/stream-chat.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { Agent, Database, AgentManager } from "../types/index.js";
 import { decideAutoResume } from "./autonomy.js";
@@ -481,10 +482,14 @@ export class MessageRouter {
     // ⭐ 用实际 resolved 的模型名构建 system prompt，而非 env 变量原始值
     const messages: ChatMessage[] = [
       { role: 'system', content: this.buildSystemPrompt(agent, effectiveTaskGoal, chatId, { tool: toolClient.resolvedModel, reply: replyClient.resolvedModel }, benchMemoryOff, triggerContent) + (benchMemoryOff ? '' : ragContext) + modePrompt + (benchMetacogOn ? '\n\n【元认知】作答前先在内部完成三问：①此任务需要哪几个步骤、顺序如何 ②最可能出错的环节在哪里 ③完成后用什么标准自检是否真的达成。推理过程不要输出，只给经过自检的最终结果。' : '') + clarifyHint },
-      ...recentMessages.map(m => ({
-        role: (m.sender_type === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
-        content: m.content,
-      })),
+      ...recentMessages.map((m): { role: 'user' | 'assistant'; content: string } => {
+        const senderSid: string = (m as any).sender_id ?? (m as any).senderId ?? '';
+        if (m.sender_type === 'user') return { role: 'user', content: m.content };
+        if (m.sender_type === 'agent' && senderSid === agentId) return { role: 'assistant', content: m.content };
+        const otherAgent = this.agentManager.get(senderSid);
+        const speaker = otherAgent?.displayName || senderSid || '其他智能体';
+        return { role: 'user', content: `【${speaker}】${m.content}` };
+      }),
     ];
 
     // ⭐ 防御：本地模型（qwen/ollama）要求消息序列至少含一个 user 角色。
@@ -837,31 +842,27 @@ export class MessageRouter {
       // 没有工具 + 流式：逐 chunk 回调
       console.log(`[Router] Agent ${agent.displayName} 流式生成`);
       try {
-        const stream = await replyClient.client.chat.completions.create({
-          model: replyClient.resolvedModel,
-          messages: messagesFinal as any,
-          temperature: 0.7,
-          max_tokens: 16384,
-          stream: true,
-        }, signal ? { signal } : undefined);
-        for await (const chunk of stream) {
-          const delta = chunk.choices[0]?.delta;
-          // 兼容两种字段：OpenAI/DeepSeek 风格 reasoning_content，Ollama 兼容层 reasoning
-          const _think = (delta as any)?.reasoning_content ?? (delta as any)?.reasoning;
-          if (_think) thinkSink(_think);
-          const content = delta?.content || '';
-          if (content) {
-            finalContent += content;
-            onChunk(content);
-          }
-          if ((chunk as any).usage) {
-            UsageTracker.record({
-              model: replyClient.resolvedModel,
-              promptTokens: (chunk as any).usage.prompt_tokens,
-              completionTokens: (chunk as any).usage.completion_tokens,
-              type: 'reply',
-            });
-          }
+        // FIX-TIMEOUT: 走统一流式层 —— per-request 超时覆盖 + 空闲看门狗，
+        // 长思考/长回复不再被 SDK client 的 timeout 掐断
+        const r = await streamChat({
+          client: replyClient.client,
+          params: {
+            model: replyClient.resolvedModel,
+            messages: messagesFinal as any,
+            temperature: 0.7,
+            max_tokens: 16384,
+          },
+          signal,
+          onChunk: (ck) => { finalContent += ck; if (onChunk) onChunk(ck); },
+          onThink: (t) => thinkSink(t),
+        });
+        if (r.usage) {
+          UsageTracker.record({
+            model: replyClient.resolvedModel,
+            promptTokens: r.usage.prompt_tokens || 0,
+            completionTokens: r.usage.completion_tokens || 0,
+            type: 'reply',
+          });
         }
       } catch (err: any) {
         // ⭐ 用户停止：不回退重新生成，直接抛给上层按"已停止"处理
@@ -1088,38 +1089,35 @@ export class MessageRouter {
    * 无工具一次性调用 —— 不落库、不更新记忆、不进工具循环
    * 用于任务规划等纯文本生成场景（规划只需 JSON/文本，不应触发工具执行）
    */
-  async generateOneShot(
-    agentId: string,
-    prompt: string,
-    opts?: { temperature?: number; maxTokens?: number; timeoutMs?: number; systemPrompt?: string }
-  ): Promise<string> {
+  async generateOneShot(agentId: string, prompt: string, opts?: { temperature?: number; maxTokens?: number; timeoutMs?: number; systemPrompt?: string }): Promise<string> {
     const agent = this.agentManager.get(agentId);
-    if (!agent) throw new Error(`Agent not found: ${agentId}`);
-    const requestedModel = agent.model || this.aiHub.getDefaultModel?.() || '';
-    const clientResult = this.aiHub.getClient(requestedModel);
-    if (!clientResult) throw new Error(`找不到模型 ${agent.model}，且无可用 fallback`);
-    const { client, resolvedModel } = clientResult;
-
-    const timeoutMs = opts?.timeoutMs ?? 90000;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const resp = await client.chat.completions.create({
-        model: resolvedModel,
-        messages: [
-          { role: 'system', content: opts?.systemPrompt || '你是灵犀引擎的任务规划器。严格按用户要求输出内容，不要输出任何工具调用标记（如 <｜DSML｜｜...>），不要多余解释。' },
-          { role: 'user', content: prompt },
-        ],
+    if (!agent) throw new Error(`Agent ${agentId} not found`);
+    const resolved = this.aiHub.resolveModelForAgent(agent.model);
+    if (!resolved) throw new Error(`No provider for model ${agent.model}`);
+    // FIX-TIMEOUT: 默认 90s→300s，并走统一流式层（空闲超时+总时长上限，
+    // 思考型模型不再因 SDK client 超时而必然失败）
+    const timeoutMs = opts?.timeoutMs ?? 300000;
+    const r = await streamChat({
+      client: resolved.client,
+      params: {
+        model: resolved.model,
+        messages: [...(opts?.systemPrompt ? [{ role: 'system' as const, content: opts.systemPrompt }] : []), { role: 'user', content: prompt }],
         temperature: opts?.temperature ?? 0.3,
         max_tokens: opts?.maxTokens ?? 4096,
-      }, { signal: controller.signal });
-      if (resp.usage) UsageTracker.record({ model: resolvedModel, promptTokens: resp.usage.prompt_tokens, completionTokens: resp.usage.completion_tokens, type: 'reply' });
-      let content = resp.choices[0]?.message?.content || '';
-      if (content.includes('｜DSML｜')) content = this.stripDsml(content);
-      return content.trim();
-    } finally {
-      clearTimeout(timeoutId);
+      },
+      hardTimeoutMs: timeoutMs,
+    });
+    if (r.usage) {
+      UsageTracker.record({
+        model: resolved.model,
+        promptTokens: r.usage.prompt_tokens || 0,
+        completionTokens: r.usage.completion_tokens || 0,
+        type: 'reply',
+      });
     }
+    let content = r.content;
+    if (content.includes('｜DSML｜')) content = this.stripDsml(content);
+    return content.trim();
   }
 
   /**

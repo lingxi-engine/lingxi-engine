@@ -3398,6 +3398,19 @@ app.use('/uploads', (req: any, res: any, next: any) => {
     catch (err: any) { res.status(500).json({ error: err.message }); }
   });
 
+  // 2027-01-01 EVOLVE-AUTONOMY: 协作断点续跑——中断/失败/取消/重启后凭 id 恢复 transcript 继续讨论至结论
+  app.post('/api/subagents/collab/:id/resume', requireAuth, async (req, res) => {
+    try {
+      const r = await subAgentManager.resumeCollab(String(req.params.id), {
+        maxSpeakSeconds: typeof req.body?.maxSpeakSeconds === 'number' ? req.body.maxSpeakSeconds : undefined,
+        chatId: typeof req.body?.chatId === 'string' ? req.body.chatId : undefined,
+        parentId: 'api-caller',
+      });
+      if (r.error) return res.status(400).json({ ok: false, error: r.error, id: r.id });
+      res.json({ ok: true, ...r });
+    } catch (err) { res.status(500).json({ error: err instanceof Error ? err.message : String(err) }); }
+  });
+
   // ── 2026-12-22: 子代理/协作 可观测性 API（可观测 + 落盘查询）──
   // 实时态：内存里的 running/active 计数；历史态：data/ledger/*.jsonl（跨重启可查）
   app.get('/api/observability/subagents', requireAuth, (req, res) => {

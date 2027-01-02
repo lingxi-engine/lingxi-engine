@@ -13,12 +13,14 @@
  *   - 致命错误（400/401/403/404/410/422）立刻停，避免无意义空转
  */
 import type { OpenAI } from "openai";
+import { streamChat } from "../ai/stream-chat.js";
 import "../core/autonomy.js";
 import { estimateMessagesTokens } from "../core/compaction.js";
 import { runWithRetry, retryBudgetFromEnv, describeRetryEvents, classifyErrorReason } from "../core/retry-coordinator.js";
 import { UsageTracker } from "../core/usage-tracker.js";
 import { steerManager, steerCommandsToUserMessage } from "../core/steer.js";
 import { setDelegateContext } from "./builtin.js";
+import { maybeOffloadToolResult } from "../memory/context-offload.js";
 import type { ToolRegistry } from "./registry.js";
 import { isToolCallInMessage, safeJsonParse, type ToolDefinition, type ToolCallRequest, type ToolCallResult } from "./types.js";
 import { TOOL_ARGS_PREVIEW_LIMIT, formatToolArgsRecord, previewToolArgs, writeToolArgsSidecar } from "./tool-log.js";
@@ -232,54 +234,28 @@ export function stripDsmlMarkup(text: string): string {
  * 发起一次聊天补全请求（流式 / 非流式统一入口）。
  */
 async function requestCompletion(
-  client: any,
-  params: Record<string, any>,
+  client: OpenAI,
+  params: Record<string, unknown>,
   signal?: AbortSignal,
-  onChunk?: (c: string) => void,
-  onThink?: (t: string) => void,
+  onChunk?: (chunk: string) => void,
+  onThink?: (chunk: string) => void,
 ): Promise<any> {
-  const useStream = !!onChunk;
-  const finalParams = { ...params };
-  if (useStream) finalParams.stream = true;
-  const resp = await client.chat.completions.create(
-    finalParams,
-    signal ? { signal } : undefined,
-  );
-  if (!useStream) return resp;
-
-  // 流式：拼装成非流式结构返回给上层统一处理
-  let content = '';
-  let reasoning = '';
-  // 2026-12-08 FIX-RC-STREAM：流式下模型可能只给空串 reasoning_content，旧实现用 truthy 判断会
-  // 把字段整个丢掉，下一轮回传时 DeepSeek thinking 直接 400（缺字段）。只要流里出现过该字段
-  // （哪怕空串）就原样写回历史。
-  let sawReasoningField = false;
-  const toolAcc: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> = [];
-  const callIdx = new Map<number, number>();
-  for await (const chunk of resp) {
-    const delta = chunk.choices?.[0]?.delta;
-    if (!delta) continue;
-    const r = (delta as any)?.reasoning_content ?? (delta as any)?.reasoning;
-    if (r !== undefined && r !== null) sawReasoningField = true;
-    if (r) { reasoning += r; if (onThink) onThink(r); }
-    if (delta.content) { content += delta.content; if (onChunk) onChunk(delta.content); }
-    if (Array.isArray(delta.tool_calls)) {
-      for (const tc of delta.tool_calls) {
-        const idx = typeof tc.index === 'number' ? tc.index : 0;
-        if (!callIdx.has(idx)) {
-          callIdx.set(idx, toolAcc.length);
-          toolAcc.push({ id: tc.id || `call-${idx}-${Math.random().toString(36).slice(2)}`, type: 'function', function: { name: '', arguments: '' } });
-        }
-        const slot = toolAcc[callIdx.get(idx)!];
-        if (tc.id) slot.id = tc.id;
-        if (tc.function?.name) slot.function.name += tc.function.name;
-        if (tc.function?.arguments) slot.function.arguments += tc.function.arguments;
-      }
-    }
-  }
+  // FIX-TIMEOUT (2027-01): 统一走流式层 stream-chat。
+  // 旧实现只有传 onChunk 才流式：子代理只传 onThink → 非流式 → 思考模型必然撞
+  // SDK 120s 超时。现在：永远 stream:true + 空闲超时(默认90s无chunk) +
+  // 总时长上限(默认30min) + per-request 覆盖 SDK timeout；外部 signal 透传。
+  const r = await streamChat({ client, params, signal, onChunk, onThink });
   return {
-    choices: [{ message: { role: 'assistant', content, tool_calls: toolAcc.length ? toolAcc : undefined, ...(sawReasoningField ? { reasoning_content: reasoning } : {}) } }],
-    usage: (resp as any).usage,
+    choices: [{
+      message: {
+        role: 'assistant',
+        content: r.content,
+        tool_calls: r.toolCalls.length ? r.toolCalls : undefined,
+        ...(r.sawReasoningField ? { reasoning_content: r.reasoning } : {}),
+      },
+      finish_reason: r.finishReason || undefined,
+    }],
+    usage: r.usage,
   };
 }
 
@@ -1010,8 +986,12 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
       // 而 shell_exec 对非零退出/超时/安全拦截都不抛异常 → success 恒 true →
       // 连续失败熔断（6次）与纠正提示（3次）对 shell_exec 完全失效。按真实退出码改判。
       if (callResult.success && toolName === 'shell_exec' && callResult.result && typeof callResult.result === 'object') {
-        const sr = callResult.result as { exitCode?: number; timedOut?: boolean; error?: string };
-        if (sr.timedOut || (typeof sr.exitCode === 'number' && sr.exitCode !== 0)) {
+        const sr = callResult.result as { exitCode?: number; timedOut?: boolean; error?: string; nonFatal?: boolean };
+        // 2027-01-01 FIX-EXIT1-SEMANTICS：nonFatal = 命令跑通了，退出码只是在表达「无匹配/有差异/断言不成立」。
+        // 这类不算失败：不渲染 ✗、不计入连续失败熔断(6 次)、不注入纠正提示，模型照常读 stdout 继续干活。
+        if (sr.nonFatal && !sr.timedOut) {
+          callResult.error = undefined;
+        } else if (sr.timedOut || (typeof sr.exitCode === 'number' && sr.exitCode !== 0)) {
           callResult.success = false;
           callResult.error = sr.error || (sr.timedOut ? '命令超时被强制终止' : `命令退出码 ${sr.exitCode}`);
         }
@@ -1074,7 +1054,7 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
       ) {
         try {
           const summaryModelName = options.summaryModel || model;
-          const summaryResp = await client.chat.completions.create({
+          const summaryResp = await requestCompletion(client, {
             model: summaryModelName,
             messages: [{
               role: 'user',
@@ -1082,7 +1062,7 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
             }],
             temperature: 0.2,
             max_tokens: 1000,
-          }, signal ? { signal } : undefined) as OpenAIChatResponse;
+          }, signal) as OpenAIChatResponse;
           const summarized = summaryResp.choices[0]?.message?.content || resultContent;
           resultContent = `[摘要] ${summarized}`;
           if (summaryResp.usage) {
@@ -1099,6 +1079,17 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
         }
       }
 
+      // 2027-01-01 P0 上下文卸载：超长结果（含 shell_exec/read_file 这几个原豁免大户）
+      // 落盘 data/context-refs/<nodeId>.md，上下文只留符号摘要，AI 可用 context_recall 回钻
+      try {
+        const offloaded = maybeOffloadToolResult(toolName, resultContent);
+        if (offloaded !== resultContent) {
+          console.log(`[Executor] 工具结果已卸载: ${resultContent.length} 字符 → 上下文仅留符号摘要（可 context_recall 回钻）`);
+          resultContent = offloaded;
+        }
+      } catch {
+        // 卸载失败绝不阻断工具结果返回
+      }
       const toolMessage: ChatMessage = {
         role: 'tool',
         tool_call_id: tc.id,
@@ -1179,12 +1170,12 @@ export async function runToolsLoop(options: RunToolsOptions): Promise<any> {
           ...result.messages,
           { role: 'user', content: '请根据以上工具返回的结果，给出最终回复。直接输出文字答案，不要调用任何工具。如果工具没有返回有用信息，请说明情况。' },
         ], model);
-        const finalResp = await client.chat.completions.create({
+        const finalResp = await requestCompletion(client, {
           model,
           messages: finalMessages,
           temperature,
           max_tokens: maxTokens,
-        } as any, signal ? { signal } : undefined) as OpenAIChatResponse;
+        }, signal) as OpenAIChatResponse;
         const fm = finalResp.choices[0]?.message;
         result.finalContent = stripDsmlMarkup(fm?.content || '');
         if (finalResp.usage) {

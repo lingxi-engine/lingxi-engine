@@ -17,9 +17,13 @@
  *  - 纯拼接写文件（不读回、不重写），append-only，崩溃最多丢最后一行；
  *  - 落盘失败绝不能影响主流程（全部 try/catch 吞掉并计数）；
  *  - 只增不删（由运维按天清理），查询支持 limit / 按 id 过滤。
+ *
+ * 2027-01-01 EVOLVE-AUTONOMY 新增：collab 检查点快照（collab-checkpoints/<id>.json）。
+ * 与 append-only 账本不同，检查点是【可变快照】：每轮发言后原子覆盖（tmp+rename），
+ * 存完整 transcript，供 resumeCollab 跨重启续跑。账本管审计，检查点管恢复，各司其职。
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'fs';
 import * as path from 'path';
 
 export type LedgerKind = 'subagent' | 'collab' | 'msg';
@@ -119,4 +123,48 @@ export function findLedger(kind: LedgerKind, id: string): any | null {
 
 export function ledgerStats(): { writeErrors: number; dropped: number; dir: string } {
   return { writeErrors, dropped, dir: ledgerDir() };
+}
+
+// ═══════════════════════════════════════════════
+// 2027-01-01 EVOLVE-AUTONOMY: collab 检查点快照（续跑用）
+// 账本是 append-only 审计流（只有摘要），检查点是可变全量快照（含完整 transcript）。
+// 每轮发言后覆盖写；进程重启 / 内存清理后仍可凭 id 恢复会话继续讨论。
+// ═══════════════════════════════════════════════
+
+/** id 白名单校验：collab id 形如 collab-<ts>-<n>，杜绝路径穿越 */
+function safeCheckpointId(id: string): boolean {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(id);
+}
+
+function checkpointDir(): string {
+  const dir = path.join(ledgerDir(), 'collab-checkpoints');
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** 原子覆盖写检查点（tmp+rename）。失败返回 false，绝不抛、绝不影响主流程。 */
+export function saveCollabCheckpoint(id: string, snapshot: Record<string, unknown>): boolean {
+  if (!safeCheckpointId(id)) return false;
+  try {
+    const dir = checkpointDir();
+    const finalPath = path.join(dir, `${id}.json`);
+    const tmpPath = path.join(dir, `${id}.json.tmp`);
+    writeFileSync(tmpPath, JSON.stringify(snapshot), 'utf8');
+    renameSync(tmpPath, finalPath);
+    return true;
+  } catch {
+    writeErrors++;
+    return false;
+  }
+}
+
+/** 读检查点。不存在 / 坏文件 / 非法 id → null。 */
+export function loadCollabCheckpoint(id: string): Record<string, unknown> | null {
+  if (!safeCheckpointId(id)) return null;
+  try {
+    const p = path.join(checkpointDir(), `${id}.json`);
+    if (!existsSync(p)) return null;
+    const obj = JSON.parse(readFileSync(p, 'utf8'));
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch { return null; }
 }

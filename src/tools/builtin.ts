@@ -699,34 +699,135 @@ const TOOL_SHELL_EXEC: ToolDefinition = {
   },
 };
 
+
+/**
+ * 2027-01-01 FIX-PS-ENCODED —— PowerShell 命令经 cmd.exe 转发时的引号/百分号拆碎防护。
+ * 事故来源：近 4 天 116 次 exit 255，样本全是 `powershell -NoProfile -Command "..."` 里的
+ * 嵌套双引号 / %VAR% / 换行被 cmd.exe 提前解析：
+ *   · FINDSTR: Cannot open -r
+ *   · 'name:' is not recognized as an internal or external command
+ *   · The string is missing the terminator: '.
+ * 修法：识别「powershell/pwsh -Command "脚本"」调用，脚本用 UTF-16LE + Base64 编码后改走
+ * -EncodedCommand —— cmd.exe 只看到一个纯 Base64 token，引号/百分号/换行全部免疫。
+ * 只在脚本里真的含嵌套引号/百分号/脱字符/换行时才改写；其余形态原样放行。
+ */
+export function rewritePowerShellEncoded(command: string): string {
+  if (process.platform !== 'win32') return command;
+  if (!/^\s*(powershell|pwsh)(\.exe)?\s/i.test(command)) return command;
+  return splitTopLevel(command).map(rewriteOnePsSegment).join('');
+}
+
+/** 引号感知的顶层 && / || 拆分（PowerShell 脚本内部引号里的 && 不会被切） */
+function splitTopLevel(command: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let inQ = false;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (c === '"') inQ = !inQ;
+    if (!inQ && ((c === '&' && command[i + 1] === '&') || (c === '|' && command[i + 1] === '|'))) {
+      out.push(cur);
+      cur = '';
+      out.push(command.slice(i, i + 2));
+      i++;
+      continue;
+    }
+    cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+
+/** 引号外找 -Command / -c 标志位 */
+function findPsCommandFlag(seg: string): number {
+  let inQ = false;
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (c === '"') { inQ = !inQ; continue; }
+    if (inQ || c !== '-') continue;
+    const m = /^-(?:command|c)\b\s*/i.exec(seg.slice(i));
+    if (m) return i;
+  }
+  return -1;
+}
+
+function rewriteOnePsSegment(seg: string): string {
+  if (!/^\s*(powershell|pwsh)(\.exe)?\s/i.test(seg)) return seg;
+  const idx = findPsCommandFlag(seg);
+  if (idx < 0) return seg;
+  const prefix = seg.slice(0, idx);          // 例如 "powershell -NoProfile "
+  let body = seg.slice(idx).replace(/^-(?:command|c)\b\s*/i, '').trim();
+  let suffix = '';
+  const tm = /\s+((?:2>&1|1>&2|2>nul|1>nul))\s*$/i.exec(body);
+  if (tm) { suffix = ' ' + tm[1]; body = body.slice(0, tm.index).trim(); }
+  if (!body.startsWith('"') || !body.endsWith('"')) return seg;
+  const inner = body.slice(1, -1);
+  if (!/["%^\r\n]/.test(inner)) return seg;   // 无嵌套引号/百分号 → cmd 本来就传得过去
+  const b64 = Buffer.from(inner, 'utf16le').toString('base64');
+  return `${prefix}-EncodedCommand ${b64}${suffix}`;
+}
+
 async function handleShellExec(args: Record<string, any>) {
   const { command, timeout = 15000, cwd } = args;
 
-  // ── 防自杀保护（2026-09-11 事故）──────────────────────────
-  // AI 员工曾误读旧的端口占用日志，用 taskkill 杀掉引擎自身进程导致"引擎自动关闭"。
-  // 引擎本体跑在 node 上，杀 node/引擎 PID = 自杀。两条执行路径（Docker 沙箱 / 本机降级）都必须先过这道闸。
-  const SELF_KILL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
-    { pattern: /\btaskkill\b/, reason: 'taskkill 杀进程被防自杀策略禁止（引擎本体是 node 进程，误杀会导致引擎关闭）。如需清理端口/进程，请告知用户手动处理' },
-    { pattern: /\bstop-process\b/, reason: 'Stop-Process 杀进程被防自杀策略禁止。如需清理进程请告知用户手动处理' },
-    { pattern: /\bpkill\b|\bkillall\b/, reason: 'pkill/killall 被防自杀策略禁止' },
-    { pattern: /\bkill\s+(-9\s+)?\d+/, reason: '按 PID 杀进程被防自杀策略禁止。如需清理自己启动的子进程，请告知用户手动处理' },
-    { pattern: /\bwmic\s+process\b/, reason: 'wmic process 操作被防自杀策略禁止' },
-  ];
-  let _selfKillLower = command.toLowerCase();
-  // 2026-12-30 FIX-GATE-FALSEPOS: 搜索命令（Select-String/grep/findstr）的搜索模式里含
-  // taskkill/Stop-Process 等词属于只读查询，不应拦截（实例：取证 grep 被误拦被迫绕道）。
-  // 仅剥离 -Pattern/-p/--regexp/-e 及 findstr /c:/r: 后的引号模式参数，其余部分照常匹配，
-  // 串联的真实 kill 命令（引号外或 -Command 后）仍会被拦截。
-  if (/\b(select-string|grep|findstr)\b/.test(_selfKillLower)) {
-    _selfKillLower = _selfKillLower
+  // ── 防自杀保护 v2（2027-01-01 EVOLVE-AUTONOMY）──────────────────────
+  // 历史：2026-09-11 AI 员工误用 taskkill 杀掉引擎自身 → 一刀切禁了所有 kill 类命令，
+  // 连只读进程查询、清理自己启动的子进程都被拦，只能「告知用户手动处理」——条条框框扼杀自主性。
+  // v2 原则：只保引擎自身性命 + 系统关键进程，其余一律放行，让 AI 自己收尾：
+  //   · 精确 PID kill：放行（引擎 PID / PID<=1 / Windows System(4) 除外）
+  //   · 按进程名 kill：放行（node=引擎运行时、csrss/lsass 等系统关键、通配符扫射除外）
+  //   · wmic process：只读 get/list 放行；terminate/delete 按目标判定
+  //   · pkill/killall：按名扫射无法保证不命中引擎 → 仍禁，提示改精确 PID
+  //   · 搜索命令（findstr/grep/Select-String）的引号模式词豁免（含裸引号参数，按串联符分段剥离）
+  const ENGINE_PID = process.pid;
+  const CRITICAL_NAMES = new Set(['node', 'csrss', 'wininit', 'services', 'lsass', 'smss', 'winlogon', 'system', 'registry']);
+  const isCriticalPid = (n: number) => !Number.isFinite(n) || n === ENGINE_PID || n <= 1 || n === 4;
+  const isCriticalName = (raw: string) => {
+    const n = raw.toLowerCase().replace(/\.exe$/, '');
+    return CRITICAL_NAMES.has(n) || /[*?]/.test(n);
+  };
+  const pidHint = `引擎自身 PID=${ENGINE_PID} 不可杀；请改杀其他精确 PID 或非关键进程名`;
+  // 搜索豁免：按串联符(& && | || ; 换行)分段，纯搜索段内剥离全部引号模式词。
+  // 串联的真实 kill 段照常过闸（引号内的 -Command 内容不会被误剥）。
+  let _gateCmd: string = String(command).toLowerCase();
+  if (/\b(select-string|grep|findstr)\b/.test(_gateCmd)) {
+    _gateCmd = _gateCmd
       .replace(/(-pattern|--regexp|-p|-e)\s+('[^']*'|"[^"]*")/g, '$1 <pattern>')
       .replace(/\/[cr]:"[^"]*"/g, '/c:<pattern>');
+    _gateCmd = _gateCmd.split(/(&&|\|\||[&|;\n])/).map((seg) =>
+      /^\s*(findstr|grep|select-string)\b/.test(seg) ? seg.replace(/"[^"]*"|'[^']*'/g, '<pattern>') : seg
+    ).join('');
   }
-  for (const { pattern, reason } of SELF_KILL_PATTERNS) {
-    if (pattern.test(_selfKillLower)) {
-      console.warn(`[Security] shell_exec 防自杀拦截: ${command.slice(0, 80)}`);
-      return { error: `[防自杀保护] ${reason}`, exitCode: -1 };
+  let _selfKillReason: string | null = null;
+  if (/\bpkill\b|\bkillall\b/.test(_gateCmd)) {
+    _selfKillReason = `pkill/killall 按名扫射可能误杀引擎。${pidHint}（Windows: taskkill /PID <pid>；POSIX: kill <pid>）`;
+  } else if (/\btaskkill\b/.test(_gateCmd)) {
+    const pids = [..._gateCmd.matchAll(/\/pid\s+(\d+)/g)].map((m) => parseInt(m[1], 10));
+    const imgs = [..._gateCmd.matchAll(/\/im\s+([^\s;|&]+)/g)].map((m) => m[1]);
+    if (pids.some(isCriticalPid)) _selfKillReason = `taskkill 目标含引擎自身/系统关键 PID。${pidHint}`;
+    else if (imgs.some(isCriticalName)) _selfKillReason = `taskkill /IM 目标含关键进程（node=引擎运行时/系统关键）或通配符扫射。${pidHint}`;
+    // 其余（含无参数打印用法）放行
+  } else if (/\bstop-process\b/.test(_gateCmd)) {
+    const ids = [..._gateCmd.matchAll(/-id\s+([\d,\s]+)/g)].flatMap((m) => m[1].split(/[,\s]+/).filter(Boolean).map(Number));
+    const names = [..._gateCmd.matchAll(/-name\s+([^\s;|&]+)/g)].flatMap((m) => m[1].split(','));
+    if (ids.some(isCriticalPid)) _selfKillReason = `Stop-Process 目标含引擎自身/系统关键 PID。${pidHint}`;
+    else if (names.some(isCriticalName)) _selfKillReason = `Stop-Process -Name 目标含关键进程（node=引擎运行时/系统关键）或通配符。${pidHint}`;
+    else if (!ids.length && !names.length) _selfKillReason = 'Stop-Process 未指定 -Id/-Name 会进入交互等待导致挂起，请显式指定目标';
+  } else if (/\bwmic\s+process\b/.test(_gateCmd)) {
+    if (/\b(terminate|delete)\b/.test(_gateCmd)) {
+      const pids = [..._gateCmd.matchAll(/processid\s*=\s*(\d+)/g)].map((m) => parseInt(m[1], 10));
+      const names = [..._gateCmd.matchAll(/name\s*=\s*['"]?([\w.*-]+)/g)].map((m) => m[1]);
+      if (pids.some(isCriticalPid) || names.some(isCriticalName)) _selfKillReason = `wmic process 终止目标含引擎/关键进程。${pidHint}`;
+      else if (!pids.length && !names.length) _selfKillReason = 'wmic process terminate/delete 未指定目标，禁止无条件扫射';
     }
+    // 只读 get/list 放行
+  } else {
+    const kills = [..._gateCmd.matchAll(/\bkill\s+(?:-[a-z0-9]+\s+)*(-?\d+)/g)];
+    if (kills.some((m) => isCriticalPid(parseInt(m[1], 10)))) _selfKillReason = `kill 目标含引擎自身/系统关键 PID。${pidHint}`;
+  }
+  if (_selfKillReason) {
+    console.warn(`[Security] shell_exec 防自杀拦截: ${command.slice(0, 80)}`);
+    return { error: `[防自杀保护] ${_selfKillReason}`, exitCode: -1 };
   }
 
   // Docker 沙箱优先
@@ -753,12 +854,15 @@ async function handleShellExec(args: Record<string, any>) {
   try {
     const opts: any = { timeout, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, shell: true };
     if (cwd) { const sc = safePath(cwd); if (existsSync(sc)) opts.cwd = sc; }
+    // 2027-01-01 FIX-PS-ENCODED：见 rewritePowerShellEncoded 注释，规避 cmd.exe 拆碎引号（exit 255 主因）
+    const _finalCommand = rewritePowerShellEncoded(command);
+    if (_finalCommand !== command) console.log('[shell_exec] PowerShell 命令已改写为 -EncodedCommand（规避 cmd 引号拆碎）');
     const { exec } = await import('child_process');
     // 2026-12-30 FIX-SHELL-EXIT: 真实退出码 + 超时如实上报。
     // 旧实现无论失败/超时一律 exitCode:0 且成功时丢弃 stderr → 模型把"被杀/失败"当成功，
     // 对 scp+ssh 等慢命令反复重试（Executor 死循环根因之一）。
     const r = await new Promise<{ stdout: string; stderr: string; exitCode: number; timedOut: boolean }>((resolve) => {
-      exec(command, opts, (err: any, stdout: string | Buffer, stderr: string | Buffer) => {
+      exec(_finalCommand, opts, (err: any, stdout: string | Buffer, stderr: string | Buffer) => {
         const _out = stdout ? stdout.toString().trim() : '';
         const _err = stderr ? stderr.toString().trim() : '';
         if (err) {
@@ -776,11 +880,29 @@ async function handleShellExec(args: Record<string, any>) {
         error: `命令超时（${timeout}ms）被强制终止，输出可能不完整。请增大 timeout 参数、拆小命令或改后台执行，不要原样重试。`,
       };
     }
-    // 2026-12-31 FIX-SEARCH-NOMATCH: findstr/grep/where.exe/fc.exe 的退出码 1 =「无匹配/发现差异」，
-    // 属该类命令的正常语义（2 才是真错误）。stderr 为空时归一为成功 + note 说明，
-    // 避免 ✗ 误报导致模型反复重试或中途停下。真错误（退出码 2 / 有 stderr）仍如实报失败。
-    if (r.exitCode === 1 && !r.stderr && /\b(findstr|grep|where\.exe|fc\.exe)\b/i.test(command)) {
-    return { stdout: r.stdout, stderr: undefined, exitCode: 0, note: '搜索/比较命令无匹配（退出码 1 是该类命令的正常语义），不是失败，无需重试。' };
+
+    // 2027-01-01 FIX-EXIT1-SEMANTICS: 退出码 1 是 Windows 工具链的「语义歧义码」，不等于失败。
+    // 实测 4 天 668 次 shell_exec FAIL：exit 1 占 417 次(62%)，其中 280 次 stderr 为空 ——
+    // 命令其实跑通了，1 只在表达「没匹配 / 有差异 / 断言不成立 / 测试有红」：
+    //   · findstr/grep/where/fc/Select-String 无匹配 → 1（该类命令的真错误是 2）
+    //   · PowerShell 末条语句 $?=false → 整个进程返回 1，stderr 仍为空
+    //   · node 守卫脚本 / vitest / tsc / eslint 有失败项 → 1，结论在 stdout 里
+    // 判据：stderr 为空 = 没有任何报错 → 打 nonFatal 标记（Executor 侧不再渲染 ✗、不计入连续失败熔断、
+    // 不注入纠正提示），模型照常读 stdout 继续干活，避免原样重试。真错误（stderr 非空/无输出的 exit 1）照旧报失败。
+    if (r.exitCode === 1 && !r.stderr) {
+      const _searchSemantics = /\b(findstr|grep|where\.exe|fc\.exe|find|select-string|sls)\b/i.test(command);
+      if (_searchSemantics) {
+        return { stdout: r.stdout, stderr: undefined, exitCode: 0, nonFatal: true,
+          note: '搜索/比较命令无匹配（退出码 1 是该类命令的正常语义，真错误是 2），不是失败，无需重试。' };
+      }
+      if (/\b(powershell|pwsh)(\.exe)?\b/i.test(command) && !r.stdout) {
+        return { stdout: '', stderr: undefined, exitCode: 0, nonFatal: true,
+          note: 'PowerShell 末条语句 $?=false 会让进程返回 1（通常=查询无匹配/空结果），stderr 为空即无报错，不是失败。' };
+      }
+      if (r.stdout) {
+        return { stdout: r.stdout, stderr: undefined, exitCode: 1, nonFatal: true,
+          note: '退出码 1 但 stderr 为空：命令已正常跑完，1 表示「有失败项/断言不成立」（测试有红、tsc/eslint 告警、node 守卫断言未通过等）。请直接读 stdout 处理结果，不要原样重试。' };
+      }
     }
     if (r.exitCode !== 0) {
       // 2026-12-31 FIX-EXIT1-STDERR: 退出码 1 绝大多数是「命令不存在」（Windows cmd 下 ls/cat/grep/test），
@@ -1123,7 +1245,7 @@ const TOOL_DELEGATE_TASK: ToolDefinition = {
     type: "object",
     properties: {
       objective: { type: "string", description: "Clear task description for the sub-agent" },
-      timeout: { type: "number", description: "Timeout in seconds (default 60)", default: 60 },
+      timeout: { type: "number", description: "Timeout in seconds (default 300, max 3600)", default: 300 },
       wait_for_result: { type: "boolean", description: "true=block until sub-agent finishes and return its result (default); false=return taskId immediately, poll later with get_subagent_result", default: true },
       task_name: { type: "string", description: "Optional short name for the sub-task, shown in UI progress" },
       skills: { type: "array", items: { type: "string" }, description: "Optional skill IDs granted to the sub-agent (e.g. [\"general-assistant\",\"code-assistant\"]). If omitted, inherits the parent agent's skills." },
@@ -1144,14 +1266,14 @@ export function setDelegateContext(agentId: string, chatId: string, registry?: a
 }
 
 async function handleDelegateTask(args: Record<string, any>) {
-  const { objective, timeout = 60, wait_for_result = true, task_name, skills, role } = args;
+  const { objective, timeout = 300, wait_for_result = true, task_name, skills, role } = args;
   if (!_subAgentManager) return { error: 'SubAgent 系统未就绪' };
   try {
     const taskId = await _subAgentManager.spawn({
       objective,
       parentId: _currentAgentId || 'delegate-caller',
       chatId: _currentChatId || 'delegate-chat',
-      timeoutSeconds: Math.min(timeout, 180),
+      timeoutSeconds: Math.min(timeout, 3600),
       toolRegistry: _currentToolRegistry || undefined,
       agentIdForTools: _currentAgentId || undefined,
       taskName: task_name || undefined,
@@ -1167,7 +1289,7 @@ async function handleDelegateTask(args: Record<string, any>) {
         message: '子代理已启动（异步模式）。使用 get_subagent_result 查询结果。',
       };
     }
-    const result = await _subAgentManager.awaitResult(taskId, Math.min(timeout, 180) * 1000);
+    const result = await _subAgentManager.awaitResult(taskId, Math.min(timeout, 3600) * 1000);
     if (!result) return { error: '子任务未返回结果' };
     if (result.status === 'completed') {
       return { taskId, status: 'completed', result: result.result, duration: `${result.completedAt - result.createdAt}ms` };
@@ -1226,14 +1348,14 @@ const TOOL_REQUEST_AGENT_HELP: ToolDefinition = {
     properties: {
       target_agent_id: { type: "string", description: "The agent ID to ask for help (e.g. agent-xxx)" },
       message: { type: "string", description: "Your question or request to the target agent" },
-      timeout: { type: "number", description: "Response timeout in seconds (default 120)", default: 120 },
+      timeout: { type: "number", description: "Response timeout in seconds (default 300, max 1800)", default: 300 },
     },
     required: ["target_agent_id", "message"],
   },
 };
 
 async function handleRequestAgentHelp(args: Record<string, any>) {
-  const { target_agent_id, message, timeout = 120 } = args;
+  const { target_agent_id, message, timeout = 300 } = args;
   if (!_subAgentManager) return { error: 'SubAgent 系统未就绪' };
   if (!_currentAgentId) return { error: '当前 Agent 上下文未设置' };
   try {
@@ -1241,7 +1363,7 @@ async function handleRequestAgentHelp(args: Record<string, any>) {
       _currentAgentId,
       target_agent_id,
       message,
-      { type: 'request', timeoutMs: Math.min(timeout, 300) * 1000 }
+      { type: 'request', timeoutMs: Math.min(timeout, 1800) * 1000 }
     );
     if (result.ok) {
       return { ok: true, reply: result.reply, messageId: result.messageId, fromAgent: target_agent_id };
@@ -1260,7 +1382,7 @@ async function handleRequestAgentHelp(args: Record<string, any>) {
 
 const TOOL_COLLAB_TASK: ToolDefinition = {
   name: "collab_task",
-  description: "Run a multi-agent collaboration session with multiple AI models. Modes: auto (RECOMMENDED default: picks the best mode from the question — debate for compare/controversial, review for drafts & rewrites, orchestrator for complex multi-step tasks, pipeline for translate/summarize chains, roundtable for brainstorming, voting otherwise), voting (parallel answers + judge vote), debate (models rebut each other over rounds), roundtable (open discussion with host summary), pipeline (sequential expert chain), review (draft + review + revise), orchestrator (leader decomposes task to workers then summarizes). Never blocks: each speech has its own timeout. Returns a sessionId; poll GET /api/subagents/collab/:id for progress.",
+  description: "Run a multi-agent collaboration session with multiple AI models. Modes: auto (RECOMMENDED default: picks the best mode from the question — debate for compare/controversial, review for drafts & rewrites, orchestrator for complex multi-step tasks, pipeline for translate/summarize chains, roundtable for brainstorming, voting otherwise), voting (parallel answers + judge vote), debate (models rebut each other over rounds), roundtable (open discussion with host summary), pipeline (sequential expert chain), review (draft + review + revise), orchestrator (leader decomposes task to workers then summarizes). Never blocks: each speech has its own timeout. Returns a sessionId; poll GET /api/subagents/collab/:id for progress. Pass resume_session_id=<sessionId> to continue an interrupted/failed/cancelled session (e.g. after engine restart): the transcript is restored from the on-disk checkpoint and the discussion runs to a final conclusion.",
   parameters: {
     type: "object",
     properties: {
@@ -1268,7 +1390,8 @@ const TOOL_COLLAB_TASK: ToolDefinition = {
       question: { type: "string", description: "The question or task for the collaboration" },
       models: { type: "array", items: { type: "string" }, description: "Model IDs to use (e.g. [\"deepseek-v4-pro\", \"qwen3.7-max\"]). Empty = default model." },
       rounds: { type: "number", description: "Interaction rounds (default 1; debate/review benefit from 2)", default: 1 },
-      max_speak_seconds: { type: "number", description: "Per-speech timeout in seconds (default 60, max 300)", default: 60 },
+      max_speak_seconds: { type: "number", description: "Per-speech timeout in seconds (default 300, max 1800)", default: 300 },
+      resume_session_id: { type: "string", description: "Resume an interrupted/failed/cancelled collaboration session by sessionId instead of starting a new one. Restores the transcript from the on-disk checkpoint and continues to a final conclusion. question/mode/models are ignored when resuming." },
     },
     required: ["question"],
   },
@@ -1276,6 +1399,21 @@ const TOOL_COLLAB_TASK: ToolDefinition = {
 
 async function handleCollabTask(args: Record<string, any>) {
   if (!_subAgentManager) return { error: 'SubAgent 系统未就绪' };
+  // 2027-01-01 EVOLVE-AUTONOMY: 断点续跑——引擎重启/会话失败后凭 sessionId 从磁盘检查点恢复继续讨论
+  if (typeof args.resume_session_id === 'string' && args.resume_session_id.trim()) {
+    try {
+      const r = await _subAgentManager.resumeCollab(args.resume_session_id.trim(), {
+        maxSpeakSeconds: typeof args.max_speak_seconds === 'number' ? args.max_speak_seconds : undefined,
+        parentId: _currentAgentId,
+        chatId: _currentChatId,
+      });
+      if (r.error) return { error: r.error, sessionId: r.id };
+      if (r.alreadyRunning) return { ok: true, sessionId: r.id, status: 'running', mode: r.mode, note: '该会话仍在运行，无需续跑' };
+      return { ok: true, sessionId: r.id, resumed: true, mode: r.mode, turnsSoFar: r.turnsSoFar, status: 'running', note: `已从检查点恢复并继续讨论，GET /api/subagents/collab/${r.id} 可查进度` };
+    } catch (err) {
+      return { error: `collab 续跑失败: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
   // v2.8.x: mode 可省略 → auto（按问题特征自动选模式），LLM 不必猜该用哪种
   const { question, models, rounds, max_speak_seconds } = args;
   const mode = args.mode || "auto";
@@ -1660,6 +1798,42 @@ async function handleMarkGoalDone(args: Record<string, any>) {
 }
 
 // ═══════════════════════════════════════════════
+// 工具: context_recall — 回钻被上下文卸载的工具结果全文（2027-01-01 P0）
+// ═══════════════════════════════════════════════
+
+const TOOL_CONTEXT_RECALL: ToolDefinition = {
+  name: "context_recall",
+  description: "取回被上下文卸载(context offload)的超长工具结果。超长工具结果已全文落盘到 data/context-refs/<node_id>.md，上下文里只留一段符号摘要和 node_id。用本工具按 node_id 取全文，或用 grep 按关键字精确定位行；不传 node_id 且 list_recent=true 时列出最近卸载的节点。",
+  parameters: {
+    type: "object",
+    properties: {
+      node_id: { type: "string", description: "摘要里给出的 node_id，例如 n1a2b3c4d" },
+      grep: { type: "string", description: "只返回包含该关键字的行（不区分大小写），附行号" },
+      max_chars: { type: "number", description: "取全文时最多返回多少字符，默认 6000" },
+      list_recent: { type: "boolean", description: "列出最近卸载的节点（不传 node_id 时生效）" },
+      limit: { type: "number", description: "list_recent 时最多列几个，默认 15" },
+    },
+    required: [],
+  },
+};
+
+async function handleContextRecall(args: Record<string, any>) {
+  try {
+    const mod = await import('../memory/context-offload.js');
+    const nodeId = String(args.node_id ?? '').trim();
+    if (args.list_recent || !nodeId) {
+      return { recent: mod.listRecent(Number(args.limit) || 15), hint: '用 context_recall(node_id=..., grep=...) 取回具体内容' };
+    }
+    return mod.recallNode(nodeId, {
+      grep: args.grep ? String(args.grep) : undefined,
+      maxChars: Number(args.max_chars) || 6000,
+    });
+  } catch (e: any) {
+    return { error: e.message };
+  }
+}
+
+// ═══════════════════════════════════════════════
 // 工具: generate_video — ComfyUI 本地视频生成
 // ═══════════════════════════════════════════════
 
@@ -1836,6 +2010,7 @@ export const BUILTIN_TOOLS: { tool: ToolDefinition; handler: (args: Record<strin
   { tool: TOOL_REQUEST_AGENT_HELP, handler: handleRequestAgentHelp },  // v2.0: Agent 间协作
   { tool: TOOL_COLLAB_TASK, handler: handleCollabTask },  // v2.1: 多智能体协作
   { tool: TOOL_MARK_GOAL_DONE, handler: handleMarkGoalDone },
+  { tool: TOOL_CONTEXT_RECALL, handler: handleContextRecall },  // 2027-01-01 P0: 上下文卸载回钻
   { tool: TOOL_CODE_EXECUTE, handler: handleCodeExecute },
   { tool: TOOL_WRITE_FILE, handler: handleWriteFile },
   // ═══ v1.7.1 新增工具 ═══

@@ -65,7 +65,7 @@ describe('GoalTracker CRUD 与 GoalExecutor.getStatus 协作', () => {
     // 现在列存在 → 正常返回 idle（未执行过）
     const status = GoalExecutor.getStatus(goal.id);
     expect(status).toBeTruthy();
-    expect(status.status).toBe('idle');
+    expect(status!.status).toBe('idle');
     // 清理
     GoalTracker.remove(goal.id);
   });

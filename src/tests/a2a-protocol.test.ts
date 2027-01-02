@@ -4,7 +4,7 @@
  *      鉴权中间件 a2aAuth（2026-12-08 新增：上线前补的回归覆盖）
  */
 import { describe, it, expect } from 'vitest';
-import { buildAgentCard, parseJsonRpc, a2aAuth } from '../routes/a2a.js';
+import { buildAgentCard, parseJsonRpc, a2aAuth, normalizeA2aMethod, A2A_METHOD_ALIASES } from '../routes/a2a.js';
 
 describe('A2A buildAgentCard', () => {
   it('生成符合规范的 Agent Card', () => {
@@ -134,5 +134,44 @@ describe('A2A a2aAuth 鉴权中间件', () => {
       expect(called).toBe(false);
       expect(res.statusCode).toBe(401);
     });
+  });
+});
+
+/**
+ * A2A 方法命名兼容层（2027-01-01）
+ * 背景：Card 自述 0.3.0，但内部实现的是 0.2.x 命名（tasks/send …）。
+ * 对接方按 0.3.x 文档发 message/send 会直接 Method not found —— 别名表解决这个"连不上"问题。
+ */
+describe('A2A 方法别名归一化', () => {
+  it('0.3.x 命名 message/send → tasks/send', () => {
+    expect(normalizeA2aMethod('message/send')).toBe('tasks/send');
+  });
+
+  it('0.3.x 命名 message/stream → tasks/sendSubscribe', () => {
+    expect(normalizeA2aMethod('message/stream')).toBe('tasks/sendSubscribe');
+  });
+
+  it('旧命名与未知方法原样透传（不吞掉 Method not found）', () => {
+    expect(normalizeA2aMethod('tasks/send')).toBe('tasks/send');
+    expect(normalizeA2aMethod('tasks/get')).toBe('tasks/get');
+    expect(normalizeA2aMethod('tasks/list')).toBe('tasks/list');
+    expect(normalizeA2aMethod('whatever/nope')).toBe('whatever/nope');
+  });
+
+  it('别名词典里不包含语义不同的方法（tasks/resubscribe 不能冒充 tasks/sendSubscribe）', () => {
+    expect(Object.keys(A2A_METHOD_ALIASES)).not.toContain('tasks/resubscribe');
+  });
+
+  it('Card 声明了 supportedProtocolVersions，覆盖 0.2.5 与 0.3.0', () => {
+    const card = buildAgentCard({
+      agentId: 'agent-1',
+      name: '灵犀 · 小助手',
+      description: 'test',
+      url: 'http://localhost:3456/a2a',
+      version: '2.0.0',
+    });
+    expect(card.supportedProtocolVersions).toContain('0.3.0');
+    expect(card.supportedProtocolVersions).toContain('0.2.5');
+    expect(String(card['x-lingxi-note'])).toContain('message/send');
   });
 });

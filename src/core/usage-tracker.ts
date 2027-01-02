@@ -1,4 +1,5 @@
 import { inc } from '../middleware/metrics.js';
+import { SessionTokenBudget } from './session-token-budget.js';
 /**
  * Token 使用统计
  *
@@ -29,6 +30,7 @@ interface UsageRecord {
   completionTokens: number;
   totalTokens: number;
   type: 'tool' | 'reply' | 'compaction' | 'summary' | 'reflection';
+  chatId?: string;
 }
 
 /** 内存中最多保留的记录条数 */
@@ -48,6 +50,7 @@ class UsageTrackerClass {
     promptTokens?: number;
     completionTokens?: number;
     type: 'tool' | 'reply' | 'compaction' | 'summary' | 'reflection';
+    chatId?: string;
   }) {
     const promptTokens = usage.promptTokens || 0;
     const completionTokens = usage.completionTokens || 0;
@@ -60,10 +63,16 @@ class UsageTrackerClass {
       completionTokens,
       totalTokens,
       type: usage.type,
+      chatId: usage.chatId,
     };
 
     this.records.push(record);
     this.dirty = true;
+
+    // 会话级预算：只统计真正花钱的 reply/tool 两类（2027-01-01 落地）
+    if (usage.chatId && (usage.type === 'reply' || usage.type === 'tool')) {
+      SessionTokenBudget.add(usage.chatId, totalTokens);
+    }
 
     // 批量裁剪：超额 20% 才一次性截断，把均摊成本降到 O(1)
     if (this.records.length > this.maxRecords * PRUNE_SLACK) {

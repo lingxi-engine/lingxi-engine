@@ -1,228 +1,222 @@
 /**
- * ✅ WIRED（2026-12-21）：已接进生产。index.ts import 了 goal-executor.ts，
- * 并由 GoalExecutor → 引用本文件；GoalTracker.onGoalStarted（GOAL_EXECUTOR_V2=1）
- * 与 /api/goals/:id/exec 都走 GoalExecutor v2 闭环引擎。
+ * task-store.ts — 持久化任务台账 / 断点续传 checkpoint（v2）
+ *
+ * 解决：任务状态只活在内存，进程重启/崩溃后"哪些子任务已完成、跑到第几轮"全丢。
+ * 方案：把每个任务的步骤清单 + 状态 + 产出 + 轮次 + forceComplete 落 SQLite，
+ *       重启 / 看门狗判定卡死后，可读回 checkpoint 断点续跑。
+ *
+ * 2026-12-21 追平（多智能体对比 P0/P1 + v2 闭环引擎接线）：
+ *   - load()：读回 checkpoint（index.ts / Watchdog 续跑用），含 round / forceComplete
+ *   - create(id, title, steps, { forceComplete })：与 index.ts 接线签名一致
+ *   - TaskStep.acceptance：步骤级验收标准（可判定）
+ *   - replan()：保留已完成步骤，替换未完成步骤（失败重试触发的重新规划）
+ *   - incrementRetry()：步骤重试计数持久化，崩溃恢复后不重置
+ *   - setRound()：持久化执行轮次，供 Watchdog 计算 resumeRound
+ *
+ * 表：tasks(id, title, status, steps, round, force_complete, created_at, updated_at)
  */
 
-/**
- * task-store.ts — 任务级 checkpoint 持久化存储（断点续传唯一真相源）
- *
- * 架构升级核心组件之一：
- *  - 目标任务不再是"内存里的会话循环"，而是落盘的任务对象
- *  - 每完成一个原子步骤即把完整状态写入 checkpoint 文件
- *  - 进程崩溃/重启后，从 checkpoint 精确恢复，不丢进度
- *  - 与 SQLite(project_goals) 互补：SQLite 存目标定义，checkpoint 文件存执行状态
- *
- * 设计原则：
- *  - 状态即真相：任何时刻重启都能精确恢复
- *  - 原子写：先写临时文件再 rename，避免写一半损坏
- *  - 幂等：resume 时只补做未完成步骤
- */
-
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync, readdirSync } from 'fs';
-import * as path from 'path';
-import '../storage/db.js';
-
-// ── 类型定义 ──────────────────────────────────────────────
-
-export type TaskStepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+import { getDB } from '../storage/db.js';
 
 export interface TaskStep {
-  id: string;            // 原子步骤唯一 ID（幂等键）
-  name: string;          // 步骤名
-  status: TaskStepStatus;
-  startedAt?: number;
-  finishedAt?: number;
-  result?: string;       // 步骤产出摘要（落盘，供断点恢复）
-  error?: string;        // 失败原因
-  retries: number;       // 已重试次数
+  id: string;
+  description: string;
+  status: 'pending' | 'running' | 'done' | 'failed';
+  agentId?: string;
+  result?: string;
+  retries?: number;
+  /** 步骤级验收标准（可判定）。缺失时该步骤以"有实质产出"为宽松验收。 */
+  acceptance?: string;
 }
 
 export interface TaskCheckpoint {
-  goalId: string;        // 关联目标 ID
-  title: string;         // 目标任务标题
+  id: string;
+  title: string;
+  status: 'running' | 'done' | 'failed' | 'cancelled';
+  steps: TaskStep[];
+  round: number;
+  forceComplete: boolean;
   createdAt: number;
   updatedAt: number;
-  status: 'pending' | 'in_progress' | 'done' | 'failed' | 'stopped';
-  currentStepIndex: number;   // 当前执行到的步骤下标
-  steps: TaskStep[];          // 全部原子步骤清单
-  progress: number;           // 0-100
-  round: number;              // 监督循环轮次
-  lastError?: string;
-  forceComplete: boolean;     // 是否开启强制完成模式
-  meta?: Record<string, any>; // 扩展元数据
 }
 
-// ── 存储路径 ──────────────────────────────────────────────
-
-/** 获取 checkpoint 根目录（默认 site_inner/storage/checkpoints） */
-function getCheckpointDir(): string {
-  const base = process.env.CHECKPOINT_DIR
-    || path.join(process.cwd(), 'storage', 'checkpoints');
-  if (!existsSync(base)) mkdirSync(base, { recursive: true });
-  return base;
-}
-
-function checkpointPath(goalId: string): string {
-  return path.join(getCheckpointDir(), `${sanitize(goalId)}.checkpoint.json`);
-}
-
-function sanitize(s: string): string {
-  return s.replace(/[^a-zA-Z0-9_-]/g, '_');
-}
-
-// ── 核心 API ──────────────────────────────────────────────
+/** 兼容旧别名 */
+export type PersistedTask = TaskCheckpoint;
 
 export class TaskStore {
-  /** 创建任务清单（原子步骤分解后调用） */
-  static create(goalId: string, title: string, stepNames: string[], opts?: { forceComplete?: boolean; meta?: Record<string, any> }): TaskCheckpoint {
-    const steps: TaskStep[] = stepNames.map((name, i) => ({
+  /** 创建任务台账。steps 可携带 acceptance；opts.forceComplete 标记强制完成模式。 */
+  static create(
+    taskId: string,
+    title: string,
+    steps: Array<{ description: string; agentId?: string; acceptance?: string }> = [],
+    opts: { forceComplete?: boolean } = {},
+  ): TaskCheckpoint {
+    const db = getDB();
+    const now = Date.now();
+    const stepObjs: TaskStep[] = steps.map((s, i) => ({
       id: `step-${i + 1}`,
-      name,
-      status: 'pending',
+      description: s.description,
+      status: 'pending' as const,
+      agentId: s.agentId,
+      acceptance: s.acceptance,
       retries: 0,
     }));
-    const cp: TaskCheckpoint = {
-      goalId,
-      title,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      status: 'in_progress',
-      currentStepIndex: 0,
-      steps,
-      progress: 0,
-      round: 0,
-      forceComplete: opts?.forceComplete ?? false,
-      meta: opts?.meta,
-    };
-    TaskStore.save(cp);
-    return cp;
+    const forceComplete = opts.forceComplete ? 1 : 0;
+    db.run(
+      `INSERT OR REPLACE INTO tasks (id, title, status, steps, round, force_complete, created_at, updated_at)
+       VALUES (?, ?, 'running', ?, 0, ?, ?, ?)`,
+      [taskId, title, JSON.stringify(stepObjs), forceComplete, now, now]
+    );
+    return { id: taskId, title, status: 'running', steps: stepObjs, round: 0, forceComplete: !!opts.forceComplete, createdAt: now, updatedAt: now };
   }
 
-  /** 读取 checkpoint（不存在返回 null） */
-  static load(goalId: string): TaskCheckpoint | null {
-    const p = checkpointPath(goalId);
-    if (!existsSync(p)) return null;
+  /** 读回 checkpoint（断点续传 / 看门狗续跑用）。不存在返回 null。 */
+  static load(taskId: string): TaskCheckpoint | null {
     try {
-      return JSON.parse(readFileSync(p, 'utf8')) as TaskCheckpoint;
-    } catch (e: any) {
-      console.error(`[TaskStore] checkpoint 读取失败 ${p}:`, e?.message || e);
+      const db = getDB();
+      const stmt = db.prepare('SELECT * FROM tasks WHERE id = ?');
+      stmt.bind([taskId]);
+      if (stmt.step()) {
+        const row = stmt.getAsObject() as any;
+        stmt.free();
+        return TaskStore._fromRow(row);
+      }
+      stmt.free();
       return null;
+    } catch {
+      return null; // tasks 表尚未初始化等异常 → 视为无 checkpoint
     }
   }
 
-  /** 原子保存 checkpoint */
-  static save(cp: TaskCheckpoint): void {
-    cp.updatedAt = Date.now();
-    const p = checkpointPath(cp.goalId);
-    const tmp = `${p}.tmp`;
-    try {
-      writeFileSync(tmp, JSON.stringify(cp, null, 2), 'utf8');
-      renameSync(tmp, p);
-    } catch (e: any) {
-      console.error(`[TaskStore] checkpoint 保存失败 ${p}:`, e?.message || e);
-      try { writeFileSync(p, JSON.stringify(cp, null, 2), 'utf8'); } catch (e2: any) {
-        console.error(`[TaskStore] checkpoint 兜底保存也失败:`, e2?.message || e2);
+  /** get 是 load 的别名（内部代码 / 测试沿用） */
+  static get(taskId: string): TaskCheckpoint | null {
+    return TaskStore.load(taskId);
+  }
+
+  static updateStep(taskId: string, stepId: string, status: TaskStep['status'], result?: string): void {
+    const task = TaskStore.load(taskId);
+    if (!task) return;
+    const step = task.steps.find(s => s.id === stepId);
+    if (!step) return;
+    step.status = status;
+    if (result !== undefined) step.result = result;
+    TaskStore._saveSteps(taskId, task.steps);
+  }
+
+  /** 步骤重试计数 +1（持久化）。返回自增后的重试次数。 */
+  static incrementRetry(taskId: string, stepId: string): number {
+    const task = TaskStore.load(taskId);
+    if (!task) return 0;
+    const step = task.steps.find(s => s.id === stepId);
+    if (!step) return 0;
+    step.retries = (step.retries || 0) + 1;
+    TaskStore._saveSteps(taskId, task.steps);
+    return step.retries;
+  }
+
+  /**
+   * 重新规划：保留已完成（done）步骤，用新步骤替换其余（pending/running/failed）。
+   * 新步骤 id 接续编号，避免与已完成步骤冲突。返回替换后的完整步骤列表。
+   */
+  static replan(
+    taskId: string,
+    newSteps: Array<{ description: string; agentId?: string; acceptance?: string }>,
+  ): TaskStep[] {
+    const task = TaskStore.load(taskId);
+    if (!task) return [];
+    const done = task.steps.filter(s => s.status === 'done');
+    const fresh: TaskStep[] = newSteps.map((s, i) => ({
+      id: `step-${done.length + i + 1}`,
+      description: s.description,
+      status: 'pending' as const,
+      agentId: s.agentId,
+      acceptance: s.acceptance,
+      retries: 0,
+    }));
+    const steps = [...done, ...fresh];
+    const db = getDB();
+    db.run('UPDATE tasks SET steps = ?, status = ?, updated_at = ? WHERE id = ?', [JSON.stringify(steps), 'running', Date.now(), taskId]);
+    return steps;
+  }
+
+  static setStatus(taskId: string, status: TaskCheckpoint['status']): void {
+    const db = getDB();
+    db.run('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?', [status, Date.now(), taskId]);
+  }
+
+  /** 持久化执行轮次（Watchdog 据此计算 resumeRound） */
+  static setRound(taskId: string, round: number): void {
+    const db = getDB();
+    db.run('UPDATE tasks SET round = ?, updated_at = ? WHERE id = ?', [round, Date.now(), taskId]);
+  }
+
+  /** 列出所有未完成的任务（重启恢复用） */
+  static listUnfinished(): TaskCheckpoint[] {
+    const db = getDB();
+    const stmt = db.prepare("SELECT * FROM tasks WHERE status = 'running' ORDER BY created_at ASC");
+    const tasks: TaskCheckpoint[] = [];
+    while (stmt.step()) tasks.push(TaskStore._fromRow(stmt.getAsObject() as any));
+    stmt.free();
+    return tasks;
+  }
+
+  static remove(taskId: string): void {
+    const db = getDB();
+    db.run('DELETE FROM tasks WHERE id = ?', [taskId]);
+  }
+
+  private static _saveSteps(taskId: string, steps: TaskStep[]): void {
+    const db = getDB();
+    db.run('UPDATE tasks SET steps = ?, updated_at = ? WHERE id = ?', [JSON.stringify(steps), Date.now(), taskId]);
+  }
+
+  private static _fromRow(row: any): TaskCheckpoint {
+    let steps: TaskStep[] = [];
+    try { steps = JSON.parse(row.steps || '[]'); } catch { steps = []; }
+    return {
+      id: row.id,
+      title: row.title,
+      status: row.status,
+      steps,
+      round: row.round || 0,
+      forceComplete: !!row.force_complete,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+}
+
+export function initTaskStoreTable(): void {
+  const db = getDB();
+  db.run(`
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'running',
+      steps TEXT NOT NULL DEFAULT '[]',
+      round INTEGER DEFAULT 0,
+      force_complete INTEGER DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )
+  `);
+  // 老库（表已存在、缺 round/force_complete 列）走 ALTER TABLE 补列；新库 no-op。
+  try {
+    const existing = new Set(
+      (db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>).map(c => c.name)
+    );
+    const cols: Array<[string, string]> = [
+      ['round', 'INTEGER DEFAULT 0'],
+      ['force_complete', 'INTEGER DEFAULT 0'],
+    ];
+    for (const [name, ddl] of cols) {
+      if (!existing.has(name)) {
+        db.run(`ALTER TABLE tasks ADD COLUMN ${name} ${ddl}`);
+        console.log(`[TaskStore] 迁移：tasks 补列 ${name}`);
       }
     }
+  } catch (e: any) {
+    console.warn('[TaskStore] 补列迁移失败（不影响启动）:', e?.message || e);
   }
-
-  /** 标记某步骤完成 */
-  static markStepDone(goalId: string, stepIndex: number, result?: string): TaskCheckpoint | null {
-    const cp = TaskStore.load(goalId);
-    if (!cp) return null;
-    const step = cp.steps[stepIndex];
-    if (step) {
-      step.status = 'done';
-      step.finishedAt = Date.now();
-      if (result !== undefined) step.result = result;
-      // 推进当前步骤
-      if (cp.currentStepIndex <= stepIndex) cp.currentStepIndex = stepIndex + 1;
-    }
-    cp.progress = Math.round((cp.steps.filter(s => s.status === 'done').length / cp.steps.length) * 100);
-    if (cp.steps.every(s => s.status === 'done')) cp.status = 'done';
-    TaskStore.save(cp);
-    return cp;
-  }
-
-  /** 标记某步骤失败（记录错误，自动重试计数） */
-  static markStepFailed(goalId: string, stepIndex: number, error: string): TaskCheckpoint | null {
-    const cp = TaskStore.load(goalId);
-    if (!cp) return null;
-    const step = cp.steps[stepIndex];
-    if (step) {
-      step.status = 'failed';
-      step.error = error;
-      step.retries += 1;
-    }
-    cp.lastError = error;
-    TaskStore.save(cp);
-    return cp;
-  }
-
-  /** 重置失败步骤为 pending（供重试） */
-  static resetStep(goalId: string, stepIndex: number): TaskCheckpoint | null {
-    const cp = TaskStore.load(goalId);
-    if (!cp) return null;
-    const step = cp.steps[stepIndex];
-    if (step) {
-      step.status = 'pending';
-      step.error = undefined;
-    }
-    TaskStore.save(cp);
-    return cp;
-  }
-
-  /** 更新整体状态（done/failed/stopped/in_progress） */
-  static setStatus(goalId: string, status: TaskCheckpoint['status'], message?: string): void {
-    const cp = TaskStore.load(goalId);
-    if (!cp) return;
-    cp.status = status;
-    if (message) cp.lastError = message;
-    if (status === 'done') cp.progress = 100;
-    TaskStore.save(cp);
-  }
-
-  /** 更新强推完成模式 */
-  static setForceComplete(goalId: string, on: boolean): void {
-    const cp = TaskStore.load(goalId);
-    if (!cp) return;
-    cp.forceComplete = on;
-    TaskStore.save(cp);
-  }
-
-  /** 更新轮次 */
-  static setRound(goalId: string, round: number): void {
-    const cp = TaskStore.load(goalId);
-    if (!cp) return;
-    cp.round = round;
-    TaskStore.save(cp);
-  }
-
-  /** 删除 checkpoint */
-  static remove(goalId: string): void {
-    const p = checkpointPath(goalId);
-    try { if (existsSync(p)) unlinkSync(p); } catch { /* ignore */ }
-  }
-
-  /** 列出所有未完成的 checkpoint（启动时断点恢复用） */
-  static listIncomplete(): TaskCheckpoint[] {
-    const dir = getCheckpointDir();
-    const all: TaskCheckpoint[] = [];
-    try {
-      const files = readdirSync(dir).filter((f: string) => f.endsWith('.checkpoint.json'));
-      for (const f of files) {
-        try {
-          const cp = JSON.parse(readFileSync(path.join(dir, f), 'utf8')) as TaskCheckpoint;
-          if (cp.status === 'in_progress' || cp.status === 'pending') all.push(cp);
-        } catch { /* ignore bad file */ }
-      }
-    } catch { /* ignore */ }
-    return all;
-  }
-
-  /** 是否存在 checkpoint */
-  static has(goalId: string): boolean {
-    return existsSync(checkpointPath(goalId));
-  }
+  db.run('CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)');
 }
