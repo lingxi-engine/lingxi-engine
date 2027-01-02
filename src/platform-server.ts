@@ -931,7 +931,7 @@ function cleanExpiredInstances() {
     if (inst.online && inst.lastHeartbeat < cutoff) {
       inst.online = false;
       sqlDb.run(`UPDATE instances SET online = 0 WHERE id = $id`, { $id: id });
-      console.log(`[Mesh] 实例超时下线: ${id}`);
+      console.warn(`[Mesh] 实例超时下线: ${id}`);
     }
   }
   // 也检查 DB 中的

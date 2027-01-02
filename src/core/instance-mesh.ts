@@ -19,7 +19,7 @@ import WebSocket from 'ws';
 import { setMeshInstanceIdProvider } from '../net/lan-discovery.js';
 import type { P2PManager, P2PSignal } from '../net/p2p-link.js';
 import { getDataDir } from '../storage/db.js';
-import { signMeshMessage } from './mesh-security.js';
+import './mesh-security.js';
 
 let wsSocket: WebSocket | null = null;
 let instanceId: string = '';
@@ -161,7 +161,7 @@ async function sendHeartbeat(
  * 初始化 WebRTC P2P 层（node-datachannel 缺失时整体降级为纯 relay）
  * 必须在 startInstanceMesh 之后调用；getPublicKey 用于 peer.key 广播（E2EE 公钥交换）
  */
-export async function initP2P(opts: {
+export async function initP2P(_opts: {
   getPublicKey?: () => string;
   getPrivateKey?: () => Buffer | null;
   enabled?: boolean;

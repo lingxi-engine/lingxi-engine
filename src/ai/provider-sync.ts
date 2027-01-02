@@ -5,8 +5,8 @@
  * 抽出的另一层好处：这段「用户编辑优先、自动发现模型并集」的规则终于有了名字，
  * 以后讨论「模型为什么会自己回来/消失」时可以指到具体函数。
  */
-import type { ProviderRegistry } from './provider-registry.js';
 import type { AIHub } from './hub.js';
+import type { ProviderRegistry } from './provider-registry.js';
 
 export function syncProviderRegistryToHub(providerRegistry: ProviderRegistry, aiHub: AIHub): void {
   // ── 启动同步：providers.json ⇄ AIHub 双向对齐 ──

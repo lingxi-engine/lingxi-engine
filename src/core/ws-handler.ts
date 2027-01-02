@@ -4,8 +4,8 @@ import { getChatParticipants, getChatById } from '../storage/db.js';
 import { dispatchDebateSummary, dispatchRoundtableNext, dispatchVoteSummary, dispatchBrainstormNext } from "./chat-modes.js";
 import { Orchestrator, ORCHESTRATOR_DEFAULT_TIMEOUT_MS, type TaskNode } from "./orchestrator.js";
 import type { MessageRouter } from "./router.js";
-import type { SubAgentManager } from "./subagent-manager.js";
 import { steerManager } from "./steer.js";
+import type { SubAgentManager } from "./subagent-manager.js";
 
 // === 长任务状态追踪（支持断点续做）===
 interface TaskPlan {

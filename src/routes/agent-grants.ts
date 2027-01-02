@@ -15,10 +15,10 @@
  *   - 设为 'enforce' 同 on（显式写法，便于阅读）
  */
 import type { Express, RequestHandler } from 'express';
-import { getDB } from '../storage/db.js';
 import { getLanInstanceId, getLanPeer } from '../net/lan-discovery.js';
-import { sendToPeer } from '../net/lan-transport.js';
 import { xlanAlias, isXlanAlias } from '../net/lan-identity.js';
+import { sendToPeer } from '../net/lan-transport.js';
+import { getDB } from '../storage/db.js';
 
 export interface AgentGrantsDeps {
   requireAuth: RequestHandler;
@@ -609,7 +609,7 @@ export function startGrantReminders(intervalMs = 30 * 60 * 1000): () => number {
   try {
     sweep(); // 启动即扫一次，重启后立刻补发漏掉的提醒
     const timer = setInterval(sweep, Math.max(60_000, intervalMs));
-    if (typeof (timer as any).unref === 'function') (timer as any).unref();
+    if (typeof (timer as unknown as { unref?: unknown }).unref === 'function') (timer as unknown as { unref: () => void }).unref();
     console.log(`[grants] reminder scheduler started, interval=${Math.round(Math.max(60_000, intervalMs) / 60000)}min`);
   } catch (e: any) {
     console.warn(`[grants] reminder scheduler skipped: ${e?.message}`);

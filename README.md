@@ -16,7 +16,7 @@
 
 - 🤖 **AI Agent 双向对话** — 每个用户自带 AI 分身，群聊中真人与 Agent 共存
 - 🧠 **推理过程可视化** — 支持 DeepSeek R1 / OpenAI o1 等推理模型的思考链流式展示
-- 🔧 **56 个内置工具** — web_search / code_execute / shell_exec / 文件读写 / 时间计算 / Git 操作 / 子代理委派 / 多模型协作
+- 🔧 **57 个内置工具** — web_search / code_execute / shell_exec / 文件读写 / 时间计算 / Git 操作 / 子代理委派 / 多模型协作
 - 🛡️ **安全沙箱** — Docker 隔离执行代码和命令，**需显式开启**（见下方说明）
 - 📦 **零依赖前端** — 单文件 HTML，无需 React/Vue
 - 🔌 **9 个消息渠道** — Telegram / Signal / iMessage / Discord / Slack / WhatsApp / 飞书 / 企业微信 / QQ Bot
@@ -99,7 +99,7 @@ index.ts (4468 行)                    ← HTTP + WebSocket 主入口
 │   ├── retry-coordinator.ts          ← 统一自动重试
 │   └── watchdog.ts                   ← 进程守护
 ├── src/tools/
-│   ├── builtin.ts                    ← 56 个内置工具 + Docker沙箱集成
+│   ├── builtin.ts                    ← 57 个内置工具 + Docker沙箱集成
 │   ├── executor.ts                   ← 工具调用循环 (默认 50 轮工具循环)
 │   ├── search-providers.ts           ← Web 搜索 (多 Provider)
 │   ├── auto-skill.ts                 ← 自动技能学习

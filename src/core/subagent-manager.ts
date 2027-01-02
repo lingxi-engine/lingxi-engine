@@ -11,8 +11,8 @@
 
 import * as nodeFs from 'node:fs';
 import * as nodePath from 'node:path';
-import { runToolsLoop } from "../tools/executor.js";
 import { streamChat } from "../ai/stream-chat.js";
+import { runToolsLoop } from "../tools/executor.js";
 import { appendLedger, loadCollabCheckpoint, saveCollabCheckpoint } from './subagent-ledger.js';
 
 
@@ -401,7 +401,7 @@ export class SubAgentManager {
    */
   registerAgentMessageHandler(agentId: string, handler: AgentMessageHandler): void {
     if (this.messageHandlers.has(agentId)) {
-      console.log(`[SubAgent] Agent ${agentId} 消息处理器已存在，跳过重复注册`);
+      console.warn(`[SubAgent] Agent ${agentId} 消息处理器已存在，跳过重复注册`);
       return;
     }
     this.messageHandlers.set(agentId, handler);
@@ -1001,7 +1001,7 @@ export class SubAgentManager {
     const settled = await Promise.allSettled(live.map(async (m) => {
       let think = '';
       const stance = stanceHint ? stanceHint(m) : '';
-      const c = await this.collabSpeak(m, this.collabSystem(m), `问题：${question}\n\n${stance ? stance + '\n\n' : ''}请直接给出你的观点和理由。本轮是首轮独立发言，你看不到其他模型的观点，不要预设或反驳任何「对方」，只陈述你自己的立场和理由。`, maxSpeakMs, signal, (chunk) => {
+      const c = await this.collabSpeak(m, this.collabSystem(m), `问题：${question}\n\n${stance ? `${stance}\n\n` : ''}请直接给出你的观点和理由。本轮是首轮独立发言，你看不到其他模型的观点，不要预设或反驳任何「对方」，只陈述你自己的立场和理由。`, maxSpeakMs, signal, (chunk) => {
         // v2.8.x: 协作发言的思考过程：累积到本轮 transcript，并实时推 think 事件
         think += chunk;
         this.emitCollabEvent(session, 'think', { model: m, role: 'speak', round, think: chunk });
@@ -1117,7 +1117,7 @@ export class SubAgentManager {
     if (candidates.length <= 1) return candidates[0] || null;
     const host = this.collabLiveFirst(session, session.models);
     const text = this.collabTranscriptText(session);
-    const prompt = '问题：' + question + '\n\n讨论记录：\n' + text + '\n\n候选成员：' + candidates.join('、') + '\n\n作为主持人，请判断下一位最适合发言的成员。只输出该成员的模型名，不要任何解释。';
+    const prompt = `问题：${question}\n\n讨论记录：\n${text}\n\n候选成员：${candidates.join('、')}\n\n作为主持人，请判断下一位最适合发言的成员。只输出该成员的模型名，不要任何解释。`;
     try {
       const pick = await this.collabSpeak(host, this.collabSystem(host), prompt, maxSpeakMs, signal, undefined, 300, (u) => this.addCollabUsage(session, host, u));
       if (!pick || signal.aborted) return null;
@@ -1242,7 +1242,7 @@ export class SubAgentManager {
           () => reject(new Error(`collabSpeak hard-timeout after ${timeoutMs}ms (model=${model})`)),
           timeoutMs + 3000
         );
-        if (hardTimer && (hardTimer as any).unref) (hardTimer as any).unref();
+        if (hardTimer && (hardTimer as unknown as { unref?: unknown }).unref) (hardTimer as unknown as { unref: () => void }).unref();
       });
       const _collabRes = this.resolveCollabClient(model);
       // FIX-TIMEOUT: 改走流式层 —— 思考模型实时流式吐 reasoning，不再非流式黑盒等待；

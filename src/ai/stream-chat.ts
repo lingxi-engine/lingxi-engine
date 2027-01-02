@@ -71,7 +71,7 @@ export function streamTimeoutDefaults(): { idleMs: number; firstChunkMs: number;
 }
 
 function unref(t: ReturnType<typeof setTimeout> | undefined): void {
-  if (t && typeof (t as any).unref === 'function') (t as any).unref();
+  if (t && typeof (t as unknown as { unref?: unknown }).unref === 'function') (t as unknown as { unref: () => void }).unref();
 }
 
 export async function streamChat(opts: StreamChatOptions): Promise<StreamChatResult> {
@@ -89,7 +89,6 @@ export async function streamChat(opts: StreamChatOptions): Promise<StreamChatRes
   }
 
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  let hardTimer: ReturnType<typeof setTimeout> | undefined;
   let gotAnyChunk = false;
   const armIdle = () => {
     if (idleTimer) clearTimeout(idleTimer);
@@ -97,7 +96,7 @@ export async function streamChat(opts: StreamChatOptions): Promise<StreamChatRes
     idleTimer = setTimeout(() => { abortReason = 'idle'; try { ctrl.abort(); } catch { /* ignore */ } }, wait);
     unref(idleTimer);
   };
-  hardTimer = setTimeout(() => { abortReason = 'hard'; try { ctrl.abort(); } catch { /* ignore */ } }, hardMs);
+  const hardTimer = setTimeout(() => { abortReason = 'hard'; try { ctrl.abort(); } catch { /* ignore */ } }, hardMs);
   unref(hardTimer);
   armIdle();
 

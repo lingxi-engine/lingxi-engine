@@ -73,7 +73,7 @@ export class LanSocialHub {
     this.repairLegacyGroupOwners();
     // 每 10 秒尝试把离线队列补发给已上线的邻居
     this.outboxTimer = setInterval(() => { this.flushOutbox().catch(() => {}); }, 10000);
-    if (this.outboxTimer && typeof (this.outboxTimer as any).unref === 'function') (this.outboxTimer as any).unref();
+    if (this.outboxTimer && typeof (this.outboxTimer as unknown as { unref?: unknown }).unref === 'function') (this.outboxTimer as unknown as { unref: () => void }).unref();
   }
 
   // ════════════════════════════════════════════

@@ -162,4 +162,4 @@ const _saveTimer = setInterval(() => {
   const { map, dirty } = SessionTokenBudget._snapshot();
   if (dirty && !saveBudget(map)) SessionTokenBudget._markDirty();
 }, 30000);
-if (typeof (_saveTimer as any)?.unref === 'function') (_saveTimer as any).unref();
+if (typeof (_saveTimer as unknown as { unref?: unknown })?.unref === 'function') (_saveTimer as unknown as { unref: () => void }).unref();

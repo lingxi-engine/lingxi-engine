@@ -57,10 +57,10 @@ const dockerReady: Promise<void> = import('../core/docker-sandbox.js').then(mod 
     console.log('[Tools] Docker 沙箱已启用（shell_exec / code_execute 在隔离容器中运行）');
   } else {
     console.warn('[Security] Docker unavailable - shell_exec/code_execute will run ON THE HOST (degraded mode). Install Docker or set SANDBOX_ENABLED=true for confinement.');
-    console.log('[Tools] Docker 不可用，回退到内置沙箱（安全级别：标准）');
+    console.warn('[Tools] Docker 不可用，回退到内置沙箱（安全级别：标准）');
   }
 }).catch(() => {
-  console.log('[Tools] Docker 沙箱模块加载失败，回退到内置沙箱');
+  console.warn('[Tools] Docker 沙箱模块加载失败，回退到内置沙箱');
 });
 // 确保首次工具调用前 Docker 至少尝试加载过
 export async function ensureDockerReady() { await dockerReady; }
@@ -759,7 +759,7 @@ function rewriteOnePsSegment(seg: string): string {
   let body = seg.slice(idx).replace(/^-(?:command|c)\b\s*/i, '').trim();
   let suffix = '';
   const tm = /\s+((?:2>&1|1>&2|2>nul|1>nul))\s*$/i.exec(body);
-  if (tm) { suffix = ' ' + tm[1]; body = body.slice(0, tm.index).trim(); }
+  if (tm) { suffix = ` ${tm[1]}`; body = body.slice(0, tm.index).trim(); }
   if (!body.startsWith('"') || !body.endsWith('"')) return seg;
   const inner = body.slice(1, -1);
   if (!/["%^\r\n]/.test(inner)) return seg;   // 无嵌套引号/百分号 → cmd 本来就传得过去

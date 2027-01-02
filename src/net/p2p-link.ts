@@ -179,7 +179,7 @@ export class P2PManager {
         conn.state = 'disconnected';
       }
     }, RECONNECT_DELAY_MS);
-    if (typeof (conn.reconnectTimer as any).unref === 'function') (conn.reconnectTimer as any).unref();
+    if (typeof (conn.reconnectTimer as unknown as { unref?: unknown }).unref === 'function') (conn.reconnectTimer as unknown as { unref: () => void }).unref();
   }
 
   /** 主动向 peer 发起连接（initiator 规则：selfId < peerId 时本方 createDataChannel） */

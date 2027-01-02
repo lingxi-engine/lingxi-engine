@@ -239,7 +239,7 @@ export async function updateAgentMemoryWithChecks(
     const isDup = await globalDedup.checkAndAdd(key, value, scope);
     if (isDup) {
       skippedKeys.push(key);
-      console.log(`[MemoryDedup] 跳过重复 fact: ${key} = ${value.slice(0, 50)}`);
+      console.warn(`[MemoryDedup] 跳过重复 fact: ${key} = ${value.slice(0, 50)}`);
     } else {
       dedupedFacts[key] = value;
       persistSignature(scope, key);
@@ -335,7 +335,7 @@ export async function upsertChatMemoryWithChecks(
     const isDup = await globalDedup.checkAndAdd(key, value, scope);
     if (isDup) {
       skippedKeys.push(key);
-      console.log(`[MemoryDedup] 跳过重复 chat fact: ${key} = ${value.slice(0, 50)}`);
+      console.warn(`[MemoryDedup] 跳过重复 chat fact: ${key} = ${value.slice(0, 50)}`);
     } else {
       dedupedFacts[key] = value;
       persistSignature(scope, key);

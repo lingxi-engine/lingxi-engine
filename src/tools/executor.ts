@@ -17,13 +17,13 @@ import { streamChat } from "../ai/stream-chat.js";
 import "../core/autonomy.js";
 import { estimateMessagesTokens } from "../core/compaction.js";
 import { runWithRetry, retryBudgetFromEnv, describeRetryEvents, classifyErrorReason } from "../core/retry-coordinator.js";
-import { UsageTracker } from "../core/usage-tracker.js";
 import { steerManager, steerCommandsToUserMessage } from "../core/steer.js";
-import { setDelegateContext } from "./builtin.js";
+import { UsageTracker } from "../core/usage-tracker.js";
 import { maybeOffloadToolResult } from "../memory/context-offload.js";
+import { setDelegateContext } from "./builtin.js";
 import type { ToolRegistry } from "./registry.js";
-import { isToolCallInMessage, safeJsonParse, type ToolDefinition, type ToolCallRequest, type ToolCallResult } from "./types.js";
 import { TOOL_ARGS_PREVIEW_LIMIT, formatToolArgsRecord, previewToolArgs, writeToolArgsSidecar } from "./tool-log.js";
+import { isToolCallInMessage, safeJsonParse, type ToolDefinition, type ToolCallRequest, type ToolCallResult } from "./types.js";
 
 // ═══════════════════════════════════════════════
 // 类型定义

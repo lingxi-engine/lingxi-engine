@@ -902,7 +902,7 @@ export class AIHub {
       }
       return nvidiaEntry.config.models;
     } catch (err: any) {
-      console.log(`[AI Hub] NVIDIA NIM 连接失败: ${err.message}`);
+      console.warn(`[AI Hub] NVIDIA NIM 连接失败: ${err.message}`);
       // 保持推荐列表不变（API 可用但模型列表接口可能有变化）
       return nvidiaEntry.config.models;
     }

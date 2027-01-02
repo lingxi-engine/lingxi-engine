@@ -21,10 +21,10 @@
  */
 
 import { getDB } from '../storage/db.js';
-import { ProjectGoal, GoalTracker } from './goal-tracker.js';
-import { TaskStore, TaskStep } from './task-store.js';
-import { Watchdog } from './watchdog.js';
 import { ContextRoller } from './context-roller.js';
+import { GoalTracker, type ProjectGoal } from './goal-tracker.js';
+import { TaskStore, type TaskStep } from './task-store.js';
+import { Watchdog } from './watchdog.js';
 
 interface GoalExecSession {
   goalId: string;
@@ -225,7 +225,7 @@ export class GoalExecutor {
       if (!ok && session.status === 'running') {
         if (session.replans < this.MAX_REPLAN) {
           session.replans++;
-          console.log(`[GoalExecutor] 步骤失败，触发第 ${session.replans} 次重新规划`);
+          console.warn(`[GoalExecutor] 步骤失败，触发第 ${session.replans} 次重新规划`);
           const remaining = session.steps.slice(i).filter(s => s.status !== 'done');
           const newSteps = await this.replanSteps(goal, session, step, remaining);
           session.steps = TaskStore.replan(goal.id, newSteps.map(s => ({ description: s.description, agentId: s.agentId, acceptance: s.acceptance })));
@@ -302,7 +302,7 @@ export class GoalExecutor {
   }
 
   // ─── P0：目标缺完成标准时自动补全 ───
-  private static async ensureAcceptance(goal: ProjectGoal, session: GoalExecSession): Promise<void> {
+  private static async ensureAcceptance(goal: ProjectGoal, _session: GoalExecSession): Promise<void> {
     if (goal.acceptanceCriteria && goal.acceptanceCriteria.trim()) return;
     try {
       const agent = this.pickAgent();
@@ -390,7 +390,7 @@ ${doneSummary}
       if (session.status !== 'running') return false;
       if (attempt > 0) {
         const n = TaskStore.incrementRetry(goal.id, step.id);
-        console.log(`[GoalExecutor] 步骤 "${step.description}" 第 ${n} 次重试`);
+        console.warn(`[GoalExecutor] 步骤 "${step.description}" 第 ${n} 次重试`);
         this.broadcast({ type: 'goal_exec_retry', goalId: goal.id, stepId: step.id, attempt: n });
       }
       const ok = await this.executeStep(goal, session, step, attempt);
@@ -459,7 +459,7 @@ ${result.slice(0, 3000)}
   }
 
   // ─── 目标级验收 ───
-  private static async verifyGoal(goal: ProjectGoal, results: string, session: GoalExecSession): Promise<{ status: 'pass' | 'partial' | 'fail'; reason: string }> {
+  private static async verifyGoal(goal: ProjectGoal, results: string, _session: GoalExecSession): Promise<{ status: 'pass' | 'partial' | 'fail'; reason: string }> {
     const agent = this.pickAgent();
     if (!agent) return { status: 'fail', reason: '无可用智能体验收' };
     const prompt = `你是目标验收评审。请判断以下执行结果是否达成了目标。

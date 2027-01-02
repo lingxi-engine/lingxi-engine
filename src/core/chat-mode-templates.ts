@@ -503,7 +503,7 @@ function startConfigWatcher(): void {
     }
   });
   // 关键：轮询监听器默认会吊住事件循环，CLI/一次性脚本会退不出去
-  try { (watcher as any)?.unref?.(); } catch { /* ignore */ }
+  try { (watcher as unknown as { unref?: () => void })?.unref?.(); } catch { /* ignore */ }
   watcherStarted = true;
 }
 

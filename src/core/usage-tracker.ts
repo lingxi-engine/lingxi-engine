@@ -275,4 +275,4 @@ const _saveTimer = setInterval(() => {
   const { records, dirty } = UsageTracker._snapshot();
   if (dirty && !saveUsage(records)) UsageTracker._markDirty();
 }, 30000); // 每30秒检查一次
-if (typeof (_saveTimer as any)?.unref === 'function') (_saveTimer as any).unref();
+if (typeof (_saveTimer as unknown as { unref?: unknown })?.unref === 'function') (_saveTimer as unknown as { unref: () => void }).unref();

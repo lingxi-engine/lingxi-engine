@@ -2,12 +2,12 @@ import { existsSync, readFileSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import OpenAI from "openai";
+import { streamChat } from "../ai/stream-chat.js";
 import { scheduleMemoryForReply, formatScheduledMemory, type SchedulableFact } from "../memory/memory-scheduler.js";
 import { upsertChatMemoryWithChecks, updateAgentMemoryWithChecks } from "../memory/memory-write-integration.js";
 import { getChatMemory, getDB, getChatMode, sanitizeMemoryInput, trimMemoryText, getDataDir, queryObjects } from "../storage/db.js";
 import { shouldCreateSkill, createSkillFromSession } from "../tools/auto-skill.js";
 import { runToolsLoop, prepareMessagesForRequest, type ChatMessage } from "../tools/executor.js";
-import { streamChat } from "../ai/stream-chat.js";
 import type { ToolRegistry } from "../tools/registry.js";
 import type { Agent, Database, AgentManager } from "../types/index.js";
 import { decideAutoResume } from "./autonomy.js";
@@ -1432,7 +1432,7 @@ export class MessageRouter {
     // P2-1: 反思并发锁 —— 同一 key 反思进行中则跳过，避免读写竞态
     const lockKey = chatId ? `${chatId}:${agentId}` : agentId;
     if (this.reflectionInFlight.has(lockKey)) {
-      console.log(`[Router] 记忆反思已在进行中，跳过: ${lockKey}`);
+      console.warn(`[Router] 记忆反思已在进行中，跳过: ${lockKey}`);
       return;
     }
     this.reflectionInFlight.add(lockKey);

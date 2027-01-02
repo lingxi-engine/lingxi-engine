@@ -170,7 +170,7 @@ function dispatchFree(
       agentId: fallback.id,
       triggerMessage: { id: 'msg-free-fallback', content, senderId },
     });
-    console.log(`[ChatModes] free 模式兜底：强制分派给 ${fallback.displayName || fallback.id}`);
+    console.warn(`[ChatModes] free 模式兜底：强制分派给 ${fallback.displayName || fallback.id}`);
   }
   return { responses };
 }

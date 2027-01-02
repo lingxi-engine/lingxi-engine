@@ -156,7 +156,7 @@ export class ApprovalManager {
     const resolver3 = this.resolvers.get(id);
     if (resolver3) { this.resolvers.delete(id); resolver3(req); }
     const waitTimer3 = this.timers.get(`${id}-wait`); if (waitTimer3) clearTimeout(waitTimer3);
-    console.log(`[Approval] 超时 ${id}`);
+    console.warn(`[Approval] 超时 ${id}`);
   }
 
   /**

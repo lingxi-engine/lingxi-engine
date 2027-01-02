@@ -208,7 +208,7 @@ setInterval(() => {
   for (const [id, inst] of instances) {
     if (inst.online && now - inst.lastHeartbeat > 300000) {
       inst.online = false;
-      console.log(`[Mesh] 实例超时: ${id}`);
+      console.warn(`[Mesh] 实例超时: ${id}`);
       try { inst.ws.close(4002, 'timeout'); } catch {}
     }
     // 彻底清理超过 1 小时的离线实例

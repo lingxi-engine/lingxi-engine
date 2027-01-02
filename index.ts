@@ -91,7 +91,7 @@ import { AIHub } from './src/ai/hub.js';
 import { AgentManager } from './src/agents/manager.js';
 import { handleWSMessage, wsSubscriptions, processUserMessage, setSubAgentManagerForWS, setWsAuthContext } from './src/core/ws-handler.js';
 import { steerManager } from './src/core/steer.js';
-import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, getP2PStats, p2pConnect, isP2PConnected, initP2P, bootstrapP2P, setLanRpcHandler, setUsersProvider, findMeshUserByNumericId, type PeerMessage } from './src/core/instance-mesh.js';
+import { startInstanceMesh, setPeerMessageHandler, setPeerTaskHandler, sendPeerMessage, getInstanceId, setLanRpcHandler, setUsersProvider, findMeshUserByNumericId, type PeerMessage } from './src/core/instance-mesh.js';
 import { startLanDiscovery, getLanPeers, getLanSelfInfo, getLanInstanceId, registerMeshPeer, getMeshPeer, resolveMeshRouteToLanId, announceLanNow, type LanUser } from './src/net/lan-discovery.js';
 import { verifyLanRequest, neutralizeAutoLanSecret } from './src/net/lan-transport.js';
 import { xlanAlias } from './src/net/lan-identity.js';
@@ -125,7 +125,7 @@ function lanAuthed(req: any, res: any): boolean {
   body._fromInstance = picked ? String(picked.instanceId) : `ip:${ip || 'unknown'}`;
   return true;
 }
-import { LanSocialHub, LAN_SOCIAL_CHANNEL, humanChatId as lanHumanChatId, agentChatId as lanAgentChatId } from './src/net/lan-social.js';
+import { LanSocialHub, LAN_SOCIAL_CHANNEL } from './src/net/lan-social.js';
 import { fetchPlatform } from './src/net/platform-fetch.js';
 import { ToolRegistry } from './src/tools/registry.js';
 import { ExecutorTool } from './src/tools/executor-tool.js';
