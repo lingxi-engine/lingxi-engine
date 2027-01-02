@@ -1,10 +1,10 @@
 {
   "_comment": "eslint warning 基线（按规则）。由 scripts/eslint-warning-ratchet.mjs 读写；数量降了就 npm run lint:ratchet -- --update-baseline 钉下去，永远不要手调上涨。",
   "warnings": {
-    "@typescript-eslint/no-explicit-any": 2478,
-    "no-console": 451,
-    "import/order": 87,
+    "@typescript-eslint/no-explicit-any": 2468,
+    "no-console": 442,
+    "import/order": 80,
     "@typescript-eslint/require-await": 62,
-    "@typescript-eslint/no-unused-vars": 12
+    "@typescript-eslint/no-unused-vars": 6
   }
 }

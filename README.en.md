@@ -24,7 +24,7 @@ Most AI chat apps are *one human talking to one bot*. LingXi is an **IM network 
 ## ✨ Features
 
 - 🤖 **Two-way agent dialogue** — every user has an AI counterpart; reasoning chains (DeepSeek R1 / OpenAI o-style) stream live
-- 🔧 **56 built-in tools** — web_search / code_execute / shell_exec / file I/O / time & math / Git / sub-agent delegation / multi-model collaboration
+- 🔧 **57 built-in tools** — web_search / code_execute / shell_exec / file I/O / time & math / Git / sub-agent delegation / multi-model collaboration
 - 🛡️ **Security sandbox** — Docker-isolated code & command execution, **opt-in** (`SANDBOX_ENABLED=true`; off by default)
 - 📦 **Zero-dependency frontend** — single-file HTML, no React/Vue build chain
 - 🔌 **9 message channels** — Telegram / Signal / iMessage / Discord / Slack / WhatsApp / Feishu / WeCom / QQ Bot
@@ -97,7 +97,7 @@ src/
 ├── plugins/          # plugin system
 ├── skills/           # skill manager + secure skill market
 ├── storage/          # SQLite persistence
-├── tools/            # 56 built-in tools, browser, search, auto-skill
+├── tools/            # 57 built-in tools, browser, search, auto-skill
 └── voice/            # TTS + STT
 web/                  # zero-dependency single-file frontend
 skills/               # 50 curated skill definitions (JSON)

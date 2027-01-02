@@ -46,6 +46,18 @@ check('README tool count matches source', readmeToolNum === toolCount,
 check('tool names are unique (no duplicate registration)', uniqueToolNames.size === toolNames.length,
   'names=' + toolNames.length + ' unique=' + uniqueToolNames.size);
 
+// The English README quotes the same number, and drifted silently: the 2027-01-02
+// sync (commit b53496f) bumped README.md 56 -> 57 but left README.en.md at 56 for
+// days. Gate both, so "sync the README" means both READMEs.
+const readmeEnPath = path.join(ROOT, 'README.en.md');
+if (fs.existsSync(readmeEnPath)) {
+  const readmeEn = fs.readFileSync(readmeEnPath, 'utf8');
+  const enToolNums = [...readmeEn.matchAll(/(\d+)\s*built-?in tools/gi)].map(m => Number(m[1]));
+  check('README.en.md tool count matches source',
+    enToolNums.length > 0 && enToolNums.every(n => n === toolCount),
+    'readme.en=' + JSON.stringify(enToolNums) + ' source=' + toolCount);
+}
+
 // ── channels ──
 // 2026-12-31: start-adapter.ts 是从 index.ts 抽出的「渠道启动接线」模块（实例化
 // 各适配器并挂载 ChannelManager），不是消息渠道本身。与 manager.ts 同理排除，
