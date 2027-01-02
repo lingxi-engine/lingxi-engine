@@ -19,6 +19,8 @@
  */
 import { describe, it, expect } from 'vitest';
 import { BUILTIN_TOOLS, rewritePowerShellEncoded } from '../tools/builtin.js';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 
 const shell = BUILTIN_TOOLS.find((t) => t.tool.name === 'shell_exec')!;
 const run = (args: Record<string, any>) => shell.handler(args);
@@ -115,4 +117,25 @@ describe('PowerShell 命令改写为 -EncodedCommand (FIX-PS-ENCODED)', () => {
     expect(res.exitCode).toBe(0);
     expect(String(res.stdout)).toContain('%USERNAME%');
   }, 40000);
+});
+
+// 2027-01-02 FIX-PS-ENCODED 回归守卫：平台判断曾被写进 rewritePowerShellEncoded 内部，
+// 导致 Linux runner 上改写被短路 → 两条断言全红（#465）。此处用「源码契约」锁死架构：
+// 改写函数必须是纯字符串函数，平台判断只能留在 handleShellExec 的执行路径上。
+describe('FIX-PS-ENCODED 架构守卫：平台判断只能在执行路径', () => {
+  const SRC = readFileSync(join(process.cwd(), 'src', 'tools', 'builtin.ts'), 'utf8');
+  const fnBody = /export function rewritePowerShellEncoded\(command: string\): string \{([\s\S]*?)\r?\n\}/.exec(SRC)?.[1] ?? '';
+  // 去掉注释行，避免注释里的说明文字误命中
+  const CODE = SRC.split(/\r?\n/)
+    .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l))
+    .join('\n');
+
+  it('rewritePowerShellEncoded 函数体内不出现 process.platform（保持纯字符串函数）', () => {
+    expect(fnBody.length).toBeGreaterThan(0);
+    expect(fnBody).not.toMatch(/process\.platform/);
+  });
+
+  it('平台判断留在 handleShellExec：仅 win32 改写，非 win32 原样执行', () => {
+    expect(CODE).toMatch(/process\.platform === 'win32' \? rewritePowerShellEncoded\(command\) : command/);
+  });
 });
