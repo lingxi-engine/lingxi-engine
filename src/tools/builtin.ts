@@ -712,7 +712,6 @@ const TOOL_SHELL_EXEC: ToolDefinition = {
  * 只在脚本里真的含嵌套引号/百分号/脱字符/换行时才改写；其余形态原样放行。
  */
 export function rewritePowerShellEncoded(command: string): string {
-  if (process.platform !== 'win32') return command;
   if (!/^\s*(powershell|pwsh)(\.exe)?\s/i.test(command)) return command;
   return splitTopLevel(command).map(rewriteOnePsSegment).join('');
 }
@@ -855,7 +854,8 @@ async function handleShellExec(args: Record<string, any>) {
     const opts: any = { timeout, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, shell: true };
     if (cwd) { const sc = safePath(cwd); if (existsSync(sc)) opts.cwd = sc; }
     // 2027-01-01 FIX-PS-ENCODED：见 rewritePowerShellEncoded 注释，规避 cmd.exe 拆碎引号（exit 255 主因）
-    const _finalCommand = rewritePowerShellEncoded(command);
+    // 改写器本身是纯字符串函数（跨平台可单测），仅 Windows cmd.exe 执行路径启用改写
+    const _finalCommand = process.platform === 'win32' ? rewritePowerShellEncoded(command) : command;
     if (_finalCommand !== command) console.log('[shell_exec] PowerShell 命令已改写为 -EncodedCommand（规避 cmd 引号拆碎）');
     const { exec } = await import('child_process');
     // 2026-12-30 FIX-SHELL-EXIT: 真实退出码 + 超时如实上报。
